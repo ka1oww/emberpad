@@ -304,7 +304,12 @@ final class LessonAudioSink: @unchecked Sendable {
 final class CompanionLessonModel: ObservableObject {
     struct Options {
         var root = LessonFolder.defaultRoot
+        /// EP194: where upright clips land, apart from the lessons the video pipeline reads.
+        var clipRoot = LessonFolder.clipRoot
         var settings = LessonSegmentWriter.Settings()
+        /// EP194: an upright clip's picture, 9:16: an A4 or Letter page drawn 1080 wide fills about 80% of its height.
+        var clipWidth = 1_080
+        var clipHeight = 1_920
         var maxFrameRate = 30
         /// A frame is written at least this often while the picture is still.
         var keepAlive: TimeInterval = 1
@@ -331,7 +336,7 @@ final class CompanionLessonModel: ObservableObject {
     }
 
     /// The recording as the iPad and the menu show it.
-    @Published private(set) var status = PresentLessonStatus.idle {
+    @Published private(set) var status = PresentLessonStatus(state: .idle, offersClips: true) {
         didSet { if status != oldValue { onStatus?(status) } }
     }
     /// The lesson being recorded, while it records.
@@ -354,6 +359,9 @@ final class CompanionLessonModel: ObservableObject {
     private var starting = false
     private var handled: UUID?
     private var endWhileStarting: UUID?
+    /// EP194: what the teacher asked to start when the Mac answered that the BOYA is missing, so **Record with built-in
+    /// mic anyway** starts that.
+    private var askedKind = LessonKind.lesson
     private var scene: PresentScene?
     private var presenting = PresentHost.Status.off
     /// EP189: the Mac's last word on whether it is ready to record, carried on every status for Ready to teach.
@@ -394,6 +402,7 @@ final class CompanionLessonModel: ObservableObject {
 
     /// Everything one lesson holds while it records.
     private final class Recording {
+        let kind: LessonKind
         let folder: URL
         let hostStart: CMTime
         let dateStart: Date
@@ -450,9 +459,10 @@ final class CompanionLessonModel: ObservableObject {
         /// The warning while the microphone is not allowed: the lesson records its picture and silence (EP137).
         var noAccess: String?
 
-        init(folder: URL, hostStart: CMTime, dateStart: Date, candidate: LessonMicrophone.Candidate, channels: Int,
-             settings: LessonSegmentWriter.Settings, log: LessonLog, health: LessonAudioHealth,
+        init(kind: LessonKind, folder: URL, hostStart: CMTime, dateStart: Date, candidate: LessonMicrophone.Candidate,
+             channels: Int, settings: LessonSegmentWriter.Settings, log: LessonLog, health: LessonAudioHealth,
              completionDelay: TimeInterval? = nil) {
+            self.kind = kind
             self.folder = folder
             self.hostStart = hostStart
             self.dateStart = dateStart
@@ -467,8 +477,10 @@ final class CompanionLessonModel: ObservableObject {
             canvas = PresentCanvasView(frame: CGRect(x: 0, y: 0, width: settings.width, height: settings.height))
             canvas.showsStatusDot = false
             canvas.scaleOverride = 1
-            // Scrolling plays back as on the projector, so the recording keeps what the class saw (EP141).
-            canvas.smoothsMotion = true
+            // Scrolling plays back as on the projector, so the recording keeps what the class saw (EP141). An upright
+            // clip (EP194) shows the page the iPad is on whole and still instead, so it has no motion to play back.
+            canvas.showsWholePage = kind == .clip
+            canvas.smoothsMotion = kind == .lesson
             renderer = canvas.layer.flatMap { PresentFrameRenderer(layer: $0, width: settings.width, height: settings.height) }
             renderer?.completionDelay = completionDelay
         }
@@ -486,7 +498,9 @@ final class CompanionLessonModel: ObservableObject {
             let access = access
             Task { await access.launched() }
         }
-        if options.recoverAtLaunch { recovered = LessonRecovery.recover(in: options.root) }
+        if options.recoverAtLaunch {
+            recovered = LessonRecovery.recover(in: options.root) + LessonRecovery.recover(in: options.clipRoot, kind: .clip)
+        }
         if options.watchSleep {
             let center = NSWorkspace.shared.notificationCenter
             sleepObservers.append(center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
@@ -529,6 +543,8 @@ final class CompanionLessonModel: ObservableObject {
 
     /// **Start lesson** in the Companion's menu.
     func start() { perform(.start, id: UUID(), origin: .mac) }
+    /// **Start upright clip** in the Companion's menu (EP194).
+    func startClip() { perform(.startClip, id: UUID(), origin: .mac) }
     /// **Record with built-in mic anyway**, after the Companion said the BOYA is not connected.
     func startWithBuiltInMic() { perform(.startWithBuiltInMic, id: UUID(), origin: .mac) }
     /// **End lesson** in the Companion's menu.
@@ -542,15 +558,22 @@ final class CompanionLessonModel: ObservableObject {
         handled = id
         switch action {
         case .end:
+            askedKind = .lesson
             if recording != nil {
                 Task { await finish() }
             } else {
                 setStatus(.idle)
             }
-        case .start, .startWithBuiltInMic:
+        case .start, .startWithBuiltInMic, .startClip:
             endWhileStarting = nil
             guard recording == nil, !starting else { return setStatus(status) }
-            begin(allowBuiltIn: action == .startWithBuiltInMic, origin: origin)
+            let kind: LessonKind = switch action {
+            case .startClip: .clip
+            case .startWithBuiltInMic: askedKind
+            default: .lesson
+            }
+            askedKind = .lesson
+            begin(allowBuiltIn: action == .startWithBuiltInMic, origin: origin, kind: kind)
         }
     }
 
@@ -558,6 +581,7 @@ final class CompanionLessonModel: ObservableObject {
         var new = new
         new.handledCommand = handled
         new.readiness = readiness
+        new.offersClips = true
         status = new
     }
 
@@ -607,7 +631,7 @@ final class CompanionLessonModel: ObservableObject {
 
     /// Finds the microphone, asks for access and starts. Every step that asks macOS waits off the main thread, and a
     /// Mac that does not list its microphones within `microphoneTimeout` gets a clear failure rather than no answer.
-    private func begin(allowBuiltIn: Bool, origin: LessonRecord.Origin) {
+    private func begin(allowBuiltIn: Bool, origin: LessonRecord.Origin, kind: LessonKind) {
         starting = true
         Task {
             defer { starting = false }
@@ -623,6 +647,7 @@ final class CompanionLessonModel: ObservableObject {
             let candidate: LessonMicrophone.Candidate, fallback: Bool
             switch LessonMicrophone.choose(from: candidates, allowBuiltIn: allowBuiltIn) {
             case .askFirst:
+                askedKind = kind
                 return setStatus(PresentLessonStatus(state: .needsMicChoice, message: "The \(LessonMicrophone.preferredName) microphone is not connected."))
             case .none:
                 return setStatus(PresentLessonStatus(state: .failed, message: "No microphone found on the Mac."))
@@ -642,7 +667,8 @@ final class CompanionLessonModel: ObservableObject {
                 return setStatus(notAnswering)
             }
             do {
-                try start(candidate, channels: channels, fallback: fallback, origin: origin, withSound: decision == .record)
+                try start(candidate, channels: channels, fallback: fallback, origin: origin, withSound: decision == .record,
+                          kind: kind)
             } catch {
                 access.lessonEnded()
                 lessonLog.error("Start lesson failed: \(error.localizedDescription, privacy: .public)")
@@ -682,19 +708,24 @@ final class CompanionLessonModel: ObservableObject {
     /// Starts recording. Without sound (EP137), the picture records with silence and a warning until the teacher
     /// allows the microphone, asked once the presentation closes.
     private func start(_ candidate: LessonMicrophone.Candidate, channels: Int, fallback: Bool, origin: LessonRecord.Origin,
-                       withSound: Bool) throws {
+                       withSound: Bool, kind: LessonKind) throws {
         var settings = options.settings
         settings.channels = channels
+        if kind == .clip {
+            settings.width = options.clipWidth
+            settings.height = options.clipHeight
+        }
         let dateStart = Date()
         let hostStart = CMClockGetTime(hostClock)
-        let folder = try LessonFolder.make(in: options.root, start: dateStart, timeZone: options.timeZone)
+        let folder = try LessonFolder.make(in: kind == .clip ? options.clipRoot : options.root, start: dateStart,
+                                           timeZone: options.timeZone)
         let log = LessonLog(start: dateStart, timeZone: options.timeZone, origin: origin,
                             microphone: .init(name: candidate.name, preferred: !fallback, sampleRate: settings.sampleRate,
                                               channels: settings.channels),
                             video: .init(codec: "h264", width: settings.width, height: settings.height, maxFrameRate: options.maxFrameRate),
                             audio: .init(codec: "aac", sampleRate: settings.sampleRate, channels: settings.channels,
-                                         bitRate: settings.audioBitRate))
-        let recording = Recording(folder: folder, hostStart: hostStart, dateStart: dateStart, candidate: candidate,
+                                         bitRate: settings.audioBitRate), kind: kind)
+        let recording = Recording(kind: kind, folder: folder, hostStart: hostStart, dateStart: dateStart, candidate: candidate,
                                   channels: settings.channels, settings: settings, log: log,
                                   health: LessonAudioHealth(start: 0, warnAfter: options.warnAfter, startupLimit: options.startupLimit),
                                   completionDelay: options.frameCompletionDelay)
@@ -715,7 +746,7 @@ final class CompanionLessonModel: ObservableObject {
         recording.frameTimer = repeating(1 / Double(max(1, options.maxFrameRate))) { [weak self] in self?.frame() }
         recording.healthTimer = repeating(1) { [weak self] in self?.check() }
         setStatus(PresentLessonStatus(state: .recording, startedAt: dateStart, micName: candidate.name, micIsFallback: fallback,
-                                      warning: recording.noAccess))
+                                      warning: recording.noAccess, kind: kind))
         // Not inside start(): preparing the papers (decoding, the GPU's first take) can take a second, and start() would
         // hold the main thread, and the projector, for it. The first frame follows its preparation.
         Task { @MainActor [weak self, weak recording] in
@@ -724,7 +755,7 @@ final class CompanionLessonModel: ObservableObject {
             self.frame()
             self.checkpoint(recording)
         }
-        lessonLog.info("Lesson started in \(folder.lastPathComponent, privacy: .public) from the \(origin.rawValue, privacy: .public): \(candidate.name, privacy: .public), \(settings.channels) ch \(Int(settings.sampleRate)) Hz, AAC \(settings.audioBitRate) bit/s")
+        lessonLog.info("\(kind == .clip ? "Upright clip" : "Lesson", privacy: .public) started in \(folder.lastPathComponent, privacy: .public) (\(settings.width)x\(settings.height)) from the \(origin.rawValue, privacy: .public): \(candidate.name, privacy: .public), \(settings.channels) ch \(Int(settings.sampleRate)) Hz, AAC \(settings.audioBitRate) bit/s")
     }
 
     private func repeating(_ interval: TimeInterval, _ body: @escaping @MainActor () -> Void) -> Timer {
@@ -737,7 +768,7 @@ final class CompanionLessonModel: ObservableObject {
     /// Starts the next video file at `time`. A file that cannot start leaves nothing behind.
     private func startSegment(_ recording: Recording, at time: CMTime) throws {
         let number = recording.segment + 1
-        let name = LessonFolder.videoName(segment: number)
+        let name = LessonFolder.videoName(segment: number, kind: recording.kind)
         let url = recording.folder.appendingPathComponent(name)
         let existed = FileManager.default.fileExists(atPath: url.path)
         fileAttempts += 1
@@ -825,7 +856,7 @@ final class CompanionLessonModel: ObservableObject {
             recording.writeFailures[last].to = max(recording.writeFailures[last].from, seconds(recording.segmentStart, in: recording))
             checkpoint(recording)
         }
-        lessonLog.info("\(LessonFolder.videoName(segment: recording.segment), privacy: .public) is saving")
+        lessonLog.info("\(LessonFolder.videoName(segment: recording.segment, kind: recording.kind), privacy: .public) is saving")
     }
 
     /// The current file stopped keeping the lesson. It is closed with what it holds; a failed writer's file that holds
@@ -1241,17 +1272,17 @@ final class CompanionLessonModel: ObservableObject {
         let end = date(now, in: recording)
         recording.log.endFile(at: end)
         // Every video file with nothing in it goes, listed or not, and the list keeps only files on disk.
-        Self.removeEmptyVideos(in: recording.folder)
+        Self.removeEmptyVideos(in: recording.folder, kind: recording.kind)
         for file in recording.log.record.files
         where !FileManager.default.fileExists(atPath: recording.folder.appendingPathComponent(file.name).path) {
             recording.log.dropFile(file.name)
         }
         // A writer can create its file a moment after it starts (seen on CI's virtual Macs), so a file opened just
         // before End may land empty after the sweep above: the folder is swept once more a little later.
-        let folder = recording.folder
+        let folder = recording.folder, kind = recording.kind
         Task.detached {
             try? await Task.sleep(for: .seconds(Self.lateEmptyFileSweep))
-            Self.removeEmptyVideos(in: folder)
+            Self.removeEmptyVideos(in: folder, kind: kind)
         }
         let saved = await Self.playable(recording.log.record.files.map { recording.folder.appendingPathComponent($0.name) })
         recording.log.setWarnings(recording.episodes)
@@ -1272,11 +1303,12 @@ final class CompanionLessonModel: ObservableObject {
     /// How long after End the lesson's folder is swept again for empty video files.
     nonisolated static let lateEmptyFileSweep: TimeInterval = 2
 
-    /// Deletes the lesson's video files (`lesson.mp4`, `lesson-N.mp4`) in `folder` that hold no bytes.
-    nonisolated static func removeEmptyVideos(in folder: URL) {
+    /// Deletes the lesson's video files (`lesson.mp4`, `lesson-N.mp4`, or a clip's `clip.mp4`, `clip-N.mp4`) in `folder`
+    /// that hold no bytes.
+    nonisolated static func removeEmptyVideos(in folder: URL, kind: LessonKind = .lesson) {
         let files = FileManager.default
         for name in (try? files.contentsOfDirectory(atPath: folder.path)) ?? []
-        where name.hasPrefix("lesson") && name.hasSuffix(".mp4") {
+        where name.hasPrefix(kind.fileStem) && name.hasSuffix(".mp4") {
             let url = folder.appendingPathComponent(name)
             guard (try? files.attributesOfItem(atPath: url.path)[.size] as? Int) == 0 else { continue }
             try? files.removeItem(at: url)
@@ -1349,10 +1381,11 @@ struct CompanionLessonSection: View {
             case .recording:
                 HStack(spacing: 6) {
                     Circle().fill(Color.red).frame(width: 8, height: 8)
+                    let what = model.status.recordsClip ? "Recording upright clip" : "Recording"
                     if let start = model.status.startedAt {
-                        Text("Recording ") + Text(start, style: .timer)
+                        Text("\(what) ") + Text(start, style: .timer)
                     } else {
-                        Text("Recording")
+                        Text(what)
                     }
                 }
                 .font(.callout.weight(.semibold))
@@ -1361,7 +1394,7 @@ struct CompanionLessonSection: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 // Its warning (not saving sound) is in the warning row at the top of the window (EP139).
-                Button("End lesson") { model.end() }
+                Button(model.status.recordsClip ? "End clip" : "End lesson") { model.end() }
             case .needsMicChoice:
                 Label(model.status.message ?? "The BOYA microphone is not connected.", systemImage: "mic.slash")
                     .font(.callout).foregroundStyle(.orange)
@@ -1376,6 +1409,10 @@ struct CompanionLessonSection: View {
                 Text("Records the presentation and the \(LessonMicrophone.preferredName) microphone. A Teacher copy is recorded only when you flip to it.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Button("Start lesson") { model.start() }
+                // EP194: for social video. The page the iPad is on, whole and still, 1080 by 1920, kept apart from lessons.
+                Button("Start upright clip") { model.startClip() }
+                Text("An upright clip records the page whole, in portrait, into EmberSocial/TikTok/raw, never with your lessons.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Button(model.lastLesson == nil ? "Show recordings" : "Show last recording") { model.showRecordings() }
                 .buttonStyle(.link)
