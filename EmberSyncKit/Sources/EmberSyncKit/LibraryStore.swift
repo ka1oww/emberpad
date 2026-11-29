@@ -307,13 +307,16 @@ public actor LibraryStore {
         return manifest
     }
 
-    /// Removes an added page and its ink. The PDF's own pages can never be removed.
+    /// Removes an added page and its ink. The PDF's own pages can never be removed, so a worksheet always keeps a
+    /// page, and the last page left is never removed even so (EP192). Only a Student copy has added pages: a Teacher
+    /// copy keeps its pages as delivered.
     @discardableResult
     public func removePage(_ pageID: String, documentID: UUID) throws -> PageManifest {
         var record = try read(documentID)
+        guard record.role == .student else { throw LibraryError.teacherCopyReadOnly }
         var manifest = try pageManifest(for: record)
         guard let index = manifest.index(of: pageID) else { throw LibraryError.pageOutOfRange }
-        guard !manifest.pages[index].isOriginal else { throw LibraryError.pageNotRemovable }
+        guard !manifest.pages[index].isOriginal, manifest.count > 1 else { throw LibraryError.pageNotRemovable }
         manifest.pages.remove(at: index)
         try writePageManifest(manifest, documentID)
         let url = inkURL(documentID, pageID)

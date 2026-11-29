@@ -185,6 +185,36 @@ struct PageManifestTests {
         #expect(try await store.pageManifest(documentID: teacher.id).count == 1)
     }
 
+    /// EP192: a Teacher copy's pages are never deleted, and deleting a page added to its Student copy leaves the
+    /// Teacher copy's pages and ink exactly as they were.
+    @Test func deletingAPageNeverTouchesTheTeacherCopy() async throws {
+        let root = temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LibraryStore(root: root)
+        let studentEntry = try publishedEntry("paper-1", .student)
+        let teacherEntry = try publishedEntry("paper-1", .teacher)
+        let student = try await store.importPDF(data: Data("paper-1 student".utf8), entry: studentEntry, pageCount: 1, now: fixtureDate)
+        let teacher = try await store.importPDF(data: Data("paper-1 teacher".utf8), entry: teacherEntry, pageCount: 1, now: fixtureDate)
+        #expect(try await store.document(student.id).pairedDocumentID == teacher.id)
+        let teacherInk = Data("synthetic teacher ink".utf8)
+        try await store.saveDrawing(teacherInk, documentID: teacher.id, page: 0, hasInk: true)
+        let teacherPages = try await store.pageManifest(documentID: teacher.id)
+
+        await #expect(throws: LibraryError.teacherCopyReadOnly) { try await store.removePage("pdf-0", documentID: teacher.id) }
+        let added = try await store.insertPage(.a3Squared, at: 1, documentID: student.id)
+        try await store.saveDrawing(Data("synthetic student ink".utf8), documentID: student.id, pageID: added.pages[1].id, hasInk: true)
+        // A page id of the Student copy names nothing in the Teacher copy.
+        await #expect(throws: LibraryError.teacherCopyReadOnly) {
+            try await store.removePage(added.pages[1].id, documentID: teacher.id)
+        }
+        try await store.removePage(added.pages[1].id, documentID: student.id)
+
+        #expect(try await store.pageManifest(documentID: student.id) == .original(pageCount: 1))
+        #expect(try await store.pageManifest(documentID: teacher.id) == teacherPages)
+        #expect(try await store.drawing(documentID: teacher.id, page: 0) == teacherInk)
+        #expect(try await store.document(teacher.id).hasInk)
+    }
+
     @Test func clearingAllInkKeepsAnAddedPageProtected() async throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
