@@ -92,6 +92,10 @@ struct EmberPadCompanion: App {
         if let root = UserDefaults.standard.string(forKey: "EmberLessonRoot"), !root.isEmpty {
             lessonOptions.root = URL(fileURLWithPath: (root as NSString).expandingTildeInPath, isDirectory: true)
         }
+        // EP194: `-EmberClipRoot <folder>` records upright clips there instead of ~/EmberSocial/TikTok/raw.
+        if let root = UserDefaults.standard.string(forKey: "EmberClipRoot"), !root.isEmpty {
+            lessonOptions.clipRoot = URL(fileURLWithPath: (root as NSString).expandingTildeInPath, isDirectory: true)
+        }
 #endif
 #if DEBUG
         // `-EmberPresentBackdrop <path>` uses that file as the projector backdrop instead of the one in Application
@@ -128,10 +132,11 @@ struct EmberPadCompanion: App {
             fake.start()
         }
         // EP129: `-EmberLessonFakeRecordFor N` starts a lesson two seconds after launch, as Start lesson in the menu
-        // does, and ends it N seconds later.
+        // does, and ends it N seconds later; with `-EmberLessonFakeClip YES`, an upright clip (EP194).
         let recordFor = UserDefaults.standard.double(forKey: "EmberLessonFakeRecordFor")
+        let clip = UserDefaults.standard.bool(forKey: "EmberLessonFakeClip")
         if recordFor > 0, let lesson = CompanionAppDelegate.lesson {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { lesson.start() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 2) { clip ? lesson.startClip() : lesson.start() }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2 + recordFor) { lesson.end() }
         }
 #endif

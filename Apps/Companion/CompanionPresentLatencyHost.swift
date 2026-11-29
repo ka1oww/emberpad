@@ -42,6 +42,7 @@ final class CompanionPresentLatencyHost {
             .appendingPathComponent("EmberPresentLatencyHost-\(UUID().uuidString)", isDirectory: true)
         var options = CompanionLessonModel.Options()
         options.root = lessonRoot ?? scratch.appendingPathComponent("lessons", isDirectory: true)
+        options.clipRoot = scratch.appendingPathComponent("clips", isDirectory: true)
         options.recoverAtLaunch = false
         options.asksAtLaunch = false
         let lesson = CompanionLessonModel(options: options, microphones: FakeMicrophones(available: [FakeMicrophones.boya]))

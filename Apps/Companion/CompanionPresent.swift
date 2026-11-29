@@ -842,6 +842,9 @@ final class PresentCanvasView: NSView {
     private var refreshLink: CADisplayLink?
     /// The played-back picture is still moving, so every display refresh redraws it.
     private(set) var isRefreshing = false
+    /// EP194: shows the page the iPad is on whole and still (`PresentedView.Page.wholeFocusedPage`), wherever the iPad
+    /// has scrolled or zoomed: on for an upright clip's canvas only.
+    var showsWholePage = false
     /// EP170: moves between screens through `ProjectorStage`: on for the projector window, off for a bare canvas and
     /// the lesson recording's (EP129), which draw each screen as it comes.
     var transitionsScreens = false
@@ -1090,8 +1093,9 @@ final class PresentCanvasView: NSView {
         statusDot.opacity = 0.85
     }
 
-    private func layout(_ page: PresentedView.Page, refs pageRefs: [PresentPageRef]) {
+    private func layout(_ shown: PresentedView.Page, refs pageRefs: [PresentPageRef]) {
         guard let scene else { return }
+        let page = showsWholePage ? shown.wholeFocusedPage : shown
         let target = PresentGeometry.aspectFit(page.visibleRect.size, in: bounds, margin: page.margin)
         guard !target.isEmpty else { return dropPages(keeping: []) }
         viewport.isHidden = false

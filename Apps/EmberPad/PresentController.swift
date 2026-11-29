@@ -374,12 +374,20 @@ final class PresentController: ObservableObject {
         lesson?.state == .needsMicChoice && lesson?.handledCommand == lastStart && pendingLesson == nil
     }
 
+    /// EP194: the Mac records upright clips; an older Companion never says so, and is never sent one.
+    var offersClips: Bool { lesson?.offersClips == true }
+    /// EP194: what records is an upright clip.
+    var isRecordingClip: Bool { lesson?.recordsClip == true }
+
     func startLesson() { sendLesson(.start) }
     func startLessonWithBuiltInMic() { sendLesson(.startWithBuiltInMic) }
     func endLesson() { sendLesson(.end) }
+    /// EP194: Start upright clip: the Mac records the page the iPad is on, whole and still, 1080 by 1920, with the
+    /// lesson's microphone, apart from the lessons.
+    func startClip() { sendLesson(.startClip) }
 
     private func sendLesson(_ action: PresentLessonCommand.Action) {
-        guard isOn, macRecords else { return }
+        guard isOn, macRecords, action != .startClip || offersClips else { return }
         let command = PresentLessonCommand(action: action)
         if action != .end { lastStart = command.id }
         lessonProblem = nil
@@ -639,7 +647,7 @@ struct PresentLessonRows: View {
                     Text("Update Ember Companion on your Mac to record lessons")
                 } else if present.isRecordingLesson {
                     Button(role: .destructive) { present.endLesson() } label: {
-                        Label("End lesson", systemImage: "stop.circle")
+                        Label(present.isRecordingClip ? "End clip" : "End lesson", systemImage: "stop.circle")
                     }
                     .disabled(present.pendingLesson != nil)
                     Text(PresentLessonText.line(present.lesson))
@@ -648,11 +656,19 @@ struct PresentLessonRows: View {
                         Label("Start lesson", systemImage: "record.circle")
                     }
                     .disabled(present.pendingLesson != nil)
+                    if present.offersClips {
+                        Button { present.startClip() } label: {
+                            Label("Start upright clip", systemImage: "rectangle.portrait")
+                        }
+                        .disabled(present.pendingLesson != nil)
+                    }
                     if let line = PresentLessonText.idleLine(present.lesson, pending: present.pendingLesson != nil) { Text(line) }
                 }
             } footer: {
                 if present.macRecords {
-                    Text("Your Mac records the presentation and the BOYA microphone. A Teacher copy is recorded only when you flip to it.")
+                    Text(present.offersClips
+                         ? "Your Mac records the presentation and the BOYA microphone. A Teacher copy is recorded only when you flip to it. An upright clip records this page whole, in portrait, apart from your lessons."
+                         : "Your Mac records the presentation and the BOYA microphone. A Teacher copy is recorded only when you flip to it.")
                 }
             }
         }
@@ -663,7 +679,7 @@ enum PresentLessonText {
     /// The recording's line in the menu: the time, the microphone and any warning.
     static func line(_ status: PresentLessonStatus?, now: Date = Date()) -> String {
         guard let status else { return "" }
-        var parts = ["Recording \(elapsed(status, now: now))"]
+        var parts = ["\(status.recordsClip ? "Recording upright clip" : "Recording") \(elapsed(status, now: now))"]
         if let mic = status.micName { parts.append(status.micIsFallback ? "\(mic), not the BOYA" : mic) }
         if let warning = status.warning { parts.append(warning) }
         return parts.joined(separator: " · ")
@@ -738,13 +754,19 @@ struct PresentLessonBadge: View {
 
     var body: some View {
         Menu {
-            Button(role: .destructive) { present.endLesson() } label: { Label("End lesson", systemImage: "stop.circle") }
+            Button(role: .destructive) { present.endLesson() } label: {
+                Label(lesson.recordsClip ? "End clip" : "End lesson", systemImage: "stop.circle")
+            }
         } label: {
             TimelineView(.periodic(from: .now, by: 1)) { context in
                 PresentLessonBadgeLabel(lesson: lesson, now: context.date)
             }
         }
-        .accessibilityLabel(lesson.warning.map { "Recording lesson. \($0)" } ?? "Recording lesson")
+        .accessibilityLabel(lesson.warning.map { "\(Self.what(lesson)). \($0)" } ?? Self.what(lesson))
+    }
+
+    static func what(_ lesson: PresentLessonStatus) -> String {
+        lesson.recordsClip ? "Recording upright clip" : "Recording lesson"
     }
 }
 
