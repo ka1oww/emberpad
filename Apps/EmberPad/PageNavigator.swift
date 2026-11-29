@@ -210,16 +210,16 @@ struct PageNavigatorView: View {
         }
         .frame(minWidth: 340, idealWidth: 360, minHeight: 300, idealHeight: 520)
         .background(Theme.bg)
-        .confirmationDialog(pendingDelete.map { "Delete Page \($0 + 1)?" } ?? "",
+        .confirmationDialog(pendingDelete.map(DeletePage.title) ?? "",
                             isPresented: Binding(get: { pendingDelete != nil }, set: { if !$0 { pendingDelete = nil } }),
                             titleVisibility: .visible) {
-            Button("Delete Page", role: .destructive) {
+            Button(DeletePage.confirm, role: .destructive) {
                 if let page = pendingDelete { onAction?(.delete(page)) }
                 pendingDelete = nil
             }
             Button("Cancel", role: .cancel) { pendingDelete = nil }
         } message: {
-            Text("The page and its ink are deleted.")
+            Text(DeletePage.message)
         }
         .alert(pendingMove.map { "Move Page \($0 + 1)" } ?? "",
                isPresented: Binding(get: { pendingMove != nil }, set: { if !$0 { pendingMove = nil } })) {
@@ -254,10 +254,10 @@ struct PageNavigatorView: View {
                 pendingMove = index
             }
         }
-        // Only pages added in Ember Slate can go; the worksheet's own pages always stay.
-        if session.page(at: index)?.isOriginal == false {
+        // Only pages added in Ember Slate can go; the worksheet's own pages always stay (EP192: `DeletePage`).
+        if DeletePage.allowed(session.page(at: index), pageCount: session.pdf.pageCount) {
             Divider()
-            Button("Delete Page", systemImage: "trash", role: .destructive) { pendingDelete = index }
+            Button(DeletePage.row, systemImage: "trash", role: .destructive) { pendingDelete = index }
         }
     }
 }

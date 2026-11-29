@@ -116,6 +116,58 @@ struct GridNotebookTests {
         #expect(try await store.documents().map(\.id) == [sheet.id])
     }
 
+    // MARK: - Delete an added page (EP192)
+
+    /// A grid page added to a notebook is deleted with its ink: the pages either side keep their own ink and order,
+    /// the notebook's first page (its own PDF page) is never deleted, and the notebook stays an iPad-only grid
+    /// notebook that the backup queue never offers. The delete is still there when the library is opened again.
+    @Test func anAddedGridPageIsDeletedWithItsInkAndTheNotebookStaysOnTheIPad() async throws {
+        let harness = try BackupHarness(); defer { harness.remove() }
+        let store = harness.store
+        let notebook = try await store.createGridNotebook(pdf: Self.gridPDF, now: fixtureDate)
+        let first = Data("synthetic ink on page 1".utf8)
+        let second = Data("synthetic ink on page 2".utf8)
+        let third = Data("synthetic ink on page 3".utf8)
+        try await store.saveDrawing(first, documentID: notebook.id, page: 0, hasInk: true)
+        try await store.insertPage(GridNotebook.template, at: 1, documentID: notebook.id)
+        let added = try await store.insertPage(GridNotebook.template, at: 2, documentID: notebook.id)
+        let middle = added.pages[1].id, last = added.pages[2].id
+        try await store.saveDrawing(second, documentID: notebook.id, pageID: middle, hasInk: true)
+        try await store.saveDrawing(third, documentID: notebook.id, pageID: last, hasInk: true)
+
+        let after = try await store.removePage(middle, documentID: notebook.id)
+        #expect(after.ids == ["pdf-0", last])
+        #expect(try await store.drawing(documentID: notebook.id, page: 0) == first)
+        #expect(try await store.drawing(documentID: notebook.id, page: 1) == third)
+        await #expect(throws: LibraryError.pageOutOfRange) { try await store.drawing(documentID: notebook.id, pageID: middle) }
+        let inkFolder = harness.base.appendingPathComponent("Library/\(notebook.id.uuidString)/ink")
+        #expect(!FileManager.default.fileExists(atPath: inkFolder.appendingPathComponent("\(middle).drawing").path))
+        await #expect(throws: LibraryError.pageNotRemovable) { try await store.removePage("pdf-0", documentID: notebook.id) }
+
+        let kept = try await store.document(notebook.id)
+        #expect(kept.isGridNotebook && kept.hasInk && kept.subject == GridNotebook.subject)
+        #expect(await harness.queue().next() == nil, "the ink backup still never offers a grid notebook")
+
+        let reopened = try LibraryStore(root: harness.base.appendingPathComponent("Library", isDirectory: true))
+        #expect(try await reopened.pageManifest(documentID: notebook.id).ids == ["pdf-0", last])
+        #expect(try await reopened.document(notebook.id).isGridNotebook)
+    }
+
+    /// Deleting the only added page of a notebook with no ink leaves its one page, with nothing left to protect;
+    /// that last page can never be deleted.
+    @Test func theLastPageOfAGridNotebookIsNeverDeleted() async throws {
+        let root = temporaryRoot(); defer { try? FileManager.default.removeItem(at: root) }
+        let store = try LibraryStore(root: root)
+        let notebook = try await store.createGridNotebook(pdf: Self.gridPDF, now: fixtureDate)
+        let added = try await store.insertPage(GridNotebook.template, at: 0, documentID: notebook.id)
+        #expect(try await store.document(notebook.id).hasInk, "an added page protects the notebook")
+        let after = try await store.removePage(added.pages[0].id, documentID: notebook.id)
+        #expect(after.ids == ["pdf-0"])
+        #expect(try await store.document(notebook.id).hasInk == false)
+        await #expect(throws: LibraryError.pageNotRemovable) { try await store.removePage("pdf-0", documentID: notebook.id) }
+        #expect(try await store.pageManifest(documentID: notebook.id).ids == ["pdf-0"])
+    }
+
     // MARK: - Never on the Mac
 
     /// The real sync path, end to end in memory: the iPad's `LibrarySyncDownloader` against a Mac serving its library

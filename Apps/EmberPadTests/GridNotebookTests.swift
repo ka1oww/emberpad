@@ -152,6 +152,70 @@ final class GridNotebookTests: XCTestCase {
         try await reopened.close(id)
     }
 
+    // MARK: - Delete an added page (EP192)
+
+    /// Deleting an added grid page from the open notebook, as More › Delete Page does: the ink still waiting for its save
+    /// on the other pages is kept, the deleted page's ink goes with it, the delete is there when the app opens again,
+    /// and a sync afterwards still sends the Mac nothing of the notebook.
+    func testAnAddedGridPageIsDeletedAndStaysDeletedAndNeverReachesTheMac() async throws {
+        mac.publish([("sheet-1", 1)], generatedAt: generatedAt)
+        mac.backups = SyntheticBackupFolder()
+        let sync = client()
+        await syncOnce(sync)
+
+        let created = await library.newGridNotebook()
+        let id = try XCTUnwrap(created)
+        let session = try await library.open(id)
+        let first = ink(60)
+        session.update(first, page: 0)
+        var edited = try await library.editPages(id, .insert(GridNotebook.template, at: 1))
+        edited.update(ink(300), page: 1)
+        edited = try await library.editPages(id, .insert(GridNotebook.template, at: 2))
+        let third = ink(500)
+        edited.update(third, page: 2) // still inside the save debounce: the delete must save it first
+        let deleted = try XCTUnwrap(edited.page(at: 1)?.id)
+        XCTAssertTrue(DeletePage.allowed(edited.page(at: 1), pageCount: edited.pdf.pageCount))
+        XCTAssertFalse(DeletePage.allowed(edited.page(at: 0), pageCount: edited.pdf.pageCount),
+                       "the notebook's own first page is never offered")
+
+        let after = try await library.editPages(id, .remove(deleted))
+        XCTAssertEqual(after.pdf.pageCount, 2)
+        assertSameInk(after.drawing(on: 0), first)
+        assertSameInk(after.drawing(on: 1), third)
+        XCTAssertFalse(after.pages.ids.contains(deleted))
+        XCTAssertFalse(FileManager.default.fileExists(
+            atPath: libraryRoot.appendingPathComponent("\(id.uuidString)/ink/\(deleted).drawing").path), "its ink is gone")
+        try await library.close(id)
+
+        await syncOnce(sync)
+        XCTAssertNil(sync.backupNotice)
+        XCTAssertFalse(mac.backups?.received.contains { $0.header.documentID == id } ?? true,
+                       "the notebook still never reaches the Mac")
+
+        library = nil
+        store = nil
+        let reopened = makeLibrary(store: try LibraryStore(root: libraryRoot))
+        await reopened.refresh()
+        XCTAssertEqual(reopened.documents.first { $0.id == id }?.isGridNotebook, true)
+        let again = try await reopened.open(id)
+        XCTAssertEqual(again.pdf.pageCount, 2)
+        assertSameInk(again.drawing(on: 1), third)
+        try await reopened.close(id)
+    }
+
+    /// Delete Page offers only pages added in Ember Slate, never a worksheet's own page and never the last page, and
+    /// its confirmation names the page and says it cannot be undone.
+    func testDeletePageOffersOnlyAddedPagesAndAsksFirst() {
+        let added = PageEntry.template(.a3Squared)
+        XCTAssertTrue(DeletePage.allowed(added, pageCount: 2))
+        XCTAssertFalse(DeletePage.allowed(added, pageCount: 1), "never the last page")
+        XCTAssertFalse(DeletePage.allowed(PageManifest.original(pageCount: 2).pages[0], pageCount: 3))
+        XCTAssertFalse(DeletePage.allowed(nil, pageCount: 3))
+        XCTAssertEqual(DeletePage.title(1), "Delete page 2?")
+        XCTAssertTrue(DeletePage.message.contains("cannot be undone"))
+        XCTAssertNil(PageChromeState().pageToDelete, "no confirmation is up when a worksheet opens")
+    }
+
     // MARK: - Rename and delete
 
     func testAGridNotebookIsRenamedAndDeletedFromTheLibrary() async throws {

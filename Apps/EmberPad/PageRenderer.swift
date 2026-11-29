@@ -213,6 +213,9 @@ final class PageChromeState: ObservableObject {
     /// More › Clear Page's confirmation is up for this zero-based page (EP120). It names the page it was asked for, so
     /// a scroll while it is up never clears another page.
     @Published var pageToClear: Int?
+    /// More › Delete Page's confirmation is up for this page (EP192). It names the page by its id as well as its
+    /// number, so a scroll while it is up never deletes another page.
+    @Published var pageToDelete: DeletePage.Target?
     /// More › Clear All Ink's confirmation is up (EP159).
     @Published var clearAllInkOpen = false
     /// The page tools for the page in view, as their buttons call them; the editor sets them (EP62).
@@ -549,6 +552,14 @@ struct EditorScreen: View {
         } message: { _ in
             Text(ClearPageText.message)
         }
+        .alert(DeletePage.title(chrome.pageToDelete?.index ?? 0),
+               isPresented: Binding(get: { chrome.pageToDelete != nil }, set: { if !$0 { chrome.pageToDelete = nil } }),
+               presenting: chrome.pageToDelete) { target in
+            Button(DeletePage.confirm, role: .destructive) { deletePage(target) }
+            Button("Cancel", role: .cancel) {}
+        } message: { _ in
+            Text(DeletePage.message)
+        }
         .alert(ClearAllInkText.title, isPresented: $chrome.clearAllInkOpen) {
             Button(ClearAllInkText.confirm, role: .destructive) { shownRenderer?.clearAllInk(undoManager: nil) }
             Button("Cancel", role: .cancel) {}
@@ -821,6 +832,14 @@ extension EditorScreen {
         editPages(.changeTemplate(page.id, template), show: chrome.currentPage)
     }
 
+    /// EP192: deletes the page More › Delete Page asked about, once the teacher confirms, if it is still that page.
+    /// The page that takes its place, or the one before it when it was the last, is then in view.
+    private func deletePage(_ target: DeletePage.Target) {
+        guard canAddPages, let session, let page = session.page(at: target.index), page.id == target.id,
+              DeletePage.allowed(page, pageCount: session.pdf.pageCount) else { return }
+        editPages(.remove(page.id), show: target.index)
+    }
+
     /// Saves the page in view's ink, changes the pages, then reopens the worksheet on its new pages with `show` in
     /// view, and then runs `done` with them. Ink input is off throughout, so no stroke lands on a page that is moving.
     /// Returns false, doing nothing, while another page edit is under way.
@@ -879,7 +898,7 @@ extension EditorScreen {
             guard let page = session.page(at: index) else { return }
             editPages(.duplicate(page.id), show: index + 1)
         case .delete(let index):
-            guard let page = session.page(at: index), !page.isOriginal else { return }
+            guard let page = session.page(at: index), DeletePage.allowed(page, pageCount: session.pdf.pageCount) else { return }
             editPages(.remove(page.id), show: index)
         case .toggleBookmark(let index):
             toggleBookmark(index)
@@ -1042,7 +1061,7 @@ extension EditorScreen {
     }
 
     /// GoodNotes' page section at the top of More (EP62): the page in view's Rotate Page, Change Template (added
-    /// paper only), Go to Page and Clear Page (EP120).
+    /// paper only), Go to Page, Clear Page (EP120) and Delete Page (EP192, added pages only).
     @ViewBuilder
     private var pageRows: some View {
         Section("Page \(chrome.currentPage + 1)") {
@@ -1069,6 +1088,12 @@ extension EditorScreen {
                     chrome.pageToClear = chrome.currentPage
                 }
             }
+            // EP192: GoodNotes' Delete Page, last in the page section. Only a page added in Ember Slate can go.
+            Button(DeletePage.row, systemImage: "trash", role: .destructive) {
+                guard let page = currentEntry else { return }
+                chrome.pageToDelete = DeletePage.Target(index: chrome.currentPage, id: page.id)
+            }
+            .disabled(!canAddPages || !DeletePage.allowed(currentEntry, pageCount: session?.pdf.pageCount ?? 0))
         }
         // EP159: beside Clear Page, the whole worksheet's reset to its original paper, in a section of its own as it
         // is not about the page in view.
@@ -1135,6 +1160,28 @@ private struct ClearPageMenuButton: View {
     var body: some View {
         Button("Clear Page", systemImage: "eraser", role: .destructive, action: ask)
             .disabled(!enabled || session.drawing(on: page).strokes.isEmpty)
+    }
+}
+
+/// Delete Page (EP192), in More for the page in view and in a thumbnail's menu: which pages it can delete, and the
+/// wording of its confirmation. Only a page added in Ember Slate goes, with its ink; the worksheet's own pages always
+/// stay, so the last page is never deleted. A deleted page cannot be brought back, so it always asks first.
+enum DeletePage {
+    /// The page a confirmation is up for: its zero-based number then, and its id.
+    struct Target: Equatable {
+        let index: Int
+        let id: String
+    }
+
+    static let row = "Delete Page"
+    static let confirm = "Delete Page"
+    static func title(_ page: Int) -> String { "Delete page \(page + 1)?" }
+    static let message = "The page and everything on it are deleted. This cannot be undone."
+
+    /// Whether `page`, of a worksheet of `pageCount` pages, can be deleted.
+    static func allowed(_ page: PageEntry?, pageCount: Int) -> Bool {
+        guard let page else { return false }
+        return !page.isOriginal && pageCount > 1
     }
 }
 
