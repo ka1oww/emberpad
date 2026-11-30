@@ -25,6 +25,13 @@ extension DocumentRecord {
     public var isRecordingPages: Bool { isGridNotebook && subject == RecordingPages.subject }
 }
 
+extension PageEntry {
+    /// EP196: a page the lasso's Teach (Recording) made: Recording Pages' paper with the part of the worksheet the lasso
+    /// held. Its editor shows the recording column while it is the page in view, in any worksheet. Plain Teach's pages
+    /// are A3 squared, so they are never one.
+    public var isRecordingPage: Bool { excerpt != nil && template == RecordingPages.template }
+}
+
 /// Where writing goes so the talk-over tool shows the page at full size (EP195), in the lesson recording's pixels and
 /// in the iPad's worksheet view.
 ///
@@ -91,6 +98,20 @@ public enum RecordingColumn {
         guard viewWidth > 0, pageWidth > 0, scale > 0 else { return nil }
         let width = pageWidth * scale
         return (viewWidth - width) / 2...(viewWidth + width) / 2
+    }
+
+    /// EP196: the column `column` (the worksheet view's points) on a page `pageSize` points big, shown at `scale` view
+    /// points a page point and centred in a view `viewWidth` points wide, as the PDF view lays a page out at its notes
+    /// fit: in the page's own points (origin top left), from `top` down, cut to the page. Nil when none of it is on the
+    /// page or nothing has a size.
+    public static func pageColumn(_ column: CGRect, viewWidth: CGFloat, pageSize: CGSize, scale: CGFloat,
+                                  top: CGFloat) -> CGRect? {
+        guard viewWidth > 0, scale > 0, pageSize.width > 0, pageSize.height > 0 else { return nil }
+        let left = (viewWidth - pageSize.width * scale) / 2
+        let onPage = CGRect(x: (column.minX - left) / scale, y: top, width: column.width / scale, height: column.height / scale)
+            .intersection(CGRect(origin: .zero, size: pageSize))
+        guard !onPage.isNull, onPage.width > 0, onPage.height > 0 else { return nil }
+        return onPage
     }
 
     /// A rect in the worksheet view's points, as the recording shows it, in recorded pixels.

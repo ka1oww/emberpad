@@ -10,6 +10,12 @@ import EmberSyncKit
 // which part of which page of `original.pdf` it shows (`PageExcerpt`, in `pages.json`), and draws it from that PDF
 // as vectors each time the worksheet opens, so it is as sharp as the worksheet at any zoom, in the student view, on
 // the Mac and in exports. The selected ink is copied onto the new page as ink, which stays editable.
+//
+// EP196: Teach (Recording), beside Teach in the lasso's menu, does the same onto Recording Pages' paper (A3 blank) for
+// the talk-over videos: the question goes at the top of the recording column (`RecordingColumn`) as the iPad shows it,
+// scaled to the column's width, with the rest of the column below it to write in, and the page lands with the
+// question's top at the column's top. Its page is an ordinary Teach page in `pages.json`; its paper is what shows the
+// column on it (`PageEntry.isRecordingPage`).
 
 /// What one Teach adds: the new page's paper, the part of the worksheet it shows, and the ink copied onto it.
 struct TeachRequest: Equatable {
@@ -19,6 +25,9 @@ struct TeachRequest: Equatable {
     let excerpt: PageExcerpt
     /// The selected ink, carried onto the new page (`PKDrawing.dataRepresentation()`), or nil when none was selected.
     let ink: Data?
+    /// EP196: Teach (Recording): the question is in the recording column, and the page lands with it at the column's
+    /// top.
+    var recording = false
 
     /// The new page goes straight after the page the loop was drawn on.
     var index: Int { sourcePage + 1 }
@@ -27,6 +36,8 @@ struct TeachRequest: Equatable {
 enum TeachPage {
     /// The captain's paper, the one Add Page offers first: A3 squared, portrait, white.
     static let paper = PaperTemplate.a3Squared
+    /// EP196: Teach (Recording)'s paper, Recording Pages' own: A3 blank, portrait, white.
+    static let recordingPaper = RecordingPages.template
 
     /// Where the question's top left goes: on the second grid line in from the page's top and left edges (about 10 mm).
     static func origin(on template: PaperTemplate) -> CGPoint {
@@ -51,14 +62,25 @@ enum TeachPage {
             .concatenating(CGAffineTransform(translationX: origin.x, y: origin.y))
     }
 
+    /// EP196: carries a question boxed by `box` to the top left of `area` (page points), scaled, larger or smaller, to
+    /// `area`'s width, or to its height when the question is the taller of the two in proportion: in proportion, and
+    /// never outside it.
+    static func placement(of box: CGRect, filling area: CGRect) -> CGAffineTransform {
+        let scale = min(area.width / box.width, area.height / box.height)
+        return CGAffineTransform(translationX: -box.minX, y: -box.minY)
+            .concatenating(CGAffineTransform(scaleX: scale, y: scale))
+            .concatenating(CGAffineTransform(translationX: area.minX, y: area.minY))
+    }
+
     /// The part of page `entry`, shown as `page`, inside `lasso` (its drawing space: page points as shown, origin top
     /// left), placed on `template`, with the transform that carries the page's ink to the same place. Nil on plain
-    /// paper, which holds nothing of the worksheet, or for a loop with no inside.
-    static func excerpt(lasso: [CGPoint], entry: PageEntry, page: PDFPage,
-                        on template: PaperTemplate = paper) -> (excerpt: PageExcerpt, ink: CGAffineTransform)? {
+    /// paper, which holds nothing of the worksheet, or for a loop with no inside. With `area` (EP196, the recording
+    /// column on the new page) it fills that area's width instead, at its top left.
+    static func excerpt(lasso: [CGPoint], entry: PageEntry, page: PDFPage, on template: PaperTemplate = paper,
+                        filling area: CGRect? = nil) -> (excerpt: PageExcerpt, ink: CGAffineTransform)? {
         let loop = simplified(lasso)
         guard loop.count >= 3, let box = LassoGeometry.bounds(of: loop), box.width >= 1, box.height >= 1 else { return nil }
-        let place = placement(of: box, on: template)
+        let place = area.map { placement(of: box, filling: $0) } ?? placement(of: box, on: template)
         let base: PageExcerpt
         /// From the base's PDF page, as drawn, to this page as shown.
         let shown: CGAffineTransform

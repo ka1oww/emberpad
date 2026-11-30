@@ -44,6 +44,9 @@ protocol WorksheetPageRenderer: AnyObject {
     var pageUndo: PageUndo? { get set }
     /// EP153: how far above `startPage`'s top the view lands, so the top of the page shows below the floating palette.
     var startPageLeadIn: CGFloat { get set }
+    /// EP196: `startPage` is a Teach (Recording) page: the view lands with its question's top at the top of the
+    /// recording column instead.
+    var startPageInRecordingColumn: Bool { get set }
 }
 
 /// EP153: a page edit's undo, kept below the ink's undo steps rather than among them: landing ink pops and drops
@@ -864,14 +867,19 @@ extension EditorScreen {
     }
 
     /// EP153: the lasso's Teach. Adds the Teach page straight after the page the lasso was drawn on, turns to it with
-    /// the pen in hand, and makes removing it the first undo. The page the lasso was on is left as it was.
+    /// the pen in hand, and makes removing it the first undo. The page the lasso was on is left as it was. EP196: Teach
+    /// (Recording) does the same with its Recording Pages page, landing with the question at the recording column's top.
     private func teach(_ request: TeachRequest) {
         guard canAddPages else { return }
         editPages(.teach(request), show: request.index) { next, made in
             guard let added = next.page(at: request.index)?.id else { return }
             if tools.current == .lasso { tools.select(.pen) }
-            // The question is at the page's top, which would land under the palette at the top of the view.
-            made.startPageLeadIn = TeachPage.landingLeadIn
+            if request.recording {
+                made.startPageInRecordingColumn = true
+            } else {
+                // The question is at the page's top, which would land under the palette at the top of the view.
+                made.startPageLeadIn = TeachPage.landingLeadIn
+            }
             made.pageUndo = PageUndo(name: "Teach", page: request.index) {
                 editPages(.remove(added), show: request.sourcePage)
             }

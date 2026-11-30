@@ -526,11 +526,15 @@ final class InkSelectionController {
     /// The edit menu, in GoodNotes' order. GoodNotes' overflow (Take
     /// Screenshot, Add Element, Convert) is not offered yet; Teach (EP153)
     /// takes Take Screenshot's place at the end, when the lasso holds the
-    /// worksheet's printed content, and is the whole menu of an area with no ink.
+    /// worksheet's printed content, and is the whole menu of an area with no ink. Teach (Recording) (EP196) follows it,
+    /// for the talk-over videos.
     private func menuActions() -> [SelectionAction] {
         guard let selection else { return [] }
         let teach = isTeachable(selection) ? [
-            SelectionAction(title: "Teach", symbol: "graduationcap") { [weak self] in self?.teachSelection() }
+            SelectionAction(title: "Teach", symbol: "graduationcap") { [weak self] in self?.teachSelection() },
+            SelectionAction(title: "Teach (Recording)", symbol: "record.circle") { [weak self] in
+                self?.teachSelection(recording: true)
+            }
         ] : []
         return selection.indices.isEmpty ? teach : inkActions() + teach
     }
@@ -547,7 +551,8 @@ final class InkSelectionController {
 
     /// EP153: Teach. The worksheet inside the lasso, and the ink selected with it, go onto a new A3 squared page after
     /// this one (`PDFOverlayPageController.teach`). The selection and its page are left as they are, and closed.
-    func teachSelection() {
+    /// EP196: `recording` is Teach (Recording), onto a Recording Pages page in the recording column.
+    func teachSelection(recording: Bool = false) {
         guard let host else { return }
         // Ink still waiting to land goes first, so the strokes read are the page's own.
         host.landInkEdits()
@@ -555,7 +560,7 @@ final class InkSelectionController {
         let strokes = SelectionEdit.strokes(of: canvas.drawing, at: selection.indices)
         let lasso = selection.outline.map { $0.applying(selection.box.transform) }
         dismiss()
-        host.teach(page: selection.page, lasso: lasso, strokes: strokes)
+        host.teach(page: selection.page, lasso: lasso, strokes: strokes, recording: recording)
     }
 
     /// Cut, Copy, Delete, Duplicate, Resize and Color, for selected ink.

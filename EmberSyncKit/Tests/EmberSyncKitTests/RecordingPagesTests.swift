@@ -131,6 +131,56 @@ struct RecordingColumnTests {
         #expect(abs(measured.minY - 115) < 0.001 && abs(measured.height - 850) < 0.001)
     }
 
+    /// EP196: Teach (Recording) puts its question in the column on the new page. On the measured iPad Air view in
+    /// landscape, in a Recording Pages worksheet (A3 notes), the column is 14.5 to 481.7 page points across, which the
+    /// recording shows at x 90 to 1090; in an A4 worksheet the A3 page shows at the A4 notes' fit, overflowing the view,
+    /// so the same column is narrower in the A3 page's points and further in.
+    @Test func theColumnOnANewA3PageAtTheNotesFit() throws {
+        let a3 = CGSize(width: Self.a3Width, height: 1_191)
+        let size = Self.measuredAirView
+        let fit = size.width / (Self.a3Width + 48)
+        let paper = try #require(Self.paper(pageWidth: Self.a3Width, in: size))
+        let column = try #require(RecordingColumn.viewColumn(viewSize: size, paper: paper))
+        let onPage = try #require(RecordingColumn.pageColumn(column, viewWidth: size.width, pageSize: a3, scale: fit, top: 28.57))
+        #expect(abs(onPage.minX - 14.53) < 0.01 && abs(onPage.width - 467.21) < 0.01, "\(onPage)")
+        #expect(abs(onPage.minY - 28.57) < 0.001 && abs(onPage.height - 526.5 / fit) < 0.1)
+        // Back on the screen and into the recording: the page's left edge is centred at the fit.
+        let left = (size.width - Self.a3Width * fit) / 2
+        let inView = CGRect(x: left + onPage.minX * fit, y: column.minY, width: onPage.width * fit, height: column.height)
+        let recorded = RecordingColumn.toRecorded(inView, viewSize: size)
+        #expect(abs(recorded.minX - 90) < 0.01 && abs(recorded.maxX - 1_090) < 0.01 && abs(recorded.minY - 115) < 0.01)
+
+        // An A4 worksheet: the A3 page shows at the A4 notes' fit, wider than the view.
+        let a4Fit = size.width / (Self.a4Width + 48)
+        let a4Paper = try #require(Self.paper(pageWidth: Self.a4Width, in: size))
+        let a4Column = try #require(RecordingColumn.viewColumn(viewSize: size, paper: a4Paper))
+        let inA4 = try #require(RecordingColumn.pageColumn(a4Column, viewWidth: size.width, pageSize: a3, scale: a4Fit, top: 28.57))
+        #expect(abs(inA4.width - a4Column.width / a4Fit) < 0.001)
+        #expect(abs((size.width - Self.a3Width * a4Fit) / 2 + inA4.minX * a4Fit - a4Column.minX) < 0.001)
+        #expect(inA4.minX > onPage.minX && inA4.width < onPage.width)
+
+        // Cut to the page, and nil when none of it is on the page or nothing has a size.
+        let wide = try #require(RecordingColumn.pageColumn(CGRect(x: -500, y: 0, width: 2_000, height: 400), viewWidth: size.width,
+                                                           pageSize: a3, scale: fit, top: 10))
+        #expect(wide.minX == 0 && abs(wide.maxX - Self.a3Width) < 0.001)
+        #expect(RecordingColumn.pageColumn(CGRect(x: 2_000, y: 0, width: 100, height: 100), viewWidth: size.width, pageSize: a3,
+                                           scale: fit, top: 10) == nil)
+        #expect(RecordingColumn.pageColumn(column, viewWidth: 0, pageSize: a3, scale: fit, top: 10) == nil)
+        #expect(RecordingColumn.pageColumn(column, viewWidth: size.width, pageSize: a3, scale: 0, top: 10) == nil)
+    }
+
+    /// EP196: a Teach (Recording) page is an added page with a question on Recording Pages' paper; plain Teach's A3
+    /// squared page, plain added paper and the PDF's own pages are not.
+    @Test func aRecordingPageIsAQuestionOnRecordingPagesPaper() {
+        let excerpt = PageExcerpt(pdfPage: 0, rotation: 0, clips: [[.zero, CGPoint(x: 10, y: 0), CGPoint(x: 10, y: 10)]],
+                                  transform: .identity)
+        let recording = PageEntry(id: "r", pdfPage: nil, template: RecordingPages.template, hasInk: false, excerpt: excerpt)
+        #expect(recording.isRecordingPage)
+        #expect(!PageEntry(id: "t", pdfPage: nil, template: .a3Squared, hasInk: false, excerpt: excerpt).isRecordingPage)
+        #expect(!PageEntry.template(RecordingPages.template).isRecordingPage)
+        #expect(!PageEntry.pdf(0).isRecordingPage)
+    }
+
     /// The recorded paper, x from its left to its right edge, of a Recording Pages page (A3) and of an ordinary A4
     /// worksheet at their notes fit, on both iPad Air views: what the lesson recording holds of the page.
     @Test func theRecordedPaperOfRecordingPagesAndOfAnA4Worksheet() throws {
