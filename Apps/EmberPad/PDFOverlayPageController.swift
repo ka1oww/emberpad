@@ -1,6 +1,7 @@
 import UIKit
 import PDFKit
 import PencilKit
+import EmberSyncKit
 
 @MainActor
 final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @preconcurrency PDFPageOverlayViewProvider, PKCanvasViewDelegate, UIPencilInteractionDelegate, UIGestureRecognizerDelegate {
@@ -222,6 +223,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
             pdfView.topAnchor.constraint(equalTo: view.topAnchor), pdfView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             pdfView.leadingAnchor.constraint(equalTo: view.leadingAnchor), pdfView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
+        if session.record.isRecordingPages { addRecordingColumnGuide() }
         pdfView.pageOverlayViewProvider = self // Must precede document assignment.
         pdfView.usePageViewController(false)
         pdfView.isInMarkupMode = true
@@ -330,9 +332,32 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         publishPage()
     }
 
+    /// EP195: a Recording Pages worksheet's column, over the PDF view and exactly its size, on the iPad only.
+    private(set) var recordingColumnGuide: RecordingColumnGuide?
+
+    private func addRecordingColumnGuide() {
+        let guide = RecordingColumnGuide()
+        guide.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(guide)
+        NSLayoutConstraint.activate([
+            guide.topAnchor.constraint(equalTo: pdfView.topAnchor), guide.bottomAnchor.constraint(equalTo: pdfView.bottomAnchor),
+            guide.leadingAnchor.constraint(equalTo: pdfView.leadingAnchor), guide.trailingAnchor.constraint(equalTo: pdfView.trailingAnchor)
+        ])
+        recordingColumnGuide = guide
+    }
+
+    /// The paper the guide's column must start on: the narrowest page's edges at the notes fit, centred as the PDF
+    /// view lays it out, so the column is on the paper of every page and does not move when the page scrolls or zooms.
+    private func updateRecordingColumnPaper() {
+        guard let guide = recordingColumnGuide, let fit = notesFit, let document = pdfView.document else { return }
+        let narrowest = (0..<document.pageCount).compactMap { document.page(at: $0)?.displayedSize.width }.filter { $0 > 0 }.min()
+        guide.paper = narrowest.flatMap { RecordingColumn.paperEdges(viewWidth: pdfView.bounds.width, pageWidth: $0, scale: fit) }
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         fitNotes()
+        updateRecordingColumnPaper()
         observeScrolling()
         viewportThrottle.signal() // Rotation and split-view resizes move the visible rect too.
     }

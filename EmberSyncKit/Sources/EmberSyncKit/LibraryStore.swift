@@ -200,11 +200,25 @@ public actor LibraryStore {
     /// It is flagged `isGridNotebook`, so it stays on the iPad (see `GridNotebook`).
     @discardableResult
     public func createGridNotebook(pdf: Data, title: String? = nil, now: Date = Date()) throws -> DocumentRecord {
+        try createNotebook(pdf: pdf, subject: GridNotebook.subject, defaultTitle: GridNotebook.defaultTitle, title: title, now: now)
+    }
+
+    /// EP195: starts a Recording Pages worksheet: a grid notebook (iPad only, renamed and deleted from its card) whose
+    /// `original.pdf` is `pdf`, the one-page paper `RecordingPages.template` the app draws, filed in
+    /// `RecordingPages.subject` and named `RecordingPages.defaultTitle`, or `title` when given, made unique as a grid
+    /// notebook's name is. Its subject makes it `isRecordingPages`.
+    @discardableResult
+    public func createRecordingPages(pdf: Data, title: String? = nil, now: Date = Date()) throws -> DocumentRecord {
+        try createNotebook(pdf: pdf, subject: RecordingPages.subject, defaultTitle: RecordingPages.defaultTitle, title: title,
+                           now: now)
+    }
+
+    private func createNotebook(pdf: Data, subject: String, defaultTitle: String, title: String?, now: Date) throws -> DocumentRecord {
         guard !pdf.isEmpty else { throw LibraryError.invalidDocument }
         let id = UUID()
-        let source = try SourcePath(classFolder: GridNotebook.subject, relativePath: id.uuidString + ".pdf")
+        let source = try SourcePath(classFolder: subject, relativePath: id.uuidString + ".pdf")
         let entry = try ManifestEntry(source: source, sha256: .digest(pdf), size: Int64(pdf.count), modifiedAt: now)
-        let base = title.flatMap(GridNotebook.cleanTitle) ?? GridNotebook.defaultTitle
+        let base = title.flatMap(GridNotebook.cleanTitle) ?? defaultTitle
         let record = DocumentRecord(id: id, source: entry, pageCount: 1, importedAt: now,
                                     title: GridNotebook.uniqueTitle(base, existing: try documents()), isGridNotebook: true)
         try create(record, pdf: pdf)

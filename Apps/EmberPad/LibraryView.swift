@@ -157,6 +157,16 @@ struct LibraryView: View {
         }
     }
 
+    /// EP195: New › Recording Pages, the worksheet for the talk-over videos. It opens straight onto its first page, and
+    /// Recording Pages is the folder the library shows when it closes.
+    private func startRecordingPages() {
+        Task {
+            guard let id = await library.newRecordingPages() else { return }
+            library.sidebarSelection = .subject(RecordingPages.subject)
+            navigator.openFromCard(id, reduceMotion: reduceMotion)
+        }
+    }
+
     // MARK: - Sidebar
 
     private var sidebar: some View {
@@ -297,9 +307,10 @@ struct LibraryView: View {
                 if library.isImporting {
                     ProgressView()
                 } else {
-                    // EP188: + is GoodNotes' New: a grid notebook to teach on, or Import PDF (EP165).
+                    // EP188: + is GoodNotes' New: a grid notebook to teach on, Recording Pages to record on (EP195), or Import PDF (EP165).
                     Menu {
                         Button("Grid Notebook", systemImage: "squareshape.split.3x3") { startGridNotebook() }
+                        Button("Recording Pages", systemImage: "rectangle.leadinghalf.inset.filled") { startRecordingPages() }
                         Button("Import PDF", systemImage: "square.and.arrow.down") { startImport() }
                     } label: {
                         Label("New", systemImage: "plus")
@@ -929,15 +940,19 @@ private struct LibraryCardCell: View {
             }
             .disabled(record.role != .student || flattenedExport.isExporting)
         }
-        .alert("Rename Grid Notebook", isPresented: $renaming) {
+        .alert(record.isRecordingPages ? "Rename Recording Pages" : "Rename Grid Notebook", isPresented: $renaming) {
             TextField("Name", text: $draftTitle)
             Button("Cancel", role: .cancel) {}
             Button("Rename") { Task { await library.renameGridNotebook(record.id, to: draftTitle) } }
         }
         .confirmationDialog("Delete \u{201C}\(record.title)\u{201D}?", isPresented: $confirmDelete, titleVisibility: .visible) {
-            Button("Delete Grid Notebook", role: .destructive) { Task { await library.deleteGridNotebook(record.id) } }
+            Button(record.isRecordingPages ? "Delete Recording Pages" : "Delete Grid Notebook", role: .destructive) {
+                Task { await library.deleteGridNotebook(record.id) }
+            }
         } message: {
-            Text("Its pages and ink are deleted from this iPad. Grid notebooks are never sent to your Mac, so there is no other copy.")
+            Text(record.isRecordingPages
+                 ? "Its pages and ink are deleted from this iPad. Recording Pages are never sent to your Mac, so there is no other copy."
+                 : "Its pages and ink are deleted from this iPad. Grid notebooks are never sent to your Mac, so there is no other copy.")
         }
         .flattenedExportSheet(flattenedExport)
         .task(id: ThumbnailCache.key(for: record)) {
