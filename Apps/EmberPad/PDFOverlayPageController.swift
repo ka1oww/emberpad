@@ -182,6 +182,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     var onPageChange: ((Int) -> Void)?
     var startPage: Int?
     var startPageLeadIn: CGFloat = 0
+    var startPageInRecordingColumn = false
     /// EP121: where this worksheet is remembered as left (page, scroll and zoom), read when it appears and written as
     /// it is left. Nil (as in tests) remembers nothing.
     var readingPositions: ReadingPositions?
@@ -223,7 +224,8 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
             pdfView.topAnchor.constraint(equalTo: view.topAnchor), pdfView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             pdfView.leadingAnchor.constraint(equalTo: view.leadingAnchor), pdfView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
-        if session.record.isRecordingPages { addRecordingColumnGuide() }
+        // EP196: a worksheet with a Teach (Recording) page shows the column while that page is in view.
+        if session.record.isRecordingPages || session.pages.pages.contains(where: \.isRecordingPage) { addRecordingColumnGuide() }
         pdfView.pageOverlayViewProvider = self // Must precede document assignment.
         pdfView.usePageViewController(false)
         pdfView.isInMarkupMode = true
@@ -311,6 +313,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 goToPage(page, leadIn: startPageLeadIn)
+                if startPageInRecordingColumn { putExcerptAtRecordingColumnTop(page: page) }
                 positionRestored = true
             }
         } else if !positionRestored {
@@ -344,14 +347,61 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
             guide.leadingAnchor.constraint(equalTo: pdfView.leadingAnchor), guide.trailingAnchor.constraint(equalTo: pdfView.trailingAnchor)
         ])
         recordingColumnGuide = guide
+        updateRecordingColumnGuideShown()
+    }
+
+    /// EP196: the guide shows over all of a Recording Pages worksheet, and over any other worksheet only while a Teach
+    /// (Recording) page is the page in view.
+    private func updateRecordingColumnGuideShown() {
+        recordingColumnGuide?.isHidden = !(session.record.isRecordingPages || session.page(at: currentPage)?.isRecordingPage == true)
     }
 
     /// The paper the guide's column must start on: the narrowest page's edges at the notes fit, centred as the PDF
     /// view lays it out, so the column is on the paper of every page and does not move when the page scrolls or zooms.
     private func updateRecordingColumnPaper() {
-        guard let guide = recordingColumnGuide, let fit = notesFit, let document = pdfView.document else { return }
-        let narrowest = (0..<document.pageCount).compactMap { document.page(at: $0)?.displayedSize.width }.filter { $0 > 0 }.min()
-        guide.paper = narrowest.flatMap { RecordingColumn.paperEdges(viewWidth: pdfView.bounds.width, pageWidth: $0, scale: fit) }
+        guard let guide = recordingColumnGuide else { return }
+        guide.paper = recordingColumnPaper()
+    }
+
+    /// The narrowest page's edges, and of a page `extraWidth` wide too when given, at the notes fit (see
+    /// `updateRecordingColumnPaper`). Nil before the worksheet has laid out.
+    private func recordingColumnPaper(extraWidth: CGFloat? = nil) -> ClosedRange<CGFloat>? {
+        guard let fit = notesFit, let document = pdfView.document else { return nil }
+        let widths = (0..<document.pageCount).compactMap { document.page(at: $0)?.displayedSize.width } + [extraWidth].compactMap { $0 }
+        let narrowest = widths.filter { $0 > 0 }.min()
+        return narrowest.flatMap { RecordingColumn.paperEdges(viewWidth: pdfView.bounds.width, pageWidth: $0, scale: fit) }
+    }
+
+    /// EP196: the recording column in the worksheet view's points, as the guide marks it. Nil before the worksheet has
+    /// laid out.
+    var recordingViewColumn: CGRect? {
+        RecordingColumn.viewColumn(viewSize: pdfView.bounds.size, paper: recordingColumnPaper())
+    }
+
+    /// EP196: where Teach (Recording)'s question goes on a new page of `template` paper: the recording column as the
+    /// worksheet view shows it now, on that page as the PDF view lays it out at the notes fit (centred), from the
+    /// Teach origin's height down. Nil before the worksheet has laid out.
+    func recordingColumn(onNewPageOf template: PaperTemplate) -> CGRect? {
+        guard let fit = notesFit,
+              let column = RecordingColumn.viewColumn(viewSize: pdfView.bounds.size,
+                                                      paper: recordingColumnPaper(extraWidth: template.pageSize.width))
+        else { return nil }
+        return RecordingColumn.pageColumn(column, viewWidth: pdfView.bounds.width, pageSize: template.pageSize, scale: fit,
+                                          top: TeachPage.origin(on: template).y)
+    }
+
+    /// EP196: scrolls page `index`, a Teach (Recording) page just landed on, so its question's top is at the top of the
+    /// recording column on the screen, where the guide marks it.
+    private func putExcerptAtRecordingColumnTop(page index: Int) {
+        guard let excerpt = session.page(at: index)?.excerpt, let page = session.pdf.page(at: index),
+              let column = recordingViewColumn, let scrollView = Self.firstScrollView(in: pdfView) else { return }
+        pdfView.layoutIfNeeded()
+        let bounds = page.bounds(for: pdfView.displayBox)
+        // Page space has its origin at the bottom left; the excerpt's, at the top left.
+        let top = pdfView.convert(CGPoint(x: bounds.minX, y: bounds.maxY - excerpt.placedBounds.minY), from: page).y
+        let inset = scrollView.adjustedContentInset
+        let highest = max(-inset.top, scrollView.contentSize.height + inset.bottom - scrollView.bounds.height)
+        scrollView.contentOffset.y = min(max(scrollView.contentOffset.y + top - column.minY, -inset.top), highest)
     }
 
     override func viewDidLayoutSubviews() {
@@ -961,12 +1011,16 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     }
 
     /// Asks the editor for a Teach page after `page`: what is inside `lasso` there, with `strokes` (the selected ink,
-    /// as shown) carried onto it. The page itself is left as it is.
-    func teach(page: Int, lasso: [CGPoint], strokes: [PKStroke]) {
+    /// as shown) carried onto it. The page itself is left as it is. EP196: `recording` (Teach (Recording)) puts it on
+    /// Recording Pages' paper instead, at the top of the recording column and as wide as it.
+    func teach(page: Int, lasso: [CGPoint], strokes: [PKStroke], recording: Bool = false) {
+        let template = recording ? TeachPage.recordingPaper : TeachPage.paper
+        let area = recording ? recordingColumn(onNewPageOf: template) : nil
         guard canTeach(page: page, lasso: lasso), let entry = session.page(at: page), let pdfPage = session.pdf.page(at: page),
-              let made = TeachPage.excerpt(lasso: lasso, entry: entry, page: pdfPage) else { return }
-        onTeach?(TeachRequest(sourcePage: page, template: TeachPage.paper, excerpt: made.excerpt,
-                              ink: TeachPage.ink(strokes, by: made.ink)))
+              !recording || area != nil,
+              let made = TeachPage.excerpt(lasso: lasso, entry: entry, page: pdfPage, on: template, filling: area) else { return }
+        onTeach?(TeachRequest(sourcePage: page, template: template, excerpt: made.excerpt,
+                              ink: TeachPage.ink(strokes, by: made.ink), recording: recording))
     }
 
     // MARK: Search (EP63)
@@ -1046,6 +1100,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         let index = session.pdf.index(for: page)
         guard index != NSNotFound, index != currentPage else { return }
         currentPage = index
+        updateRecordingColumnGuideShown()
         guard scrollIsMoving() else { return settlePageChange(focusing: true) }
         // EP151: mid-scroll, only the student view follows at once (Present and the class view keep up with the
         // teacher). Focusing the page, the page pill and the saved reading position wait for the scroll to stop,

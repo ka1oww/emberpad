@@ -122,7 +122,7 @@ final class TeachTests: XCTestCase {
         XCTAssertEqual(selection.selection?.indices, [], "an area, with no ink")
         XCTAssertFalse(selection.overlay.isMovable, "the worksheet's print does not move")
         let actions = try XCTUnwrap(selection.overlay.menuActions?())
-        XCTAssertEqual(actions.map(\.title), ["Teach"])
+        XCTAssertEqual(actions.map(\.title), ["Teach", "Teach (Recording)"])
         actions[0].perform()
         XCTAssertNil(selection.selection, "Teach closes the selection")
         let request = try XCTUnwrap(requests.first)
@@ -156,9 +156,9 @@ final class TeachTests: XCTestCase {
         XCTAssertTrue(selection.select(page: 0, lasso: Self.mirrorQuestionLoop))
         XCTAssertEqual(selection.selection?.indices, [0])
         let actions = try XCTUnwrap(selection.overlay.menuActions?())
-        XCTAssertEqual(actions.map(\.title), ["Cut", "Copy", "Delete", "Duplicate", "Resize", "Color", "Teach"],
+        XCTAssertEqual(actions.map(\.title), ["Cut", "Copy", "Delete", "Duplicate", "Resize", "Color", "Teach", "Teach (Recording)"],
                        "Teach comes after the ink's own actions")
-        try XCTUnwrap(actions.last).perform()
+        try XCTUnwrap(actions.first { $0.title == "Teach" }).perform()
 
         let request = try XCTUnwrap(requests.first)
         let carried = try PKDrawing(data: try XCTUnwrap(request.ink))

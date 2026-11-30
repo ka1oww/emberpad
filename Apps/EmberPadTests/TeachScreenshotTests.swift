@@ -64,12 +64,12 @@ final class TeachScreenshotTests: XCTestCase {
         overlay.tap(at: canvas.pageSpace.convert(CGPoint(x: 230, y: 117), to: overlay))
         await wait { overlay.menuVisible }
         XCTAssertTrue(overlay.menuVisible, "a tap inside opens the menu")
-        XCTAssertEqual(overlay.menuActions?().map(\.title), ["Teach"])
+        XCTAssertEqual(overlay.menuActions?().map(\.title), ["Teach", "Teach (Recording)"])
         await pause(1.0)
         try save(window, "ep153-03-menu-teach")
 
         // Teach.
-        try XCTUnwrap(overlay.menuActions?().last).perform()
+        try XCTUnwrap(overlay.menuActions?().first { $0.title == "Teach" }).perform()
         await wait { library.liveSession(for: id).map { $0 !== first && $0.pdf.pageCount == 3 } ?? false }
         let edited = try XCTUnwrap(library.liveSession(for: id))
         XCTAssertEqual(edited.pdf.page(at: 1)?.bounds(for: .cropBox).size, CGSize(width: 842, height: 1191))
