@@ -24,6 +24,12 @@ final class RecordingColumnGuide: UIView {
     /// The column in this view's points, as last laid out; nil when the view has no size.
     private(set) var column: CGRect?
 
+    /// The paper's left and right edges in this view's points at the worksheet's notes fit (`RecordingColumn.paperEdges`),
+    /// so the column starts on the paper; nil before the worksheet has laid out.
+    var paper: ClosedRange<CGFloat>? {
+        didSet { if paper != oldValue { setNeedsLayout() } }
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false
@@ -44,7 +50,7 @@ final class RecordingColumnGuide: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         // The worksheet view's bounds are what the recording frames, and this view covers exactly that.
-        column = RecordingColumn.viewColumn(viewSize: bounds.size)
+        column = RecordingColumn.viewColumn(viewSize: bounds.size, paper: paper)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         wash.frame = bounds

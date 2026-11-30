@@ -68,13 +68,21 @@ final class RecordingPagesTests: XCTestCase {
         XCTAssertEqual(controller.pdfView.bounds.size, viewSize)
         XCTAssertFalse(guide.isUserInteractionEnabled)
         XCTAssertFalse(guide.isDescendant(of: controller.pdfView), "never drawn on a page")
+        // The column starts on the paper: the A3 page's edges as the PDF view lays it out at the notes fit.
+        let page = try XCTUnwrap(session.pdf.page(at: 0))
+        let fit = try XCTUnwrap(controller.notesFit)
+        let laidOut = controller.pdfView.convert(page.bounds(for: controller.pdfView.displayBox), from: page)
+        let paper = try XCTUnwrap(guide.paper)
+        XCTAssertEqual(paper, RecordingColumn.paperEdges(viewWidth: viewSize.width, pageWidth: page.displayedSize.width, scale: fit))
+        XCTAssertEqual(paper.lowerBound, laidOut.minX, accuracy: 0.5, "the paper's left edge as the PDF view shows it")
+        XCTAssertEqual(paper.upperBound, laidOut.maxX, accuracy: 0.5, "the paper's right edge as the PDF view shows it")
         let column = try XCTUnwrap(guide.column)
-        XCTAssertEqual(column, RecordingColumn.viewColumn(viewSize: viewSize))
+        XCTAssertEqual(column, RecordingColumn.viewColumn(viewSize: viewSize, paper: paper))
+        XCTAssertGreaterThanOrEqual(column.minX, laidOut.minX - 0.5, "the column starts on the paper")
 
         // Ink written in the middle of the column on the iPad's screen, placed on the page as the PDF view shows it now.
-        let recordedColumn = try XCTUnwrap(RecordingColumn.recordedColumn(viewSize: viewSize))
+        let recordedColumn = try XCTUnwrap(RecordingColumn.recordedColumn(viewSize: viewSize, paper: paper))
         let centre = CGPoint(x: recordedColumn.midX, y: recordedColumn.midY)
-        let page = try XCTUnwrap(session.pdf.page(at: 0))
         let pageHeight = page.bounds(for: .cropBox).height
         func pagePoint(recorded point: CGPoint) -> CGPoint {
             let onScreen = RecordingColumn.toView(CGRect(origin: point, size: .zero), viewSize: viewSize).origin
@@ -115,6 +123,13 @@ final class RecordingPagesTests: XCTestCase {
                            CGPoint(x: centre.x, y: recordedColumn.maxY + 40)]
         for point in outlineSamples + washSamples {
             XCTAssertGreaterThanOrEqual(try pixel(classImage, at: point).min, 250, "white paper at \(point) in the class view")
+        }
+        // The whole column is paper in the recording, its left edge too: none of it lies on the canvas beside the page.
+        let leftEdge = stride(from: recordedColumn.minY + 1.5, to: recordedColumn.maxY - 1, by: 85).map {
+            CGPoint(x: recordedColumn.minX + 1.5, y: $0)
+        } + [CGPoint(x: recordedColumn.minX + 1.5, y: recordedColumn.maxY - 1.5)]
+        for point in leftEdge {
+            XCTAssertGreaterThanOrEqual(try pixel(classImage, at: point).min, 250, "the column's left edge at \(point) is on the paper")
         }
 
         // On the iPad itself the outline and the wash are there.

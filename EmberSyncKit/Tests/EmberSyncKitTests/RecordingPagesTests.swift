@@ -18,8 +18,11 @@ struct RecordingColumnTests {
     /// header and the notebook tabs, by `RecordingPagesUITests`.
     static let measuredAirView = CGSize(width: 1_180, height: 669)
 
+    /// The same held upright (820 by 1180 points), measured by `RecordingPagesUITests`.
+    static let measuredPortraitAirView = CGSize(width: 820, height: 1_029)
+
     static let views: [CGSize] = [
-        airView, measuredAirView, CGSize(width: 1_180, height: 820), CGSize(width: 1_194, height: 834), CGSize(width: 1_376, height: 1_032),
+        airView, measuredAirView, measuredPortraitAirView, CGSize(width: 1_180, height: 820), CGSize(width: 1_194, height: 834), CGSize(width: 1_376, height: 1_032),
         CGSize(width: 1_210, height: 780), CGSize(width: 820, height: 1_180), CGSize(width: 694, height: 760),
         CGSize(width: 1_600, height: 600), CGSize(width: 1_366, height: 980)
     ]
@@ -82,6 +85,84 @@ struct RecordingColumnTests {
             #expect(abs(back.minX - recorded.minX) < 0.001 && abs(back.minY - recorded.minY) < 0.001, "\(size)")
             #expect(abs(back.width - recorded.width) < 0.001 && abs(back.height - recorded.height) < 0.001, "\(size)")
             #expect(CGRect(origin: .zero, size: size).insetBy(dx: -0.001, dy: -0.001).contains(view), "\(size): on screen")
+
+            // With the A3 paper, it is on the paper too, still as wide and as tall as it may be.
+            let paper = try #require(Self.paper(pageWidth: Self.a3Width, in: size))
+            let onPaper = try #require(RecordingColumn.recordedColumn(viewSize: size, paper: paper))
+            let paperArea = area.intersection(RecordingColumn.toRecorded(
+                CGRect(x: paper.lowerBound, y: 0, width: paper.upperBound - paper.lowerBound, height: size.height), viewSize: size))
+            #expect(paperArea.insetBy(dx: -0.001, dy: -0.001).contains(onPaper), "\(size): on the paper")
+            #expect(abs(onPaper.minX - paperArea.minX) < 0.001, "\(size): at the paper's or the crop's left edge")
+            #expect(abs((onPaper.minY - paperArea.minY) - (paperArea.maxY - onPaper.maxY)) < 0.001, "\(size): even top and bottom")
+            #expect(onPaper.width == min(RecordingColumn.maxWidth, paperArea.width), "\(size)")
+        }
+    }
+
+    /// A page's paper at the worksheet's notes fit, as the PDF view lays it out: the page fitted to the view's width with
+    /// the view's 24-point page margins either side (`pageBreakMargins`), and centred.
+    static func paper(pageWidth: CGFloat, in size: CGSize) -> ClosedRange<CGFloat>? {
+        RecordingColumn.paperEdges(viewWidth: size.width, pageWidth: pageWidth, scale: size.width / (pageWidth + 48))
+    }
+
+    static let a3Width: CGFloat = 842
+    static let a4Width: CGFloat = 595.28
+
+    /// Where the picture starts at the crop's edge (x 90), the PDF view's margin of grey canvas lies inside the crop, so
+    /// the column starts at the paper's edge instead: nothing can be written on the canvas.
+    @Test func theColumnStartsOnThePaperWhereTheCanvasBesideItIsInsideTheCrop() throws {
+        let paper = try #require(Self.paper(pageWidth: Self.a3Width, in: Self.airView))
+        #expect(abs(paper.lowerBound - 31.82) < 0.01 && abs(paper.upperBound - (1_180 - 31.82)) < 0.01)
+        let recorded = try #require(RecordingColumn.recordedColumn(viewSize: Self.airView, paper: paper))
+        #expect(abs(recorded.minX - 136.9) < 0.1 && abs(recorded.width - 1_000) < 0.001)
+        #expect(abs(recorded.minY - 115) < 0.001 && abs(recorded.height - 850) < 0.001)
+        let onPaper = RecordingColumn.toRecorded(CGRect(x: paper.lowerBound, y: 0, width: paper.upperBound - paper.lowerBound,
+                                                        height: Self.airView.height), viewSize: Self.airView)
+        #expect(abs(recorded.minX - onPaper.minX) < 0.001, "at the paper's left edge")
+        // Without the paper it would start 47 px left of it, on the canvas.
+        let atTheCrop = try #require(RecordingColumn.recordedColumn(viewSize: Self.airView))
+        #expect(abs(atTheCrop.minX - 90) < 0.001 && onPaper.minX - atTheCrop.minX > 46)
+        let view = try #require(RecordingColumn.viewColumn(viewSize: Self.airView, paper: paper))
+        #expect(abs(view.minX - paper.lowerBound) < 0.001)
+
+        // On the measured view the paper starts left of the crop, so the column stays at the crop's edge.
+        let measuredPaper = try #require(Self.paper(pageWidth: Self.a3Width, in: Self.measuredAirView))
+        let measured = try #require(RecordingColumn.recordedColumn(viewSize: Self.measuredAirView, paper: measuredPaper))
+        #expect(abs(measured.minX - 90) < 0.001 && abs(measured.width - 1_000) < 0.001)
+        #expect(abs(measured.minY - 115) < 0.001 && abs(measured.height - 850) < 0.001)
+    }
+
+    /// The recorded paper, x from its left to its right edge, of a Recording Pages page (A3) and of an ordinary A4
+    /// worksheet at their notes fit, on both iPad Air views: what the lesson recording holds of the page.
+    @Test func theRecordedPaperOfRecordingPagesAndOfAnA4Worksheet() throws {
+        func recordedPaper(_ width: CGFloat, _ size: CGSize) throws -> CGRect {
+            let paper = try #require(Self.paper(pageWidth: width, in: size))
+            return RecordingColumn.toRecorded(CGRect(x: paper.lowerBound, y: 0, width: paper.upperBound - paper.lowerBound,
+                                                     height: size.height), viewSize: size)
+        }
+        let a3 = try recordedPaper(Self.a3Width, Self.airView), a4 = try recordedPaper(Self.a4Width, Self.airView)
+        #expect(abs(a3.minX - 136.9) < 0.1 && abs(a3.maxX - 1_783.1) < 0.1)
+        #expect(abs(a4.minX - 154.9) < 0.1 && abs(a4.maxX - 1_765.1) < 0.1)
+        let a3m = try recordedPaper(Self.a3Width, Self.measuredAirView), a4m = try recordedPaper(Self.a4Width, Self.measuredAirView)
+        #expect(abs(a3m.minX - 58.9) < 0.1 && abs(a3m.maxX - 1_861.1) < 0.1)
+        #expect(abs(a4m.minX - 78.6) < 0.1 && abs(a4m.maxX - 1_841.4) < 0.1)
+        // Held upright the picture is narrower than the crop (x 529.7 to 1390.3, 1.050 px a point), so the paper bounds
+        // the column on both sides: the A3 paper is x 552.9 to 1367.1 and the column all of it, 814 by 850 pixels.
+        let upright = Self.measuredPortraitAirView
+        let a3p = try recordedPaper(Self.a3Width, upright), a4p = try recordedPaper(Self.a4Width, upright)
+        #expect(abs(a3p.minX - 552.9) < 0.1 && abs(a3p.maxX - 1_367.1) < 0.1)
+        #expect(abs(a4p.minX - 561.8) < 0.1 && abs(a4p.maxX - 1_358.2) < 0.1)
+        let uprightColumn = try #require(RecordingColumn.recordedColumn(viewSize: upright, paper: Self.paper(pageWidth: Self.a3Width, in: upright)))
+        #expect(abs(uprightColumn.minX - 552.9) < 0.1 && abs(uprightColumn.width - 814.2) < 0.1)
+        #expect(abs(uprightColumn.minY - 115) < 0.001 && abs(uprightColumn.height - 850) < 0.001)
+        // Every page the column could be on holds it: on every view, for A3 and the narrower A4.
+        for size in [Self.airView, Self.measuredAirView, upright] {
+            for width in [Self.a3Width, Self.a4Width] {
+                let paper = try #require(Self.paper(pageWidth: width, in: size))
+                let column = try #require(RecordingColumn.recordedColumn(viewSize: size, paper: paper))
+                let onPaper = try recordedPaper(width, size)
+                #expect(column.minX >= onPaper.minX - 0.001 && column.maxX <= onPaper.maxX + 0.001, "\(size), \(width)")
+                #expect(column.minX >= RecordingColumn.pageCrop.minX && column.maxX <= RecordingColumn.pageCrop.maxX)
+            }
         }
     }
 

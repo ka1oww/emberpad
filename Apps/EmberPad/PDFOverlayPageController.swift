@@ -1,6 +1,7 @@
 import UIKit
 import PDFKit
 import PencilKit
+import EmberSyncKit
 
 @MainActor
 final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @preconcurrency PDFPageOverlayViewProvider, PKCanvasViewDelegate, UIPencilInteractionDelegate, UIGestureRecognizerDelegate {
@@ -345,9 +346,18 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         recordingColumnGuide = guide
     }
 
+    /// The paper the guide's column must start on: the narrowest page's edges at the notes fit, centred as the PDF
+    /// view lays it out, so the column is on the paper of every page and does not move when the page scrolls or zooms.
+    private func updateRecordingColumnPaper() {
+        guard let guide = recordingColumnGuide, let fit = notesFit, let document = pdfView.document else { return }
+        let narrowest = (0..<document.pageCount).compactMap { document.page(at: $0)?.displayedSize.width }.filter { $0 > 0 }.min()
+        guide.paper = narrowest.flatMap { RecordingColumn.paperEdges(viewWidth: pdfView.bounds.width, pageWidth: $0, scale: fit) }
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         fitNotes()
+        updateRecordingColumnPaper()
         observeScrolling()
         viewportThrottle.signal() // Rotation and split-view resizes move the visible rect too.
     }

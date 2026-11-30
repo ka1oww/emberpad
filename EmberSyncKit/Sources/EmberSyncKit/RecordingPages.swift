@@ -32,7 +32,7 @@ extension DocumentRecord {
 /// worksheet view (the PDF view's bounds, in view points) aspect-fitted with no margin into the 1920 by 1080 frame. So
 /// one view point is `scale(viewSize:)` recorded pixels at any zoom or scroll, and a rect fixed on the iPad's screen
 /// is a rect fixed in the recording. The column is that rect: at most `maxWidth` by `maxHeight` recorded pixels,
-/// left-aligned in the tool's page crop and centred top to bottom, so the top and bottom margins match.
+/// left-aligned in the tool's page crop and on the paper, and centred top to bottom, so the top and bottom margins match.
 public enum RecordingColumn {
     /// The lesson recording's frame (`LessonSegmentWriter.Settings`), in pixels.
     public static let recordedFrame = CGSize(width: 1_920, height: 1_080)
@@ -58,10 +58,20 @@ public enum RecordingColumn {
         viewSize.width > 0 ? picture(viewSize: viewSize).width / viewSize.width : 0
     }
 
-    /// The column in recorded pixels: inside both the tool's page crop and the picture, starting at their left edge,
-    /// at most `maxWidth` wide and `maxHeight` tall, centred top to bottom. Nil when the view has no size.
-    public static func recordedColumn(viewSize: CGSize) -> CGRect? {
-        let area = pageCrop.intersection(picture(viewSize: viewSize))
+    /// The column in recorded pixels: inside the tool's page crop, the picture and the paper, starting at the left edge
+    /// of all three, at most `maxWidth` wide and `maxHeight` tall, centred top to bottom. Nil when the view has no size.
+    ///
+    /// `paper` is the page's left and right edges in the worksheet view's points at the zoom the worksheet opens at
+    /// (`paperEdges`): the PDF view keeps a margin of the worksheet's grey canvas beside the page, and nothing can be
+    /// written there, so a column starting at the crop's edge would begin off the paper wherever the picture starts at
+    /// it (an 1180 by 732 view puts the picture at x 90 and the A3 paper at x 137). Nil takes the crop and the picture only.
+    public static func recordedColumn(viewSize: CGSize, paper: ClosedRange<CGFloat>? = nil) -> CGRect? {
+        var area = pageCrop.intersection(picture(viewSize: viewSize))
+        if let paper, !area.isNull {
+            let edges = toRecorded(CGRect(x: paper.lowerBound, y: 0, width: paper.upperBound - paper.lowerBound, height: 0),
+                                   viewSize: viewSize)
+            area = area.intersection(CGRect(x: edges.minX, y: area.minY, width: edges.width, height: area.height))
+        }
         guard !area.isNull, area.width > 0, area.height > 0 else { return nil }
         let width = min(maxWidth, area.width)
         let height = min(maxHeight, area.height)
@@ -69,9 +79,18 @@ public enum RecordingColumn {
     }
 
     /// The column on the iPad, in the worksheet view's points (origin top left): what the guide marks.
-    public static func viewColumn(viewSize: CGSize) -> CGRect? {
-        guard let recorded = recordedColumn(viewSize: viewSize) else { return nil }
+    public static func viewColumn(viewSize: CGSize, paper: ClosedRange<CGFloat>? = nil) -> CGRect? {
+        guard let recorded = recordedColumn(viewSize: viewSize, paper: paper) else { return nil }
         return toView(recorded, viewSize: viewSize)
+    }
+
+    /// A page's left and right edges in a worksheet view `viewWidth` points wide, the page `pageWidth` points wide
+    /// shown at `scale` view points a page point and centred, as the PDF view lays a page out at its notes fit. Nil
+    /// for no size.
+    public static func paperEdges(viewWidth: CGFloat, pageWidth: CGFloat, scale: CGFloat) -> ClosedRange<CGFloat>? {
+        guard viewWidth > 0, pageWidth > 0, scale > 0 else { return nil }
+        let width = pageWidth * scale
+        return (viewWidth - width) / 2...(viewWidth + width) / 2
     }
 
     /// A rect in the worksheet view's points, as the recording shows it, in recorded pixels.
