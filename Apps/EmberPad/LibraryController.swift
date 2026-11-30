@@ -563,6 +563,20 @@ final class LibraryController: ObservableObject {
         }
     }
 
+    /// EP195: the library's New › Recording Pages: a worksheet of A3 blank paper to write the talk-over videos on, which
+    /// shows the recording column on the iPad. A grid notebook in every other way (iPad only, renamed and deleted from
+    /// its card), filed under Recording Pages. Returns its id, or nil when it could not be made, with the reason shown.
+    func newRecordingPages() async -> UUID? {
+        do {
+            let record = try await store.createRecordingPages(pdf: PaperTemplateRenderer.pdfData(for: RecordingPages.template))
+            await refresh()
+            return record.id
+        } catch {
+            showError(error.localizedDescription)
+            return nil
+        }
+    }
+
     /// Renames grid notebook `id` (a card's Rename…).
     func renameGridNotebook(_ id: UUID, to title: String) async {
         do { try await store.renameGridNotebook(id, to: title) } catch { showError(error.localizedDescription) }

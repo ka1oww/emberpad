@@ -222,6 +222,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
             pdfView.topAnchor.constraint(equalTo: view.topAnchor), pdfView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             pdfView.leadingAnchor.constraint(equalTo: view.leadingAnchor), pdfView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
+        if session.record.isRecordingPages { addRecordingColumnGuide() }
         pdfView.pageOverlayViewProvider = self // Must precede document assignment.
         pdfView.usePageViewController(false)
         pdfView.isInMarkupMode = true
@@ -328,6 +329,20 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         if let canvas = canvases[currentPage] { focus(canvas) }
         observeScrolling()
         publishPage()
+    }
+
+    /// EP195: a Recording Pages worksheet's column, over the PDF view and exactly its size, on the iPad only.
+    private(set) var recordingColumnGuide: RecordingColumnGuide?
+
+    private func addRecordingColumnGuide() {
+        let guide = RecordingColumnGuide()
+        guide.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(guide)
+        NSLayoutConstraint.activate([
+            guide.topAnchor.constraint(equalTo: pdfView.topAnchor), guide.bottomAnchor.constraint(equalTo: pdfView.bottomAnchor),
+            guide.leadingAnchor.constraint(equalTo: pdfView.leadingAnchor), guide.trailingAnchor.constraint(equalTo: pdfView.trailingAnchor)
+        ])
+        recordingColumnGuide = guide
     }
 
     override func viewDidLayoutSubviews() {

@@ -1,0 +1,93 @@
+import CoreGraphics
+import Foundation
+
+// EP195: Recording Pages. A worksheet to write on for the TikTok talk-over videos, which are cut from the Mac
+// Companion's landscape lesson recording (1920 by 1080). The talk-over tool takes the page from that frame and shrinks
+// it until all the ink of the whole video fits a 1080-wide portrait video, so writing kept inside a column about two
+// thirds of the page wide shows at full size instead of about 0.7x. A Recording Pages worksheet shows that column on
+// the iPad as a guide, and only on the iPad: the guide is a view over the worksheet, not paper or ink, so it never
+// reaches the class view, Present on Mac or the recording.
+//
+// It is a grid notebook in every other way (EP188): started from the library's New menu, iPad only, renamed and deleted
+// from its card. What makes it a Recording Pages worksheet is the subject it is filed in, which never changes.
+
+public enum RecordingPages {
+    /// The sidebar subject every Recording Pages worksheet is filed in.
+    public static let subject = "Recording Pages"
+    /// The name a new one takes; a second one is "Recording Pages (2)", and so on.
+    public static let defaultTitle = "Recording Pages"
+    /// The paper of its first page: A3 blank, portrait, white, so the recording holds nothing but the ink.
+    public static let template = PaperTemplate(kind: .blank, size: .a3)
+}
+
+extension DocumentRecord {
+    /// EP195: a Recording Pages worksheet, which shows the recording column on the iPad.
+    public var isRecordingPages: Bool { isGridNotebook && subject == RecordingPages.subject }
+}
+
+/// Where writing goes so the talk-over tool shows the page at full size (EP195), in the lesson recording's pixels and
+/// in the iPad's worksheet view.
+///
+/// The lesson recording draws the class view as Mirror Presenter Page (follow my view) frames it: the iPad's
+/// worksheet view (the PDF view's bounds, in view points) aspect-fitted with no margin into the 1920 by 1080 frame. So
+/// one view point is `scale(viewSize:)` recorded pixels at any zoom or scroll, and a rect fixed on the iPad's screen
+/// is a rect fixed in the recording. The column is that rect: at most `maxWidth` by `maxHeight` recorded pixels,
+/// left-aligned in the tool's page crop and centred top to bottom, so the top and bottom margins match.
+public enum RecordingColumn {
+    /// The lesson recording's frame (`LessonSegmentWriter.Settings`), in pixels.
+    public static let recordedFrame = CGSize(width: 1_920, height: 1_080)
+    /// The page the talk-over tool takes from that frame (x, y, width, height in recorded pixels; its `SRC_CROP`).
+    public static let pageCrop = CGRect(x: 90, y: 0, width: 1_520, height: 1_080)
+    /// The widest and tallest ink that shows at full size: the tool adds 40 px round the ink and fits it in a band
+    /// 1080 wide, with the band's height kept for its captions (the HQ report, 30 Nov 2026).
+    public static let maxWidth: CGFloat = 1_000
+    public static let maxHeight: CGFloat = 850
+
+    /// Where the worksheet view, `viewSize` points, lands in the recorded frame: aspect-fitted, centred, no margin.
+    /// The same arithmetic as the iPad's `MirrorGeometry.aspectFit` and the Mac's `PresentGeometry.aspectFit`.
+    public static func picture(viewSize: CGSize) -> CGRect {
+        guard viewSize.width > 0, viewSize.height > 0 else { return .zero }
+        let scale = min(recordedFrame.width / viewSize.width, recordedFrame.height / viewSize.height)
+        let size = CGSize(width: viewSize.width * scale, height: viewSize.height * scale)
+        return CGRect(x: (recordedFrame.width - size.width) / 2, y: (recordedFrame.height - size.height) / 2,
+                      width: size.width, height: size.height)
+    }
+
+    /// Recorded pixels per view point.
+    public static func scale(viewSize: CGSize) -> CGFloat {
+        viewSize.width > 0 ? picture(viewSize: viewSize).width / viewSize.width : 0
+    }
+
+    /// The column in recorded pixels: inside both the tool's page crop and the picture, starting at their left edge,
+    /// at most `maxWidth` wide and `maxHeight` tall, centred top to bottom. Nil when the view has no size.
+    public static func recordedColumn(viewSize: CGSize) -> CGRect? {
+        let area = pageCrop.intersection(picture(viewSize: viewSize))
+        guard !area.isNull, area.width > 0, area.height > 0 else { return nil }
+        let width = min(maxWidth, area.width)
+        let height = min(maxHeight, area.height)
+        return CGRect(x: area.minX, y: area.midY - height / 2, width: width, height: height)
+    }
+
+    /// The column on the iPad, in the worksheet view's points (origin top left): what the guide marks.
+    public static func viewColumn(viewSize: CGSize) -> CGRect? {
+        guard let recorded = recordedColumn(viewSize: viewSize) else { return nil }
+        return toView(recorded, viewSize: viewSize)
+    }
+
+    /// A rect in the worksheet view's points, as the recording shows it, in recorded pixels.
+    public static func toRecorded(_ rect: CGRect, viewSize: CGSize) -> CGRect {
+        let picture = picture(viewSize: viewSize)
+        let scale = scale(viewSize: viewSize)
+        return CGRect(x: picture.minX + rect.minX * scale, y: picture.minY + rect.minY * scale,
+                      width: rect.width * scale, height: rect.height * scale)
+    }
+
+    /// A rect in recorded pixels, in the worksheet view's points.
+    public static func toView(_ rect: CGRect, viewSize: CGSize) -> CGRect {
+        let picture = picture(viewSize: viewSize)
+        let scale = scale(viewSize: viewSize)
+        guard scale > 0 else { return .zero }
+        return CGRect(x: (rect.minX - picture.minX) / scale, y: (rect.minY - picture.minY) / scale,
+                      width: rect.width / scale, height: rect.height / scale)
+    }
+}
