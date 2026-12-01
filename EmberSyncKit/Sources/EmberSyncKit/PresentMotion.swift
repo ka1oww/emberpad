@@ -16,6 +16,8 @@ public struct PresentMotion: Sendable {
         /// When the iPad captured the frame, on the iPad's clock.
         public var time: TimeInterval
         public var frame: PresentFrame
+        /// Local playback metadata, never sent over the wire (EP203).
+        public var beginsDissolve = false
     }
 
     /// Frames kept: well over `PresentPlayback.delay` of the iPad's 30 Hz viewport.
@@ -68,7 +70,7 @@ public struct PresentMotion: Sendable {
             // Captured with the last frame (paper that became ready, say): it replaces it.
             samples[samples.count - 1].frame = frame
         } else {
-            samples.append(Sample(time: time, frame: frame))
+            samples.append(Sample(time: time, frame: frame, beginsDissolve: Self.abrupt(last.frame, frame)))
             if samples.count > Self.maxSamples { samples.removeFirst(samples.count - Self.maxSamples) }
         }
     }
@@ -88,6 +90,23 @@ public struct PresentMotion: Sendable {
             }
         }
         return nil
+    }
+
+    /// EP203: more than 25% scale change, or half a viewport's centre displacement, in one captured sample is
+    /// too large to interpolate safely. Compare in a shared page's space: changing the anchor page alone is no jump.
+    /// Slow pinches and scrolling stay on the continuous playback path, with no dissolve.
+    static func abrupt(_ a: PresentFrame, _ b: PresentFrame) -> Bool {
+        guard continuous(a, b), case .page(let pa) = a.view.screen, case .page(let pb) = b.view.screen,
+              let shared = sharedPage(pa, pb), shared.a.width > 0 else { return false }
+        let scale = shared.a.width / shared.b.width
+        let from = pa.visibleRect
+        let to = CGRect(x: shared.a.minX + (pb.visibleRect.minX - shared.b.minX) * scale,
+                        y: shared.a.minY + (pb.visibleRect.minY - shared.b.minY) * scale,
+                        width: pb.visibleRect.width * scale, height: pb.visibleRect.height * scale)
+        guard from.width > 0, from.height > 0, to.width > 0, to.height > 0 else { return false }
+        return max(from.width / to.width, to.width / from.width, from.height / to.height, to.height / from.height) > 1.25
+            || abs(from.midX - to.midX) > min(from.width, to.width) * 0.5
+            || abs(from.midY - to.midY) > min(from.height, to.height) * 0.5
     }
 }
 
@@ -110,11 +129,21 @@ public struct PresentPlayback: Sendable {
     /// Frames this close together are one continuous movement, which a late bunch must not skip over.
     static let continuousGap: TimeInterval = 0.1
 
+    /// EP203: explicitly timed, so the projector and every recorded frame draw the same short dissolve.
+    public static let dissolveDuration: TimeInterval = 0.25
+
+    public struct Dissolve: Sendable {
+        /// Stable for one dissolve, including a burst of sudden reversals inside it.
+        public var id: UInt64
+        public var progress: Double
+    }
+
     public struct Shown: Sendable {
         /// The frame to draw: the latest frame's identity with the played-back geometry. Nil before any frame.
         public var frame: PresentFrame?
         /// The picture will still move with no new update: keep refreshing.
         public var moving: Bool
+        public var dissolve: Dissolve? = nil
     }
 
     private var offset: TimeInterval?
@@ -125,6 +154,10 @@ public struct PresentPlayback: Sendable {
     public private(set) var late: TimeInterval = 0
     /// The iPad time drawn last.
     private var drawn: TimeInterval?
+    private var dissolveFloor: TimeInterval?
+    private var lastDissolveSample: TimeInterval?
+    private var activeDissolve: (id: UInt64, start: TimeInterval)?
+    private var dissolveID: UInt64 = 0
 
     public init() {}
 
@@ -135,10 +168,18 @@ public struct PresentPlayback: Sendable {
         guard let latest = scene.frame, let last = motion.samples.last, last.frame == latest, let target = motion.offset else {
             wasMoving = false
             drawn = nil
+            activeDissolve = nil
+            lastDissolveSample = nil
+            dissolveFloor = nil
             return Shown(frame: scene.frame, moving: false)
         }
         let elapsed = min(max(now - (lastNow ?? now), 0), 0.1)
         let sameClock = epoch == motion.clockEpoch
+        if !sameClock || dissolveFloor != motion.floor {
+            activeDissolve = nil
+            lastDissolveSample = nil
+            dissolveFloor = motion.floor
+        }
         if let current = offset, sameClock, wasMoving, abs(current - target) < 0.5 {
             let step = elapsed * Self.slewRate
             offset = current + min(max(target - current, -step), step)
@@ -162,9 +203,23 @@ public struct PresentPlayback: Sendable {
             }
         }
         let frame = Self.frame(in: motion.samples, at: playhead)
+        if let active = activeDissolve, playhead >= active.start + Self.dissolveDuration { activeDissolve = nil }
+        if let jump = motion.samples.last(where: { $0.beginsDissolve && $0.time <= playhead }),
+           jump.time > (lastDissolveSample ?? -.infinity) {
+            lastDissolveSample = jump.time
+            // One bounded dissolve per burst. Further jumps change the destination, without stacking copies of
+            // old viewports or keeping the old picture alive indefinitely during a fast pinch/reversal.
+            if activeDissolve == nil, playhead < jump.time + Self.dissolveDuration {
+                dissolveID &+= 1
+                activeDissolve = (dissolveID, jump.time)
+            }
+        }
+        let dissolve = activeDissolve.map {
+            Dissolve(id: $0.id, progress: min(max((playhead - $0.start) / Self.dissolveDuration, 0), 1))
+        }
         drawn = min(playhead, last.time)
         wasMoving = playhead < last.time
-        return Shown(frame: frame, moving: wasMoving)
+        return Shown(frame: frame, moving: wasMoving || dissolve != nil, dissolve: dissolve)
     }
 
     /// Whether frames reach past `from` and run from it to `to` without a pause: one movement, not a new one.
@@ -187,6 +242,7 @@ public struct PresentPlayback: Sendable {
         if time <= first.time { return first.frame }
         guard let next = samples.firstIndex(where: { $0.time > time }), next > 0 else { return last.frame }
         let a = samples[next - 1], b = samples[next]
+        if b.beginsDissolve { return a.frame }
         let start = max(a.time, b.time - maxStep)
         guard time > start, b.time > start else { return a.frame }
         return blend(a.frame, b.frame, (time - start) / (b.time - start))
