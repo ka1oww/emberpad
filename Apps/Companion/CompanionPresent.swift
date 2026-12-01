@@ -839,6 +839,11 @@ final class PresentCanvasView: NSView {
     /// The clock playback runs by when no display refresh names the time; the display link's own clock.
     var clock: () -> TimeInterval = { CACurrentMediaTime() }
     private var playback = PresentPlayback()
+    private var outgoingViewport: CALayer?
+    private var viewportDissolveID: UInt64?
+    /// A recorder prewarm can lay out the next paper before playback reaches it. Keep the actual last picture,
+    /// rather than accidentally dissolving from that prewarmed future frame.
+    private var viewportBeforePrewarm: CALayer?
     private var refreshLink: CADisplayLink?
     /// The played-back picture is still moving, so every display refresh redraws it.
     private(set) var isRefreshing = false
@@ -947,6 +952,7 @@ final class PresentCanvasView: NSView {
     /// Lays out the latest frame, not the played-back one, so the papers of pages that are about to scroll into view are
     /// drawn (and cached) before the played-back picture reaches them. Leaves the playback untouched.
     func layOutLatest(_ scene: PresentScene, status: PresentHost.Status) {
+        if viewportBeforePrewarm == nil, !viewport.isHidden { viewportBeforePrewarm = Self.copyViewport(viewport) }
         self.scene = scene
         self.status = status
         redraw(latest: true)
@@ -977,12 +983,33 @@ final class PresentCanvasView: NSView {
         root.frame = bounds
         // The frame to draw: played back while smoothing (EP141), else the latest.
         var shown = scene?.frame
+        var dissolve: PresentPlayback.Dissolve?
         if smoothsMotion, !latest, let scene {
             let played = playback.shown(for: scene, at: time ?? clock())
             shown = played.frame
+            if !showsWholePage { dissolve = played.dissolve }
             refresh(played.moving)
         } else if isRefreshing, !latest {
             refresh(false)
+        }
+        if !latest {
+            if let dissolve {
+                if viewportDissolveID != dissolve.id {
+                    outgoingViewport?.removeFromSuperlayer()
+                    let outgoing = viewportBeforePrewarm ?? Self.copyViewport(viewport)
+                    outgoingViewport = outgoing
+                    viewportDissolveID = dissolve.id
+                    root.insertSublayer(outgoing, above: viewport)
+                }
+                // Model-layer opacity, not an implicit CA animation: both the GPU recording pass and the CPU
+                // fallback render exactly the blend at this video/display timestamp (EP203).
+                outgoingViewport?.opacity = Float(1 - dissolve.progress)
+            } else {
+                outgoingViewport?.removeFromSuperlayer()
+                outgoingViewport = nil
+                viewportDissolveID = nil
+            }
+            viewportBeforePrewarm = nil
         }
         let screen = scene?.presented(with: shown)?.screen ?? .idle
         if transitionsScreens, !transition(to: screen, latest: latest) {
@@ -1002,6 +1029,52 @@ final class PresentCanvasView: NSView {
         }
         if case .page = screen {} else { dropPages(keeping: []) }
         layoutStatusDot()
+    }
+
+    /// Copy only the viewport's static layer tree. Paper and committed ink are immutable CGImages, shared by the
+    /// copy; no full-frame CPU rasterisation, pixel-buffer allocation or extra recorded frame is needed.
+    private static func copyViewport(_ source: CALayer) -> CALayer {
+        // init(layer:) is Core Animation's presentation-layer subclass hook, not a model-tree copy operation.
+        let copy: CALayer
+        if let shape = source as? CAShapeLayer {
+            let line = CAShapeLayer()
+            line.path = shape.path
+            line.fillColor = shape.fillColor
+            line.strokeColor = shape.strokeColor
+            line.lineWidth = shape.lineWidth
+            line.lineCap = shape.lineCap
+            line.lineJoin = shape.lineJoin
+            line.fillRule = shape.fillRule
+            copy = line
+        } else { copy = CALayer() }
+        copy.bounds = source.bounds
+        copy.position = source.position
+        copy.anchorPoint = source.anchorPoint
+        copy.transform = source.transform
+        copy.sublayerTransform = source.sublayerTransform
+        copy.isGeometryFlipped = source.isGeometryFlipped
+        copy.zPosition = source.zPosition
+        copy.contents = source.contents
+        copy.contentsScale = source.contentsScale
+        copy.contentsGravity = source.contentsGravity
+        copy.contentsRect = source.contentsRect
+        copy.backgroundColor = source.backgroundColor
+        copy.opacity = source.opacity
+        copy.isHidden = source.isHidden
+        copy.masksToBounds = source.masksToBounds
+        copy.cornerRadius = source.cornerRadius
+        copy.borderWidth = source.borderWidth
+        copy.borderColor = source.borderColor
+        copy.compositingFilter = source.compositingFilter
+        copy.minificationFilter = source.minificationFilter
+        copy.magnificationFilter = source.magnificationFilter
+        copy.shadowColor = source.shadowColor
+        copy.shadowOpacity = source.shadowOpacity
+        copy.shadowRadius = source.shadowRadius
+        copy.shadowOffset = source.shadowOffset
+        for child in source.sublayers ?? [] { copy.addSublayer(copyViewport(child)) }
+        copy.removeAllAnimations()
+        return copy
     }
 
     /// EP170: whether to draw `screen` now (false keeps the last worksheet page drawn), and the cross-fade to it, if any.
