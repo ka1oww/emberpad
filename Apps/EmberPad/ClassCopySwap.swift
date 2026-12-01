@@ -19,10 +19,12 @@ struct ClassCopyReader<Content: View>: View {
 /// while presenting. A tap anywhere on it swaps the two copies.
 struct CopySwapLabel: View {
     let shown: ClassCopy
+    var compact = false
     @Environment(\.isEnabled) private var isEnabled
 
     var body: some View {
-        HStack(spacing: 0) {
+        let layout = compact ? AnyLayout(VStackLayout(spacing: 0)) : AnyLayout(HStackLayout(spacing: 0))
+        layout {
             half(.student)
             half(.teacher)
         }
@@ -38,9 +40,9 @@ struct CopySwapLabel: View {
     private func half(_ copy: ClassCopy) -> some View {
         let on = copy == shown
         return Text(Self.title(copy))
-            .font(Theme.meta.weight(.semibold))
+            .font(compact ? .system(size: 10, weight: .semibold) : Theme.meta.weight(.semibold))
             .lineLimit(1)
-            .padding(.horizontal, 10).padding(.vertical, 5)
+            .padding(.horizontal, compact ? 4 : 10).padding(.vertical, compact ? 2 : 5)
             .foregroundStyle(on ? Color.white : Theme.text2)
             .background(on ? (copy == .teacher ? Theme.privateBrand : Theme.accent) : Color.clear, in: Capsule())
     }

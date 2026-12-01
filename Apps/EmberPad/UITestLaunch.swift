@@ -16,6 +16,8 @@ enum UITestLaunch {
     /// EP121: launched with this as well, the library also holds a second notebook and a Teacher copy paired with the
     /// worksheet, each of several pages, so a test can scroll, leave and come back.
     static let notebooksArgument = "-EmberPadUITestNotebooks"
+    /// EP198: a real Teach (Recording) manifest page after the first synthetic question, for Focus navigation.
+    static let focusRecordingArgument = "-EmberPadUITestFocusRecording"
     /// EP121: a relaunch with this keeps the library and every remembered place from the launch before.
     static let keepArgument = "-EmberPadUITestKeepLibrary"
     static let secondTitle = "Second Notebook"
@@ -99,7 +101,15 @@ enum UITestLaunch {
                       let entry = try? ManifestEntry(source: SourcePath(classFolder: className, relativePath: paper.file),
                                                      sha256: ContentHash.digest(data), size: Int64(data.count),
                                                      modifiedAt: Date(), publication: publication) else { continue }
-                _ = try? await store.importPDF(data: data, entry: entry, pageCount: pageCount)
+                let record = try? await store.importPDF(data: data, entry: entry, pageCount: pageCount)
+                if let record, paper.role == .student, paper.key == "ui-test-worksheet",
+                   ProcessInfo.processInfo.arguments.contains(focusRecordingArgument) {
+                    let clip = [CGPoint(x: 50, y: 50), CGPoint(x: 450, y: 50),
+                                CGPoint(x: 450, y: 150), CGPoint(x: 50, y: 150)]
+                    let excerpt = PageExcerpt(pdfPage: 0, rotation: 0, clips: [clip], transform: .identity)
+                    _ = try? await store.insertPage(RecordingPages.template, excerpt: excerpt, ink: nil,
+                                                    at: 1, documentID: record.id)
+                }
             }
         }
         done.wait()

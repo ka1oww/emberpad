@@ -36,6 +36,22 @@ final class RecordingPagesTests: XCTestCase {
         try? FileManager.default.removeItem(at: base)
     }
 
+    func testFourFingerFocusActionDoesNothingOnARecordingPagesWorksheet() async throws {
+        let created = await library.newRecordingPages()
+        let id = try XCTUnwrap(created)
+        let session = try await library.open(id)
+        let focus = WorksheetFocusMode()
+        let controller = PDFOverlayPageController(session: session, student: StudentDisplayModel(),
+                                                   tools: ToolState(defaults: defaults), focusMode: focus)
+        _ = try host(controller)
+        XCTAssertFalse(focus.available)
+        let before = controller.pdfView.bounds
+        controller.focusTapped()
+        XCTAssertFalse(focus.active)
+        XCTAssertEqual(controller.pdfView.bounds, before, "the recording frame stays put")
+        try await library.close(id)
+    }
+
     func testNewRecordingPagesIsOneA3BlankWhitePageFiledUnderRecordingPages() async throws {
         let created = await library.newRecordingPages()
         let id = try XCTUnwrap(created)

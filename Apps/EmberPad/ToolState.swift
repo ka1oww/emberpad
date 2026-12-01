@@ -383,7 +383,11 @@ final class ToolState {
         self.defaults = defaults
         if let data = defaults.data(forKey: Self.defaultsKey),
            let stored = try? JSONDecoder().decode(ToolSettings.self, from: data) {
-            settings = stored.normalized()
+            var restored = stored.normalized()
+            // EP198: retired from the palette; keep shape drawing support for existing pages.
+            if restored.current == .shape { restored.current = .pen }
+            if restored.previous == .shape { restored.previous = .pen }
+            settings = restored
         } else {
             settings = ToolSettings()
         }

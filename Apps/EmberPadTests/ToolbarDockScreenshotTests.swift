@@ -179,7 +179,11 @@ final class ToolbarDockScreenshotTests: XCTestCase {
     private func checkTools(_ tools: ToolState, renderer: PDFOverlayPageController, host: UIViewController,
                             dock: ToolbarDock, window: UIWindow, popoverShot: String) async throws {
         let canvas = try XCTUnwrap(renderer.canvases.values.first)
-        for tool in WorksheetTool.allCases {
+        // EP198: the palette offers only the tools in its strip; Shapes is retired from it.
+        let paletteTools: [WorksheetTool] = ToolbarStrip.order.compactMap {
+            if case .tool(let tool) = $0 { tool } else { nil }
+        }
+        for tool in paletteTools {
             tools.tap(tool)
             XCTAssertEqual(tools.current, tool)
             XCTAssertEqual(String(describing: type(of: canvas.tool)), String(describing: type(of: tools.pencilTool)),

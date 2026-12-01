@@ -31,6 +31,87 @@ final class TeacherCopyFlipTests: XCTestCase {
         try? FileManager.default.removeItem(at: root)
     }
 
+    // Focus uses the real editor and PDFKit, so a missing offset compensation moves these PDF points on screen.
+    func testFocusKeepsThePageOnScreenAtTheTopAndMidWorksheetAndAfterZooming() async throws {
+        let (library, ids) = try await makePairedLibrary()
+        let (flip, chrome, _, window) = try await openEditor(library, ids.student)
+        let renderer = try XCTUnwrap(flip.studentRenderer as? PDFOverlayPageController)
+        let focus = try XCTUnwrap(renderer.focusMode)
+        for pageIndex in [0, 2, 5] {
+            try await show(page: pageIndex, chrome)
+            for zoomed in [false, true] {
+                if zoomed { renderer.pdfView.scaleFactor *= 1.2; await pause(0.3) }
+                let page = try XCTUnwrap(renderer.pdfView.currentPage)
+                let point = renderer.pdfView.convert(CGPoint(x: 300, y: 400), to: page)
+                let before = renderer.pdfView.convert(renderer.pdfView.convert(point, from: page), to: window)
+                let height = renderer.pdfView.bounds.height
+                focus.toggle()
+                await pause(0.5)
+                XCTAssertTrue(focus.active)
+                XCTAssertGreaterThan(renderer.pdfView.bounds.height, height + 50)
+                let during = renderer.pdfView.convert(renderer.pdfView.convert(point, from: page), to: window)
+                XCTAssertEqual(during.y, before.y, accuracy: 2, "entering Focus keeps the PDF in place")
+                focus.toggle()
+                await pause(0.5)
+                XCTAssertFalse(focus.active)
+                let after = renderer.pdfView.convert(renderer.pdfView.convert(point, from: page), to: window)
+                XCTAssertEqual(after.y, before.y, accuracy: 2, "leaving Focus keeps the PDF in place")
+            }
+        }
+    }
+
+    func testLeavingFocusOnTheTeacherCopyRestoresBothCopiesAndAllowsFurtherNavigation() async throws {
+        let (library, ids) = try await makePairedLibrary()
+        let (flip, chrome, _, window) = try await openEditor(library, ids.student)
+        let student = try XCTUnwrap(flip.studentRenderer as? PDFOverlayPageController)
+        let teacher = try XCTUnwrap(flip.teacherRenderer as? PDFOverlayPageController)
+        let focus = try XCTUnwrap(student.focusMode)
+        focus.toggle()
+        await pause(0.3)
+        flip.flip()
+        await pause(0.3)
+        let page = try XCTUnwrap(teacher.pdfView.currentPage)
+        let point = teacher.pdfView.convert(CGPoint(x: 300, y: 400), to: page)
+        let before = teacher.pdfView.convert(teacher.pdfView.convert(point, from: page), to: window)
+        focus.toggle()
+        await pause(0.5)
+        let after = teacher.pdfView.convert(teacher.pdfView.convert(point, from: page), to: window)
+        XCTAssertEqual(after.y, before.y, accuracy: 2)
+        flip.flip()
+        await pause(0.3)
+        try await show(page: 0, chrome)
+        try await show(page: 3, chrome)
+        XCTAssertEqual(chrome.currentPage, 3, "neither copy is held by a stale viewport anchor")
+    }
+
+    func testFourFingerFocusActionTogglesBothWaysAndNeverWhileThePencilIsDown() async throws {
+        let (library, ids) = try await makePairedLibrary()
+        let (flip, _, _, window) = try await openEditor(library, ids.student)
+        let renderer = try XCTUnwrap(flip.studentRenderer as? PDFOverlayPageController)
+        let focus = try XCTUnwrap(renderer.focusMode)
+        let tap = try XCTUnwrap(renderer.pdfView.gestureRecognizers?.compactMap { $0 as? UITapGestureRecognizer }
+            .first { $0.numberOfTouchesRequired == 4 }, "the page owns a four-finger tap recognizer")
+        XCTAssertEqual(tap.numberOfTapsRequired, 1)
+        XCTAssertEqual(tap.allowedTouchTypes, [NSNumber(value: UITouch.TouchType.direct.rawValue)])
+        XCTAssertFalse(tap.cancelsTouchesInView, "the Focus gesture never cancels page input")
+        let perform = {
+            _ = UIApplication.shared.sendAction(#selector(PDFOverlayPageController.focusTapped), to: renderer, from: tap, for: nil)
+        }
+        let touch = PencilTouchStub(window: window, view: renderer.pdfView, at: CGPoint(x: 200, y: 300))
+        renderer.pencilTouch = touch
+        perform()
+        XCTAssertFalse(focus.active)
+        touch.stubPhase = .ended
+        perform()
+        XCTAssertTrue(focus.active)
+        touch.stubPhase = .began
+        perform()
+        XCTAssertTrue(focus.active)
+        touch.stubPhase = .ended
+        perform()
+        XCTAssertFalse(focus.active)
+    }
+
     // MARK: Where a flip lands
 
     func testTheTeacherCopyLandsOnThePageAnsweringTheQuestion() {
@@ -429,7 +510,7 @@ final class TeacherCopyFlipTests: XCTestCase {
         presentation.mainSceneActive = true
         window.rootViewController = UIHostingController(rootView: NavigationStack {
             EditorScreen(documentID: id, library: library, presentation: presentation, chrome: chrome)
-        }.tint(Theme.tint))
+        }.tint(Theme.tint).modifier(WorksheetFocusStatusBar()))
         var flip: CopyFlip?
         await waitFor {
             flip = Self.flipController(in: window)?.owner

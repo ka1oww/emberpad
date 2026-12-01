@@ -29,12 +29,8 @@ enum ToolbarExtra: String, CaseIterable, Identifiable {
     }
 }
 
-/// The worksheet tool palette, in GoodNotes' order (EP54): pen, eraser, highlighter, shapes, lasso, image, text,
-/// laser pointer | the active tool's widths and colours. Image and text are greyed placeholders (design 5.4).
-/// Tapping the selected tool again opens its settings popover. EP101: it floats over the page in a capsule, as
-/// GoodNotes 6's Writing Tools menu does, against any edge of the worksheet (see `ToolbarDock`): across the top or
-/// bottom, or upright down the left or right side. A finger dragging it carries it, with no hold (EP102). It is as long
-/// as its tools, and scrolls only when the worksheet is too narrow for them.
+/// The worksheet's writing palette, docked and carried against any edge. EP198 keeps only teaching tools;
+/// Focus appends the few title-bar actions needed while the bars are hidden.
 struct ToolbarStrip: View {
     let tools: ToolState
     var dock: ToolbarDock = .top
@@ -42,13 +38,13 @@ struct ToolbarStrip: View {
     var onDrag: ((ToolbarDragRecognizer.Phase) -> Void)?
     /// Moves the palette straight to another edge, for VoiceOver's actions (EP100); nil offers none.
     var onMove: ((ToolbarDock) -> Void)?
+    var focusControls: FocusPaletteControls? = nil
     static let height: CGFloat = 48
     /// The palette's width down a side (EP100): a 48 pt tool target with a little room either side.
     static let columnWidth: CGFloat = 56
     /// GoodNotes' left-to-right order of the tools Ember Slate has.
     static let order: [ToolbarSlot] = [
-        .tool(.pen), .tool(.eraser), .tool(.highlighter), .tool(.shape),
-        .tool(.lasso), .extra(.image), .extra(.text), .tool(.laser),
+        .tool(.pen), .tool(.eraser), .tool(.highlighter), .tool(.lasso), .tool(.laser),
     ]
 
     private var vertical: Bool { dock.isVertical }
@@ -92,6 +88,10 @@ struct ToolbarStrip: View {
             }
             StripSeparator(vertical: vertical)
             ActiveToolMenu(tools: tools, vertical: vertical)
+            if let focusControls {
+                StripSeparator(vertical: vertical)
+                focusControls
+            }
         }
         .padding(vertical ? .vertical : .horizontal, vertical ? 14 : 16)
         .frame(width: vertical ? Self.columnWidth : nil, height: vertical ? nil : Self.height)
