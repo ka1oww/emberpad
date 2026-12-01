@@ -98,17 +98,17 @@ enum FlattenedExport {
         }
     }
 
-    /// `<title> (annotated).pdf`, or `<title> p<N> (annotated).pdf` for one zero-based `page`,
-    /// with path separators and control characters removed. Without ink (EP159) the suffix is `(no ink)`.
+    /// Uses only the title's final file component, without its PDF extension or folders, for either ink choice.
+    /// Unsafe characters are cleaned; one zero-based `page` adds `p<N>` before the `.pdf` extension.
     static func fileName(for record: DocumentRecord, page: Int? = nil, ink: Bool = true) -> String {
         let bad = CharacterSet(charactersIn: "/\\:*?\"<>|").union(.controlCharacters).union(.newlines)
-        var base = record.title.components(separatedBy: bad).joined(separator: " ")
+        let file = record.title.components(separatedBy: CharacterSet(charactersIn: "/\\")).last ?? ""
+        var base = file.components(separatedBy: bad).joined(separator: " ")
             .split(separator: " ", omittingEmptySubsequences: true).joined(separator: " ")
         if base.lowercased().hasSuffix(".pdf") { base = String(base.dropLast(4)).trimmingCharacters(in: .whitespaces) }
         if base.isEmpty { base = "Worksheet" }
-        let suffix = ink ? "(annotated)" : "(no ink)"
-        if let page { return "\(base) p\(page + 1) \(suffix).pdf" }
-        return "\(base) \(suffix).pdf"
+        if let page { return "\(base) p\(page + 1).pdf" }
+        return "\(base).pdf"
     }
 
     /// Writes `data` into a fresh temporary folder (so the shared name stays clean) and returns the file.
@@ -142,9 +142,9 @@ extension LibraryController {
     /// A document that is open in the editor contributes its latest in-memory ink, so
     /// strokes still waiting for the debounced save are included.
     /// With `page` set (zero-based), only that page is exported, as a one-page PDF named
-    /// `<title> p<N> (annotated).pdf` (Export This Page).
+    /// `<file name> p<N>.pdf` (Export This Page), without folders or an ink suffix.
     /// With `ink` false (EP159) the pages go as the worksheet's original paper, with no ink read or drawn: the same
-    /// pages in the same order and sizes, added pages included, named `(no ink)` instead of `(annotated)`.
+    /// pages in the same order and sizes, added pages included. Both ink choices use the same file name.
     func exportFlattenedPDF(_ id: UUID, page only: Int? = nil, ink withInk: Bool = true) async throws -> URL {
         let record = try await store.document(id)
         guard record.role == .student else { throw FlattenedExportError.teacherCopy }

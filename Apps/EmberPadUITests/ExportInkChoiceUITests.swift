@@ -1,7 +1,7 @@
 import XCTest
 
 /// EP159: both exports ask With Ink or Without Ink, reached through UIKit's real event delivery from the header's
-/// Export menu. Without Ink shares the worksheet as `(no ink)`, With Ink as `(annotated)`, as before. The worksheet
+/// Export menu. Both ink choices share the worksheet with the same file name, without an ink suffix. The worksheet
 /// opens with pen ink on its first page (`-EmberPadUITestInk`).
 final class ExportInkChoiceUITests: XCTestCase {
     private var app: XCUIApplication!
@@ -49,9 +49,21 @@ final class ExportInkChoiceUITests: XCTestCase {
     }
 
     /// Waits for the share sheet to show a file whose name contains `name`, keeps a picture of it and closes it.
-    private func expectShareSheet(naming name: String) {
-        let file = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", name)).firstMatch
-        XCTAssertTrue(file.waitForExistence(timeout: 30), "the share sheet offers \(name)")
+    private func expectShareSheet(naming name: String, choice: String) {
+        XCTAssertTrue(app.descendants(matching: .any)["Save to Files"].waitForExistence(timeout: 30), "the system share sheet opened")
+        let file = app.descendants(matching: .any).matching(
+            NSPredicate(format: "label == %@ OR label BEGINSWITH %@", name, name + ",")
+        ).firstMatch
+        let found = file.waitForExistence(timeout: 30)
+        if !found {
+            let tree = app.debugDescription
+            print("Share sheet header missing for \(choice): \(name)\n\(tree)")
+            let diagnostic = XCTAttachment(string: tree)
+            diagnostic.name = "share sheet accessibility: \(choice)"
+            diagnostic.lifetime = .keepAlways
+            add(diagnostic)
+        }
+        XCTAssertTrue(found, "the share sheet offers \(name) for \(choice)")
         let attachment = XCTAttachment(screenshot: app.screenshot())
         attachment.name = "share sheet: \(name)"
         attachment.lifetime = .keepAlways
@@ -66,14 +78,14 @@ final class ExportInkChoiceUITests: XCTestCase {
     func testEachExportAsksWithOrWithoutInk() throws {
         var choice = openChoices("Export flattened PDF")
         choice.withoutInk.tap()
-        expectShareSheet(naming: "Toolbar Drag (no ink)")
+        expectShareSheet(naming: "Toolbar Drag", choice: "whole worksheet without ink")
 
         choice = openChoices("Export flattened PDF")
         choice.withInk.tap()
-        expectShareSheet(naming: "Toolbar Drag (annotated)")
+        expectShareSheet(naming: "Toolbar Drag", choice: "whole worksheet with ink")
 
         choice = openChoices("Export This Page")
         choice.withoutInk.tap()
-        expectShareSheet(naming: "Toolbar Drag p1 (no ink)")
+        expectShareSheet(naming: "Toolbar Drag p1", choice: "page without ink")
     }
 }

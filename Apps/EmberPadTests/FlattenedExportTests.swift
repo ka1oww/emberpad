@@ -181,6 +181,35 @@ final class FlattenedExportTests: XCTestCase {
         }
     }
 
+    // MARK: File names
+
+    func testExportNamesUseOnlyTheFileComponentForEveryPageAndInkChoice() async throws {
+        let (_, original, _) = try await makeLibrary()
+        let cases: [(title: String, base: String)] = [
+            ("Synthetic Class/Chapter 2/Worksheet.pdf", "Worksheet"),
+            ("Synthetic Class\\Chapter 2\\Worksheet.PDF", "Worksheet"),
+            ("Revision.pdf/Chapter 2/Practice.pdf", "Practice"),
+            ("Practice.pdf", "Practice"),
+            ("Practice", "Practice"),
+            ("Folder/  Practice: *?\"<>|\nSheet.PDF  ", "Practice Sheet"),
+            ("Synthetic Class/Chapter 2/", "Worksheet"),
+            ("Synthetic Class\\Chapter 2\\", "Worksheet"),
+            ("///", "Worksheet"),
+            ("", "Worksheet"),
+            ("   ", "Worksheet"),
+            ("Folder/.pdf", "Worksheet"),
+            ("Folder/:*?", "Worksheet")
+        ]
+        for item in cases {
+            var record = original
+            record.title = item.title
+            XCTAssertEqual(FlattenedExport.fileName(for: record), "\(item.base).pdf", item.title)
+            XCTAssertEqual(FlattenedExport.fileName(for: record, page: 2), "\(item.base) p3.pdf", item.title)
+            XCTAssertEqual(FlattenedExport.fileName(for: record, ink: false), "\(item.base).pdf", item.title)
+            XCTAssertEqual(FlattenedExport.fileName(for: record, page: 2, ink: false), "\(item.base) p3.pdf", item.title)
+        }
+    }
+
     // MARK: Library path
 
     private func makeLibrary(role: DocumentRole = .student) async throws -> (LibraryController, DocumentRecord, LibraryStore) {
@@ -208,7 +237,7 @@ final class FlattenedExportTests: XCTestCase {
         let url = try await library.exportFlattenedPDF(record.id)
         defer { FlattenedExport.discard(url) }
 
-        XCTAssertEqual(url.lastPathComponent, "Synthetic Paper 1 (annotated).pdf")
+        XCTAssertEqual(url.lastPathComponent, "1.pdf")
         let output = try XCTUnwrap(PDFDocument(url: url))
         XCTAssertEqual(output.pageCount, 3)
         XCTAssertGreaterThan(redPixelCount(in: output.page(at: 1)!), 500)
@@ -247,7 +276,7 @@ final class FlattenedExportTests: XCTestCase {
         let url = try await library.exportFlattenedPDF(record.id, page: 1)
         defer { FlattenedExport.discard(url) }
 
-        XCTAssertEqual(url.lastPathComponent, "Synthetic Paper 1 p2 (annotated).pdf")
+        XCTAssertEqual(url.lastPathComponent, "1 p2.pdf")
         let output = try XCTUnwrap(PDFDocument(url: url))
         XCTAssertEqual(output.pageCount, 1, "exactly one page")
         let page = try XCTUnwrap(output.page(at: 0))
@@ -268,7 +297,7 @@ final class FlattenedExportTests: XCTestCase {
 
         let url = try await library.exportFlattenedPDF(record.id, page: 2)
         defer { FlattenedExport.discard(url) }
-        XCTAssertEqual(url.lastPathComponent, "Synthetic Paper 1 p3 (annotated).pdf")
+        XCTAssertEqual(url.lastPathComponent, "1 p3.pdf")
         let output = try XCTUnwrap(PDFDocument(url: url))
         XCTAssertEqual(output.pageCount, 1)
         XCTAssertGreaterThan(redPixelCount(in: output.page(at: 0)!, half: .bottom), 500)

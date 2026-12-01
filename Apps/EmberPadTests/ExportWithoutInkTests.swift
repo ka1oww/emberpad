@@ -44,7 +44,7 @@ final class ExportWithoutInkTests: XCTestCase {
 
         let clean = try await library.exportFlattenedPDF(record.id, ink: false)
         defer { FlattenedExport.discard(clean) }
-        XCTAssertEqual(clean.lastPathComponent, "Synthetic Paper 1 (no ink).pdf")
+        XCTAssertEqual(clean.lastPathComponent, "1.pdf")
         let plain = try XCTUnwrap(PDFDocument(url: clean))
         XCTAssertEqual(plain.pageCount, 3, "every page, the added one included")
         for (index, size) in sizes.enumerated() {
@@ -57,7 +57,7 @@ final class ExportWithoutInkTests: XCTestCase {
 
         let inked = try await library.exportFlattenedPDF(record.id, ink: true)
         defer { FlattenedExport.discard(inked) }
-        XCTAssertEqual(inked.lastPathComponent, "Synthetic Paper 1 (annotated).pdf")
+        XCTAssertEqual(inked.lastPathComponent, "1.pdf")
         let flattened = try XCTUnwrap(PDFDocument(url: inked))
         XCTAssertEqual(flattened.pageCount, 3)
         for index in 0..<3 {
@@ -94,7 +94,7 @@ final class ExportWithoutInkTests: XCTestCase {
 
         let clean = try await library.exportFlattenedPDF(record.id, page: 1, ink: false)
         defer { FlattenedExport.discard(clean) }
-        XCTAssertEqual(clean.lastPathComponent, "Synthetic Paper 1 p2 (no ink).pdf")
+        XCTAssertEqual(clean.lastPathComponent, "1 p2.pdf")
         let output = try XCTUnwrap(PDFDocument(url: clean))
         XCTAssertEqual(output.pageCount, 1)
         let page = try XCTUnwrap(output.page(at: 0))
@@ -104,7 +104,7 @@ final class ExportWithoutInkTests: XCTestCase {
 
         let inked = try await library.exportFlattenedPDF(record.id, page: 1, ink: true)
         defer { FlattenedExport.discard(inked) }
-        XCTAssertEqual(inked.lastPathComponent, "Synthetic Paper 1 p2 (annotated).pdf")
+        XCTAssertEqual(inked.lastPathComponent, "1 p2.pdf")
         XCTAssertGreaterThan(redPixelCount(in: try XCTUnwrap(PDFDocument(url: inked)?.page(at: 0))), 500)
     }
 
@@ -124,9 +124,9 @@ final class ExportWithoutInkTests: XCTestCase {
         XCTAssertEqual(ExportInkChoice.withInk, "With Ink")
         XCTAssertEqual(ExportInkChoice.withoutInk, "Without Ink")
         let (_, record, _) = try await makeLibrary()
-        XCTAssertEqual(FlattenedExport.fileName(for: record), "Synthetic Paper 1 (annotated).pdf")
-        XCTAssertEqual(FlattenedExport.fileName(for: record, ink: false), "Synthetic Paper 1 (no ink).pdf")
-        XCTAssertEqual(FlattenedExport.fileName(for: record, page: 3, ink: false), "Synthetic Paper 1 p4 (no ink).pdf")
+        XCTAssertEqual(FlattenedExport.fileName(for: record), "1.pdf")
+        XCTAssertEqual(FlattenedExport.fileName(for: record, ink: false), "1.pdf")
+        XCTAssertEqual(FlattenedExport.fileName(for: record, page: 3, ink: false), "1 p4.pdf")
     }
 
     // MARK: - Fixtures
