@@ -112,9 +112,9 @@ struct MoveDocumentTests {
         _ = try await store.moveDocument(loose.id, to: parent)
         let reopened = try LibraryStore(root: root)
         let replay = try await reopened.source(forInboxURL: url, proposed: proposed)
-        #expect(replay.key == "Chemistry/ADDITIONAL QUESTIONS/Paper 3 (2).pdf")
         let same = try await reopened.importPDF(data: pdf, source: replay, pageCount: 1)
         #expect(same.id == loose.id)
+        #expect(same.source.source.key == "Chemistry/ADDITIONAL QUESTIONS/Paper 3 (2).pdf")
         #expect(try await reopened.documents().count == 2)
     }
 
