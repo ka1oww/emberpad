@@ -27,6 +27,10 @@ public struct DocumentRecord: Identifiable, Equatable, Codable, Sendable {
     /// `doc.json` keeps the exact bytes it had.
     public let isGridNotebook: Bool
 
+    /// Local provenance only. Legacy loose imports are recognized from their Inbox or Files receipts.
+    public var isLooseImport: Bool = false
+    public var canMoveToFolder: Bool { isLooseImport && paperKey == nil && !isGridNotebook && status == .current }
+
     /// Fixed for the lifetime of a document: a role change files a new document and never moves ink.
     public var role: DocumentRole { source.role }
     public var subject: String { source.subject }
@@ -56,6 +60,7 @@ public struct DocumentRecord: Identifiable, Equatable, Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case formatVersion, id, source, title, pageCount, importedAt, hasInk, status, isUpdated, inkPages, pairedDocumentID
+        case isLooseImport
         case isGridNotebook = "gridNotebook"
     }
     public init(from decoder: any Decoder) throws {
@@ -77,6 +82,7 @@ public struct DocumentRecord: Identifiable, Equatable, Codable, Sendable {
         inkPages = try c.decode(Set<Int>.self, forKey: .inkPages)
         pairedDocumentID = try c.decodeIfPresent(UUID.self, forKey: .pairedDocumentID)
         isGridNotebook = try c.decodeIfPresent(Bool.self, forKey: .isGridNotebook) ?? false
+        isLooseImport = try c.decodeIfPresent(Bool.self, forKey: .isLooseImport) ?? false
         // A grid notebook is made on the iPad, so it never carries a publication record.
         guard !isGridNotebook || source.publication == nil else { throw LibraryError.invalidDocument }
     }
@@ -95,6 +101,7 @@ public struct DocumentRecord: Identifiable, Equatable, Codable, Sendable {
         try c.encode(inkPages, forKey: .inkPages)
         try c.encodeIfPresent(pairedDocumentID, forKey: .pairedDocumentID)
         if isGridNotebook { try c.encode(true, forKey: .isGridNotebook) }
+        if isLooseImport { try c.encode(true, forKey: .isLooseImport) }
     }
 }
 

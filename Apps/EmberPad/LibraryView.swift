@@ -906,6 +906,7 @@ private struct LibraryCardCell: View {
     @State private var renaming = false
     @State private var draftTitle = ""
     @State private var confirmDelete = false
+    @State private var moving = false
 
     var body: some View {
         // Subscribes the card to thumbnail arrivals for this document version.
@@ -934,12 +935,18 @@ private struct LibraryCardCell: View {
                     Task { await library.archiveDocument(record.id) }
                 }
             }
+            if record.canMoveToFolder {
+                Button("Move to Folder", systemImage: "folder") { moving = true }
+            }
             Menu {
                 ExportInkChoiceRows { ink in flattenedExport.export(record.id, ink: ink, library: library) }
             } label: {
                 Label("Export flattened PDF", systemImage: "square.and.arrow.up")
             }
             .disabled(record.role != .student || flattenedExport.isExporting)
+        }
+        .sheet(isPresented: $moving) {
+            MoveToFolderSheet(record: record, library: library)
         }
         .alert(record.isRecordingPages ? "Rename Recording Pages" : "Rename Grid Notebook", isPresented: $renaming) {
             TextField("Name", text: $draftTitle)
@@ -1038,4 +1045,45 @@ struct LibraryPageKey: Hashable {
     var sidebar: LibrarySidebarSelection
     var subject: String?
     var path: [String]
+}
+
+/// A flat breadcrumb list keeps every existing destination reachable without creating folders.
+private struct MoveToFolderSheet: View {
+    let record: DocumentRecord
+    @ObservedObject var library: LibraryController
+    @Environment(\.dismiss) private var dismiss
+    @State private var collision: LibraryFolderItem?
+    @State private var isMoving = false
+
+    var body: some View {
+        NavigationStack {
+            List(library.moveDestinations) { folder in
+                Button {
+                    Task { await move(to: folder) }
+                } label: {
+                    Label(([folder.subject] + folder.path).joined(separator: " › "), systemImage: "folder")
+                }
+                .disabled(isMoving || (folder.subject == record.subject && folder.path == LibraryFolders.folders(of: record.source)))
+            }
+            .navigationTitle("Move to Folder")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() }.disabled(isMoving) }
+            }
+            .alert("A worksheet with this name is already here", isPresented: Binding(
+                get: { collision != nil }, set: { if !$0 { collision = nil } }
+            ), presenting: collision) { folder in
+                Button("Cancel", role: .cancel) { collision = nil }
+                Button("Keep Both") { Task { await move(to: folder, keepBoth: true) } }
+            } message: { folder in
+                Text("\(record.title) already exists in \(([folder.subject] + folder.path).joined(separator: " › ")). Keep both gives the moved worksheet a numbered name. Both copies keep their pages and ink.")
+            }
+        }
+    }
+
+    private func move(to folder: LibraryFolderItem, keepBoth: Bool = false) async {
+        isMoving = true
+        let completed = await library.moveDocument(record.id, to: folder, keepBoth: keepBoth)
+        isMoving = false
+        if completed { dismiss() } else { collision = folder }
+    }
 }

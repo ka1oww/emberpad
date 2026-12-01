@@ -53,6 +53,75 @@ public actor LibraryStore {
         return assigned
     }
 
+    /// Marks only imports proved by the app's Files registry or retained loose Inbox identities.
+    /// A publication-less Mac v1 document without such proof remains ineligible.
+    @discardableResult
+    public func recognizeLooseImports(documentIDs: Set<UUID> = []) throws -> [DocumentRecord] {
+        let receipts = try sourceIdentities(at: root.appendingPathComponent(".source-identities.json"))
+        let sources = Set(receipts.map(\.source))
+        var records = try documents()
+        for index in records.indices {
+            let record = records[index]
+            guard record.paperKey == nil, !record.isGridNotebook, !record.isLooseImport else { continue }
+            if documentIDs.contains(record.id) || sources.contains(record.source.source) {
+                records[index].isLooseImport = true
+                try write(records[index])
+            }
+        }
+        return records
+    }
+
+    /// Metadata-only move. No original, page manifest, ink or pairing is rewritten.
+    @discardableResult
+    public func moveDocument(_ id: UUID, to destination: LibraryFolderItem, keepBoth: Bool = false) throws -> DocumentRecord {
+        var record = try read(id)
+        guard record.canMoveToFolder else { throw LibraryError.invalidDocument }
+        let all = try documents()
+        guard LibraryFolders.moveDestinations(in: all).contains(where: { $0.id == destination.id }) else { throw LibraryError.invalidPath }
+        let oldSource = record.source.source
+        let proposed = try SourcePath(classFolder: destination.subject,
+                                      relativePath: (destination.path + [oldSource.filename]).joined(separator: "/"))
+        guard proposed != oldSource else { return record }
+        let others = all.filter { $0.id != id }
+        let occupied = Set(others.map { $0.source.source })
+            .union(try sourceIdentities(at: root.appendingPathComponent(".source-identities.json")).filter { $0.source != oldSource && $0.relinkedDocument?.documentID != id }.map(\.source))
+        func collides(_ candidate: SourcePath) -> Bool {
+            occupied.contains { $0.key.caseInsensitiveCompare(candidate.key) == .orderedSame } || others.contains {
+                $0.subject == destination.subject && LibraryFolders.folders(of: $0.source) == destination.path &&
+                LibraryFolders.ownTitle(of: $0).replacingOccurrences(of: ".pdf", with: "", options: .caseInsensitive)
+                    .caseInsensitiveCompare((candidate.filename as NSString).deletingPathExtension) == .orderedSame
+            }
+        }
+        var source = proposed
+        if collides(source) {
+            guard keepBoth else { throw LibraryError.folderNameCollision }
+            var suffix = 2
+            let file = oldSource.filename as NSString
+            repeat {
+                source = try SourcePath(classFolder: destination.subject, relativePath: (destination.path + [file.deletingPathExtension + " (\(suffix))." + file.pathExtension]).joined(separator: "/"))
+                suffix += 1
+            } while collides(source)
+        }
+        record.source = try ManifestEntry(source: source, sha256: record.source.sha256, size: record.source.size,
+                                          modifiedAt: record.source.modifiedAt)
+        if source.filename != oldSource.filename { record.title = source.filename }
+        try persistFolderMove(record, from: oldSource)
+        return record
+    }
+
+    /// Binds the original Inbox receipt to this document, as `relink` does, so retained bytes replay to it.
+    private func persistFolderMove(_ record: DocumentRecord, from oldSource: SourcePath) throws {
+        let identityURL = root.appendingPathComponent(".source-identities.json")
+        var receipts = try sourceIdentities(at: identityURL)
+        let indices = receipts.indices.filter { receipts[$0].source == oldSource }
+        for index in indices {
+            receipts[index].relinkedDocument = RelinkedSource(documentID: record.id, sha256: record.source.sha256)
+        }
+        // Receipt first: an interrupted move leaves the old location, never a replay that recreates it.
+        if !indices.isEmpty { try saveSourceIdentities(receipts, to: identityURL) }
+        try write(record)
+    }
+
     public func documents() throws -> [DocumentRecord] {
         try files.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
             .compactMap { url -> DocumentRecord? in
@@ -91,7 +160,12 @@ public actor LibraryStore {
             return try read(filed.documentID)
         }
         let entry = try ManifestEntry(source: source, sha256: hash, size: Int64(data.count), modifiedAt: now)
-        return try importPDF(data: data, entry: entry, pageCount: pageCount, now: now)
+        var record = try importPDF(data: data, entry: entry, pageCount: pageCount, now: now)
+        if record.paperKey == nil && !record.isGridNotebook && !record.isLooseImport {
+            record.isLooseImport = true
+            try write(record)
+        }
+        return record
     }
 
     /// Files one delivered entry against the current document with the same path and role, using the planner's

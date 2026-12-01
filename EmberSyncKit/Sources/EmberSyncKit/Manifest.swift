@@ -3,9 +3,11 @@ import CryptoKit
 
 public enum LibraryError: Error, LocalizedError, Sendable, Equatable {
     case invalidPath, invalidHash, invalidManifest, invalidDocument, documentMissing, pageOutOfRange, hashMismatch, documentInUse
+    case folderNameCollision
     case inkProtected, teacherCopyReadOnly, pageNotRemovable, pageKeepsItsPaper, pageKeepsItsSize, gridNotebookOpen
     public var errorDescription: String? {
         switch self {
+        case .folderNameCollision: "A worksheet with this name is already in that folder. Keep both copies?"
         case .invalidPath: "The worksheet path is not a safe relative path."
         case .invalidHash: "The worksheet checksum is invalid."
         case .invalidManifest: "The manifest is invalid or uses an unsupported version."

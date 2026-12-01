@@ -329,9 +329,26 @@ final class LibraryController: ObservableObject {
         await refresh()
     }
 
+    var moveDestinations: [LibraryFolderItem] { LibraryFolders.moveDestinations(in: documents) }
+
+    /// Returns a collision for the picker to confirm; other failures use the library's existing error surface.
+    func moveDocument(_ id: UUID, to folder: LibraryFolderItem, keepBoth: Bool = false) async -> Bool {
+        do {
+            _ = try await store.moveDocument(id, to: folder, keepBoth: keepBoth)
+            await refresh()
+            return true
+        } catch LibraryError.folderNameCollision {
+            return false
+        } catch {
+            showError(error.localizedDescription)
+            return true
+        }
+    }
+
     func refresh() async {
         do {
-            documents = try await store.documents()
+            let importedIDs = importRegistryURL.map { Set(ImportRegistry.load(from: $0).uploads.keys) } ?? []
+            documents = try await store.recognizeLooseImports(documentIDs: importedIDs)
             clearError(for: .refresh)
         } catch {
             if failedOperation == nil { setError(error.localizedDescription, for: .refresh) }
@@ -736,7 +753,8 @@ final class LibraryController: ObservableObject {
             if let pdf = PDFDocument(data: data), !pdf.isLocked, pdf.pageCount > 0,
                let source = try? PDFImport.source(subject: PDFImport.importsSubject, folder: [], fileName: offer.name,
                                                   existing: (try? await store.documents()) ?? []) {
-                guard (try? await store.importPDF(data: data, source: source, pageCount: pdf.pageCount)) != nil else { continue }
+                guard let entry = try? ManifestEntry(source: source, sha256: .digest(data), size: Int64(data.count), modifiedAt: Date()),
+                      (try? await store.importPDF(data: data, entry: entry, pageCount: pdf.pageCount)) != nil else { continue }
             } else {
                 refused.append(PDFDocument(data: data)?.isLocked == true ? Self.protectedMessage(offer.name) : Self.notPDFMessage(offer.name))
             }
