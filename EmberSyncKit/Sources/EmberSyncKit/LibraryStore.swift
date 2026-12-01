@@ -82,7 +82,15 @@ public actor LibraryStore {
     @discardableResult
     public func importPDF(data: Data, source: SourcePath, pageCount: Int, now: Date = Date()) throws -> DocumentRecord {
         guard pageCount > 0, !data.isEmpty else { throw LibraryError.invalidDocument }
-        let entry = try ManifestEntry(source: source, sha256: .digest(data), size: Int64(data.count), modifiedAt: now)
+        // A retained Inbox receipt keeps its original path even after a delivery relinks the document.
+        // Replaying those exact bytes must not recreate that path or strip the delivered publication record.
+        let hash = ContentHash.digest(data)
+        if let receipt = try sourceIdentities(at: root.appendingPathComponent(".source-identities.json"))
+            .first(where: { $0.source == source && $0.relinkedDocument?.sha256 == hash }),
+           let filed = receipt.relinkedDocument {
+            return try read(filed.documentID)
+        }
+        let entry = try ManifestEntry(source: source, sha256: hash, size: Int64(data.count), modifiedAt: now)
         return try importPDF(data: data, entry: entry, pageCount: pageCount, now: now)
     }
 
@@ -524,6 +532,17 @@ public actor LibraryStore {
             $0.id != documentID && $0.status == .current && $0.identity == entry.identity
         }
         guard !hasCurrentCollision else { throw LibraryError.invalidDocument }
+        if record.role == .student {
+            let identityURL = root.appendingPathComponent(".source-identities.json")
+            var identities = try sourceIdentities(at: identityURL)
+            let indices = identities.indices.filter { identities[$0].source == record.source.source }
+            for index in indices {
+                identities[index].relinkedDocument = RelinkedSource(documentID: documentID, sha256: record.source.sha256)
+            }
+            // Save the receipt first: interruption can leave the old document in place, but can never
+            // leave a moved document whose retained Inbox bytes recreate its old source path.
+            if !indices.isEmpty { try saveSourceIdentities(identities, to: identityURL) }
+        }
         record.source = entry
         record.title = entry.title
         record.status = .current
@@ -614,6 +633,12 @@ public actor LibraryStore {
     private struct SourceIdentity: Codable {
         let url: String
         var source: SourcePath
+        var relinkedDocument: RelinkedSource? = nil
+    }
+
+    private struct RelinkedSource: Codable {
+        let documentID: UUID
+        let sha256: ContentHash
     }
 
     private func sourceIdentities(at url: URL) throws -> [SourceIdentity] {
