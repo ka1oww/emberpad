@@ -93,7 +93,7 @@ The app's `DocumentSession` owns every page drawing and updates from `canvasView
 
 Same path and checksum is a replay. New bytes without ink replace the current copy while retaining the prior folder in hidden `.Previous` for 30 days. New bytes with ink create an **Updated** copy and mark the annotated one **Older version**; ink never moves to new bytes. An open, uninked worksheet is pinned: changed deliveries wait until the editor closes so an old canvas cannot write onto a replacement PDF. Recheck Inbox after closing it. Previous-version pruning is an explicit store operation; the base keeps versions conservatively until that maintenance path is wired.
 
-The complete-manifest planner also returns archive and no-download relink actions for Mac deletion/rename. Ambiguous identical hashes are imported and archived conservatively rather than assigning somebody else's ink. Full manifests arrive by the Inbox copy or by sync, described below; the iPad has no cloud folder access (Debug builds also carry the synthetic peer-to-peer hello below).
+The complete-manifest planner also returns archive and no-download relink actions for Mac deletion/rename. When a delivery relinks a loose Inbox document into its class folder, its saved Inbox receipt follows that document, so rereading the retained PDF does not recreate an Unfiled copy. New bytes still file through the usual Inbox rules. Ambiguous identical hashes are imported and archived conservatively rather than assigning somebody else's ink. Full manifests arrive by the Inbox copy or by sync, described below; the iPad has no cloud folder access (Debug builds also carry the synthetic peer-to-peer hello below).
 
 ### Library model v2
 
