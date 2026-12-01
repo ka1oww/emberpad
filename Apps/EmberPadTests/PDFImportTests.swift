@@ -202,6 +202,7 @@ final class PDFImportTests: XCTestCase {
 
         let filed = try await libraryPaths()
         XCTAssertEqual(filed, ["Imports/From the Mac.pdf"])
+        XCTAssertFalse(try XCTUnwrap(library.documents.first).canMoveToFolder, "Mac imports are not loose iPad imports")
         XCTAssertTrue(LibraryController.knownImportHashes(registryURL).contains(hash))
         XCTAssertTrue(ImportRegistry.load(from: registryURL).uploads.isEmpty, "a PDF from the Mac is never sent back")
         XCTAssertFalse(FileManager.default.fileExists(atPath: syncFolder.importURL(for: hash).path))

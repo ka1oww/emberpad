@@ -23,6 +23,20 @@ public struct LibraryFolderItem: Equatable, Identifiable, Sendable {
 /// in Drive (`NOTES & TUTORIALS/Alkanes/Tutorial/…`), or a nested Inbox path below its class folder. Nothing is
 /// stored; the tree is worked out from the records each time, so no document folder or stored format changes.
 public enum LibraryFolders {
+    /// Every destination the library browser shows, including parent folders and subject roots.
+    public static func moveDestinations(in records: [DocumentRecord]) -> [LibraryFolderItem] {
+        let visible = records.filter { $0.role == .student && !$0.showsAsArchived && !$0.isGridNotebook && !isUnderHiddenSourceFolder($0.source) }
+        var destinations: [String: LibraryFolderItem] = [:]
+        for record in visible {
+            let path = folders(of: record.source)
+            for depth in 0...path.count {
+                let item = LibraryFolderItem(subject: record.subject, path: Array(path.prefix(depth)), itemCount: 0)
+                destinations[item.id] = item
+            }
+        }
+        return destinations.values.sorted { nameOrder($0.id, $1.id) }
+    }
+
     /// Drive folders that hold build copies of PDFs filed elsewhere (`Source (LaTeX)`, `Notes Source (LaTeX)`,
     /// `Word Source`, `Source`), case-insensitive. The Mac never delivers PDFs below them, and the iPad hides copies
     /// already delivered from them. `Text Sources` is a real folder and stays.

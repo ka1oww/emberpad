@@ -66,6 +66,12 @@ enum UITestLaunch {
         let importable = documents.appendingPathComponent("\(importTitle).pdf")
         try? files.removeItem(at: importable)
         if arguments.contains(importPDFArgument) { try? worksheet(heading: importTitle, pages: 1).write(to: importable) }
+        if arguments.contains("-EmberPadUITestMoveFolders") {
+            seedMoveFolders(in: support.appendingPathComponent("Library"))
+            try? files.createDirectory(at: inbox, withIntermediateDirectories: true)
+            try? worksheet(heading: "Paper 3", pages: 2).write(to: inbox.appendingPathComponent("Paper 3.pdf"))
+            return
+        }
         if arguments.contains(notebooksArgument) {
             seedNotebooks(in: support.appendingPathComponent("Library", isDirectory: true))
             return
@@ -73,6 +79,22 @@ enum UITestLaunch {
         let folder = inbox.appendingPathComponent(className, isDirectory: true)
         try? files.createDirectory(at: folder, withIntermediateDirectories: true)
         try? worksheet().write(to: folder.appendingPathComponent("\(title).pdf"))
+    }
+
+    private static func seedMoveFolders(in root: URL) {
+        let done = DispatchSemaphore(value: 0)
+        Task.detached {
+            defer { done.signal() }
+            do {
+                let store = try LibraryStore(root: root)
+                _ = try await store.createGridNotebook(pdf: worksheet(heading: "Grid", pages: 1))
+                let data = worksheet(heading: "Mac Paper", pages: 1)
+                let publication = try Publication(subject: "Chemistry", paperKey: PaperKey(rawValue: "move-target"), role: .student, title: "Mac Paper")
+                let entry = try ManifestEntry(source: SourcePath(classFolder: "Chemistry", relativePath: "ADDITIONAL QUESTIONS/CONCEPT REVIEW/Paper 3.pdf"), sha256: .digest(data), size: Int64(data.count), modifiedAt: Date(), publication: publication)
+                _ = try await store.importPDF(data: data, entry: entry, pageCount: 1)
+            } catch { assertionFailure("Move fixture: \(error)") }
+        }
+        done.wait()
     }
 
     /// Files the worksheet with its paired Teacher copy, and a second notebook, as a Mac library delivery would.
