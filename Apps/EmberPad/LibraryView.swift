@@ -92,6 +92,7 @@ struct LibraryView: View {
                     }
             }
         }
+        .modifier(WorksheetFocusStatusBar())
         .background(DocumentTransitionWindowReader(cover: navigator.cover))
         .tint(Theme.tint)
         // EP129: the Mac's lesson recording, and EP152's Frozen badge, over every screen.

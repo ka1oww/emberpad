@@ -8,6 +8,13 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     let session: DocumentSession
     let student: StudentDisplayModel
     let tools: ToolState
+    weak var focusMode: WorksheetFocusMode?
+    private let focusTap = UITapGestureRecognizer()
+    private var focusAnchor: (page: PDFPage, point: CGPoint, screenY: CGFloat)?
+    private var normalPageTop: CGFloat = 0
+    private var normalScrollInset: CGFloat = 0
+    private var normalSafeAreaTop: CGFloat = 0
+    private var focusLayoutEntering = false
     /// Internal, not private, so the EP-15 external-display screenshot test can scroll and zoom it.
     let pdfView = PageHitTestPDFView()
     private(set) var canvases: [Int: PKCanvasView] = [:]
@@ -201,9 +208,12 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     private let ownUndoManager = UndoManager()
     override var undoManager: UndoManager? { ownUndoManager }
 
-    init(session: DocumentSession, student: StudentDisplayModel, tools: ToolState) {
+    init(session: DocumentSession, student: StudentDisplayModel, tools: ToolState,
+         focusMode: WorksheetFocusMode? = nil) {
         self.session = session; self.student = student; self.tools = tools
+        self.focusMode = focusMode
         super.init(nibName: nil, bundle: nil)
+        focusMode?.register(self)
         claimTools()
     }
     required init?(coder: NSCoder) { nil }
@@ -269,6 +279,13 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         redoTap.addTarget(self, action: #selector(redoGesture))
         redoTap.numberOfTapsRequired = 2; redoTap.numberOfTouchesRequired = 3
         pdfView.addGestureRecognizer(undoTap); pdfView.addGestureRecognizer(redoTap)
+        focusTap.addTarget(self, action: #selector(focusTapped))
+        focusTap.numberOfTouchesRequired = 4
+        focusTap.allowedTouchTypes = [UITouch.TouchType.direct.rawValue as NSNumber]
+        focusTap.cancelsTouchesInView = false
+        focusTap.delaysTouchesBegan = false
+        focusTap.delegate = self
+        pdfView.addGestureRecognizer(focusTap)
         inkSelection.install(in: view, pages: pdfView)
         // Without a PKToolPicker nothing else answers the Pencil, so EmberPad follows
         // the iPad's double-tap and squeeze preferences itself (design 5.4).
@@ -307,6 +324,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        focusMode?.show(self)
         if let page = startPage {
             startPage = nil
             // After PDFKit's first layout, or `go(to:)` lands on the first page.
@@ -382,8 +400,13 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     /// worksheet view shows it now, on that page as the PDF view lays it out at the notes fit (centred), from the
     /// Teach origin's height down. Nil before the worksheet has laid out.
     func recordingColumn(onNewPageOf template: PaperTemplate) -> CGRect? {
+        var size = pdfView.bounds.size
+        if let focusMode, focusMode.active, let window = view.window {
+            // Teach (Recording) will leave Focus. Place its question for that restored recording frame.
+            size.height -= max(0, focusMode.normalPageTop - pdfView.convert(.zero, to: window).y)
+        }
         guard let fit = notesFit,
-              let column = RecordingColumn.viewColumn(viewSize: pdfView.bounds.size,
+              let column = RecordingColumn.viewColumn(viewSize: size,
                                                       paper: recordingColumnPaper(extraWidth: template.pageSize.width))
         else { return nil }
         return RecordingColumn.pageColumn(column, viewWidth: pdfView.bounds.width, pageSize: template.pageSize, scale: fit,
@@ -409,7 +432,42 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         fitNotes()
         updateRecordingColumnPaper()
         observeScrolling()
+        restoreFocusLayout()
         viewportThrottle.signal() // Rotation and split-view resizes move the visible rect too.
+    }
+
+    var allowsFocusMode: Bool {
+        !readOnly && pdfView.isUserInteractionEnabled && !session.record.isRecordingPages
+            && session.page(at: currentPage)?.isRecordingPage != true
+    }
+
+    /// Capture a PDF point in window coordinates before SwiftUI removes/restores chrome. PDFKit otherwise
+    /// recentres during the resize. The top inset supplies the newly exposed room even at the first page's top.
+    func prepareFocusLayout(entering: Bool) {
+        guard let window = view.window, let scrollView = Self.firstScrollView(in: pdfView),
+              let page = pdfView.page(for: CGPoint(x: pdfView.bounds.midX, y: 0), nearest: true) else { return }
+        let top = CGPoint(x: pdfView.bounds.midX, y: 0)
+        normalPageTop = focusMode?.normalPageTop ?? pdfView.convert(.zero, to: window).y
+        normalSafeAreaTop = focusMode?.normalSafeAreaTop ?? window.safeAreaInsets.top
+        if entering { normalScrollInset = scrollView.contentInset.top }
+        focusLayoutEntering = entering
+        focusAnchor = (page, pdfView.convert(top, to: page), pdfView.convert(top, to: window).y)
+    }
+
+    private func restoreFocusLayout() {
+        guard let anchor = focusAnchor, let window = view.window,
+              let scrollView = Self.firstScrollView(in: pdfView) else { return }
+        let origin = pdfView.convert(.zero, to: window).y
+        let target = focusLayoutEntering ? CGFloat(0) : normalPageTop
+        scrollView.contentInset.top = normalScrollInset + (focusLayoutEntering ? max(0, normalPageTop - origin) : 0)
+        pdfView.layoutIfNeeded()
+        let now = pdfView.convert(pdfView.convert(anchor.point, from: anchor.page), to: window).y
+        scrollView.contentOffset.y += now - anchor.screenY
+        // Status-bar and SwiftUI layout can arrive separately; retain the anchor until both have settled.
+        let safeAreaTop = focusLayoutEntering ? CGFloat(0) : normalSafeAreaTop
+        if abs(origin - target) < 0.5, abs(window.safeAreaInsets.top - safeAreaTop) < 0.5 {
+            focusAnchor = nil
+        }
     }
 
     /// PDFView scrolls inside its own scroll view. Watching its content offset catches every scroll and zoom frame,
@@ -974,6 +1032,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         guard readOnly != self.readOnly else { return }
         if readOnly { landInkEdits() }
         self.readOnly = readOnly
+        focusMode?.show(self)
         if readOnly {
             finishHighlighterErase()
             finishWholeStrokeErase()
@@ -1100,6 +1159,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         let index = session.pdf.index(for: page)
         guard index != NSNotFound, index != currentPage else { return }
         currentPage = index
+        focusMode?.show(self)
         updateRecordingColumnGuideShown()
         guard scrollIsMoving() else { return settlePageChange(focusing: true) }
         // EP151: mid-scroll, only the student view follows at once (Present and the class view keep up with the
@@ -1157,7 +1217,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     /// scroll under it.
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
                            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-        let observers: [UIGestureRecognizer] = [liveInk, eraserTouch, eraserHover]
+        let observers: [UIGestureRecognizer] = [liveInk, eraserTouch, eraserHover, focusTap]
         return observers.contains { $0 === gestureRecognizer || $0 === otherGestureRecognizer }
     }
 
@@ -3114,6 +3174,7 @@ extension PDFOverlayPageController {
     func setActive(_ active: Bool) {
         guard active != isActive else { return }
         isActive = active
+        if active { focusMode?.show(self) }
         guard isViewLoaded else { return }
         if active {
             claimTools()

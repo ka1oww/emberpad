@@ -67,7 +67,7 @@ final class ToolbarFingerDragUITests: XCTestCase {
         palette = tools.frame
         XCTAssertLessThan(palette.maxX, screen.midX, "dropped on the left: \(palette)")
         XCTAssertGreaterThan(palette.height, palette.width)
-        hold(app.buttons["Shapes"], dragTo: 0.5, 0.12)
+        hold(app.buttons["Laser pointer"], dragTo: 0.5, 0.12)
         palette = tools.frame
         XCTAssertLessThan(palette.maxY, screen.midY, "back at the top: \(palette)")
         XCTAssertGreaterThan(palette.width, palette.height)

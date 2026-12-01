@@ -487,7 +487,7 @@ final class ShapeToolTests: XCTestCase {
         XCTAssertEqual(applied.count, 3, "the switches do not")
 
         let reopened = ToolState(defaults: defaults)
-        XCTAssertEqual(reopened.current, .shape)
+        XCTAssertEqual(reopened.current, .pen, "EP198 retires Shapes from the palette, keeping its settings")
         XCTAssertTrue(reopened.settings.shapeFill)
         XCTAssertFalse(reopened.settings.shapeSnap)
     }

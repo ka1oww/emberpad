@@ -62,8 +62,9 @@ struct PageUndo {
 /// This is the replacement point for report option B. Ink and persistence belong to DocumentSession.
 @MainActor
 enum PageRendererFactory {
-    static func make(session: DocumentSession, student: StudentDisplayModel, tools: ToolState) -> any CopyFlipRenderer {
-        PDFOverlayPageController(session: session, student: student, tools: tools)
+    static func make(session: DocumentSession, student: StudentDisplayModel, tools: ToolState,
+                     focusMode: WorksheetFocusMode? = nil) -> any CopyFlipRenderer {
+        PDFOverlayPageController(session: session, student: student, tools: tools, focusMode: focusMode)
     }
 }
 
@@ -346,6 +347,7 @@ struct EditorScreen: View {
     @State private var session: DocumentSession?
     @State private var renderer: (any CopyFlipRenderer)?
     @State private var errorMessage: String?
+    @StateObject private var focusMode = WorksheetFocusMode()
     @StateObject private var chrome: PageChromeState
     /// The header's in-document search (EP63).
     @StateObject private var search: WorksheetSearchModel
@@ -494,12 +496,12 @@ struct EditorScreen: View {
         VStack(spacing: 0) {
             // EP119: GoodNotes' tab bar, just under the status bar, above the worksheet's own bar.
             VStack(spacing: 0) {
-                if let tabs {
+                if !focusMode.active, let tabs {
                     NotebookTabBar(tabs: tabs.bar(), active: documentID,
                                    onSelect: { id in selectTab(id) }, onClose: { id in closeTab(id) })
                         .disabled(leavingForTab || editingPages)
                 }
-                header
+                if !focusMode.active { header }
                 if let session { InkSaveBanner(session: session) }
                 if let teacher = flip.teacherSession { InkSaveBanner(session: teacher) }
             }
@@ -524,10 +526,13 @@ struct EditorScreen: View {
         .onChange(of: pageContentReady) { _, ready in if ready, entranceStartedAt > 0 { enterPage() } }
         // The worksheet header replaces the system nav bar (EP54, laid out like GoodNotes).
         .toolbar(.hidden, for: .navigationBar)
+        .preference(key: WorksheetFocusPreference.self, value: focusMode.active)
+        .ignoresSafeArea(.container, edges: focusMode.active ? .top : [])
         .flattenedExportSheet(flattenedExport)
         .onChange(of: addPageChoice) { _, choice in choice.save() }
         .onChange(of: chrome.readOnly) { _, readOnly in
             if readOnly {
+                if focusMode.active { focusMode.toggle() }
                 tools.settingsTool = nil
                 tools.closePalette()
             }
@@ -692,10 +697,23 @@ extension EditorScreen {
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { pageAreaFrame = $0 }
     }
 
+    private func toggleFocusMode() {
+        guard !editingPages, !leavingForTab else { return }
+        tools.settingsTool = nil
+        tools.closePalette()
+        chrome.closePages()
+        search.close()
+        focusMode.toggle()
+    }
+
     /// The tool palette, which a finger carries (EP102).
     private var toolRow: some View {
         ToolbarStrip(tools: tools, dock: dock, onDrag: { phase in dragToolRow(phase) },
-                     onMove: { target in moveToolRow(to: target) })
+                     onMove: { target in moveToolRow(to: target) },
+                     focusControls: focusMode.active ? FocusPaletteControls(
+                        shown: flip.shown, hasTeacher: flip.hasTeacherCopy, enabled: !editingPages && !leavingForTab,
+                        flip: { flipCopy() }, undo: { shownRenderer?.undo() }, redo: { shownRenderer?.redo() },
+                        exit: { toggleFocusMode() }) : nil)
             // Where it lies, for the palette button to keep off it (EP169). While a finger carries it the button stays
             // put: nothing on the page moves or shows where the palette will land (EP104).
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .named(PencilPaletteGeometry.space)) } action: { frame in
@@ -756,7 +774,7 @@ extension EditorScreen {
     private func install(_ opened: DocumentSession, startPage: Int?) {
         session = opened
         pageThumbnails.reset()
-        let made = PageRendererFactory.make(session: opened, student: presentation.student, tools: tools)
+        let made = PageRendererFactory.make(session: opened, student: presentation.student, tools: tools, focusMode: focusMode)
         made.startPage = startPage
         made.readingPositions = ReadingPositions()
         flip.onShownPageChange = { [weak chrome] page in chrome?.notePageChange(page) }
@@ -780,7 +798,7 @@ extension EditorScreen {
 
     /// EP177: the paired Teacher copy, open under the worksheet. It takes ink like any page, but no page edit or Teach.
     private func installTeacher(_ teacher: DocumentSession) {
-        let made = PageRendererFactory.make(session: teacher, student: presentation.student, tools: tools)
+        let made = PageRendererFactory.make(session: teacher, student: presentation.student, tools: tools, focusMode: focusMode)
         made.readingPositions = ReadingPositions()
         made.setReadOnly(chrome.readOnly)
         flip.installTeacher(teacher, renderer: made, match: nil)
@@ -871,6 +889,10 @@ extension EditorScreen {
     /// (Recording) does the same with its Recording Pages page, landing with the question at the recording column's top.
     private func teach(_ request: TeachRequest) {
         guard canAddPages else { return }
+        if request.recording, focusMode.active {
+            focusMode.toggle()
+            guard !focusMode.active else { return }
+        }
         editPages(.teach(request), show: request.index) { next, made in
             guard let added = next.page(at: request.index)?.id else { return }
             if tools.current == .lasso { tools.select(.pen) }
@@ -952,6 +974,11 @@ extension EditorScreen {
             .popover(isPresented: chrome.isShowingPages(from: .toolbar), arrowEdge: .top) {
                 if let shownSession { pageNavigator(shownSession) }
             }
+        if focusMode.available, !chrome.readOnly {
+            Button { toggleFocusMode() } label: { HeaderIcon(symbol: "arrow.up.left.and.arrow.down.right") }
+                .accessibilityLabel("Focus mode")
+                .disabled(editingPages || leavingForTab)
+        }
         // EP63: GoodNotes' Search, after the page grid.
         Button { search.isOpen = true } label: { HeaderIcon(symbol: "magnifyingglass") }
             .accessibilityLabel("Search")

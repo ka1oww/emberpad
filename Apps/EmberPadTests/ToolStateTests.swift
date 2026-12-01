@@ -23,6 +23,21 @@ final class ToolStateTests: XCTestCase {
         super.tearDown()
     }
 
+    func testSavedShapesFallsBackToPenIncludingTheErasersPreviousTool() throws {
+        var saved = ToolSettings()
+        saved.current = .shape
+        saved.previous = .shape
+        defaults.set(try JSONEncoder().encode(saved), forKey: ToolState.defaultsKey)
+        let tools = ToolState(defaults: defaults)
+        XCTAssertEqual(tools.current, .pen)
+        saved.current = .eraser
+        saved.eraserBackToLastTool = true
+        defaults.set(try JSONEncoder().encode(saved), forKey: ToolState.defaultsKey)
+        let eraser = ToolState(defaults: defaults)
+        XCTAssertTrue(eraser.eraserLifted())
+        XCTAssertEqual(eraser.current, .pen, "auto-deselect cannot bring back the retired Shapes choice")
+    }
+
     // MARK: - Defaults
 
     func testDefaultsMatchTheDesign() {

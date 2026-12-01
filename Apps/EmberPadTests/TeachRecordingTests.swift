@@ -126,7 +126,7 @@ final class TeachRecordingTests: XCTestCase {
         presentation.mainSceneActive = true
         window.rootViewController = UIHostingController(rootView: NavigationStack {
             EditorScreen(documentID: id, library: library, presentation: presentation, chrome: chrome)
-        }.tint(Theme.tint))
+        }.tint(Theme.tint).modifier(WorksheetFocusStatusBar()))
         await wait { library.liveSession(for: id) != nil && chrome.jumpToPage != nil }
         let first = try XCTUnwrap(library.liveSession(for: id))
         await wait { Self.renderer(in: window)?.canvases[0] != nil }
@@ -134,6 +134,10 @@ final class TeachRecordingTests: XCTestCase {
         let renderer = try XCTUnwrap(Self.renderer(in: window))
         XCTAssertNil(renderer.recordingColumnGuide)
         let expectedColumn = try XCTUnwrap(renderer.recordingColumn(onNewPageOf: RecordingPages.template))
+        let focus = try XCTUnwrap(renderer.focusMode)
+        focus.toggle()
+        await pause(0.4)
+        XCTAssertTrue(focus.active, "Teach Recording can be chosen from a focused worksheet")
 
         renderer.tools.select(.lasso)
         await pause(0.3)
@@ -145,6 +149,7 @@ final class TeachRecordingTests: XCTestCase {
 
         await wait { library.liveSession(for: id).map { $0 !== first && $0.pdf.pageCount == 3 } ?? false }
         let edited = try XCTUnwrap(library.liveSession(for: id))
+        XCTAssertFalse(focus.active, "recording paper restores the normal frame")
         XCTAssertEqual(edited.pdf.pageCount, 3, "one page added")
         XCTAssertEqual(edited.pages.pages.map(\.pdfPage), [0, nil, 1], "straight after the page the lasso was on")
         let entry = try XCTUnwrap(edited.page(at: 1))
@@ -166,6 +171,9 @@ final class TeachRecordingTests: XCTestCase {
         // The column's guide shows over the new page, where the column is.
         let guide = try XCTUnwrap(next.recordingColumnGuide)
         XCTAssertFalse(guide.isHidden, "the guide shows over the Recording page")
+        XCTAssertFalse(focus.available)
+        next.focusTapped()
+        XCTAssertFalse(focus.active, "the four-finger action cannot enter Focus on Teach (Recording)")
         let column = try XCTUnwrap(guide.column)
         XCTAssertEqual(column, next.recordingViewColumn)
         // The question's box on the screen: at the column's top, on its left edge and as wide as it.
