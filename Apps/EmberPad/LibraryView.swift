@@ -587,7 +587,8 @@ struct LibraryView: View {
                               }
                           },
                           select: { id in navigator.switchTo(id) },
-                          close: { id, pageFrame in navigator.closeTab(id, pageFrame: pageFrame, reduceMotion: reduceMotion) })
+                          close: { id, pageFrame in navigator.closeTab(id, pageFrame: pageFrame, reduceMotion: reduceMotion) },
+                          scroll: navigator.tabBarScroll)
     }
 
     /// Once per launch, after the library first loads: reopen the worksheet left open last time.
@@ -615,6 +616,8 @@ final class WorksheetNavigator {
     /// The notebooks open as tabs (EP119). They stay open when the library is shown, and across launches.
     private(set) var tabs: NotebookTabList
     @ObservationIgnored private let tabStore: NotebookTabStore
+    /// Where the tab bar is scrolled, across editors (EP207).
+    @ObservationIgnored let tabBarScroll = NotebookTabBarScroll()
     /// Covers the leaving screen while the transition plays.
     @ObservationIgnored let cover = DocumentTransitionCover()
     /// Whether a switch is keeping UIKit animations off until it has reached UIKit.
@@ -630,6 +633,7 @@ final class WorksheetNavigator {
     func openFromCard(_ id: UUID, reduceMotion: Bool) {
         guard openWorksheet == nil else { return }
         openTab(id)
+        tabBarScroll.reveal(id)
         cover.coverOpening(reduceMotion: reduceMotion)
         switchInstantly {
             openedFromCard = true
@@ -641,16 +645,21 @@ final class WorksheetNavigator {
 
     /// The worksheet left open when EmberPad last quit.
     func reopen(_ id: UUID?) {
-        if let id { openTab(id) }
+        if let id {
+            openTab(id)
+            tabBarScroll.reveal(id)
+        }
         openedFromCard = false
         openWorksheet = id
     }
 
     /// A tap on another notebook's tab (EP119): its editor takes the place of this one at once, with no transition,
-    /// as GoodNotes switches tabs. The leaving editor has already landed its ink. Returns false when nothing switched.
+    /// as GoodNotes switches tabs. The leaving editor has already landed its ink, and the tab bar stays where it is
+    /// (EP207). Returns false when nothing switched.
     @discardableResult
     func switchTo(_ id: UUID) -> Bool {
         guard let current = openWorksheet, current != id, tabs.contains(id) else { return false }
+        tabBarScroll.stay()
         var instant = Transaction()
         instant.disablesAnimations = true
         withTransaction(instant) {
@@ -670,7 +679,12 @@ final class WorksheetNavigator {
         let next = tabs.close(id, active: openWorksheet)
         tabStore.save(tabs)
         guard id == openWorksheet else { return false }
-        if let next { return switchTo(next) }
+        if let next {
+            guard switchTo(next) else { return false }
+            // The tab beside the closed one comes forward without a tap on it: the least scroll shows it (EP207).
+            tabBarScroll.reveal(next)
+            return true
+        }
         close(pageFrame: pageFrame, reduceMotion: reduceMotion)
         return true
     }

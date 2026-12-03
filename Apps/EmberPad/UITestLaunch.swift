@@ -26,6 +26,11 @@ enum UITestLaunch {
     /// whether presenting or not.)
     static let presentingArgument = "-EmberPadUITestPresenting"
     static let notebookPages = 6
+    /// EP207: launched with this as well, the library also holds `extraTabCount` one-page notebooks, and every Student
+    /// notebook is already open as a tab, so the tab bar holds more tabs than fit across the screen and scrolls.
+    static let manyTabsArgument = "-EmberPadUITestManyTabs"
+    static let extraTabCount = 8
+    static func extraTabTitle(_ number: Int) -> String { "Tab Notebook \(number)" }
     /// EP158: launched with this as well, the worksheet is six questions, one to a page, and its Teacher copy is nine
     /// pages that do not line up with them: a cover, then each question with its worked answer, two of them running on
     /// to a page of their own (see `answerKeyPages`).
@@ -101,22 +106,30 @@ enum UITestLaunch {
 
     /// Files the worksheet with its paired Teacher copy, and a second notebook, as a Mac library delivery would.
     private static func seedNotebooks(in root: URL) {
+        let manyTabs = ProcessInfo.processInfo.arguments.contains(manyTabsArgument)
+        let extras = manyTabs ? (1...extraTabCount).map { number in
+            (role: DocumentRole.student, key: "ui-test-tab-\(number)", title: extraTabTitle(number),
+             file: "\(extraTabTitle(number)).pdf")
+        } : []
         let papers: [(role: DocumentRole, key: String, title: String, file: String)] = [
             (.student, "ui-test-worksheet", title, "\(title).pdf"),
             (.teacher, "ui-test-worksheet", "\(title) Answers", "\(title) (Teacher).pdf"),
             (.student, "ui-test-second", secondTitle, "\(secondTitle).pdf"),
-        ]
+        ] + extras
         let done = DispatchSemaphore(value: 0)
         // The store is its own actor, so the main thread can wait for it here, before the library opens.
         Task.detached {
             defer { done.signal() }
             guard let store = try? LibraryStore(root: root) else { return }
             let answerKey = ProcessInfo.processInfo.arguments.contains(answerKeyArgument)
+            var tabs: [UUID] = []
+            defer { if manyTabs { NotebookTabStore().save(NotebookTabList(ids: tabs)) } }
             for paper in papers {
                 let lines: [[String]]? = !answerKey || paper.key != "ui-test-worksheet" ? nil
                     : paper.role == .teacher ? answerKeyPages : questionPages
-                let data = lines.map { printedPages($0) } ?? worksheet(heading: paper.title, pages: notebookPages)
-                let pageCount = lines?.count ?? notebookPages
+                let pages = paper.key.hasPrefix("ui-test-tab-") ? 1 : notebookPages
+                let data = lines.map { printedPages($0) } ?? worksheet(heading: paper.title, pages: pages)
+                let pageCount = lines?.count ?? pages
                 guard let key = try? PaperKey(rawValue: paper.key),
                       let publication = try? Publication(subject: className, classTag: nil, paperKey: key, role: paper.role,
                                                          title: paper.title),
@@ -124,6 +137,7 @@ enum UITestLaunch {
                                                      sha256: ContentHash.digest(data), size: Int64(data.count),
                                                      modifiedAt: Date(), publication: publication) else { continue }
                 let record = try? await store.importPDF(data: data, entry: entry, pageCount: pageCount)
+                if let record, paper.role == .student { tabs.append(record.id) }
                 if let record, paper.role == .student, paper.key == "ui-test-worksheet",
                    ProcessInfo.processInfo.arguments.contains(focusRecordingArgument) {
                     let clip = [CGPoint(x: 50, y: 50), CGPoint(x: 450, y: 50),

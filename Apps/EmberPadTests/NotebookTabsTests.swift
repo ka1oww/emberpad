@@ -141,6 +141,43 @@ final class NotebookTabsTests: XCTestCase {
         XCTAssertEqual(WorksheetNavigator(tabStore: NotebookTabStore(defaults: defaults)).tabs.ids, [a, b])
     }
 
+    /// EP207: the tab bar scrolls by itself only to show a notebook that came forward without a tap on its tab, and only
+    /// once; a tap on a tab never scrolls it.
+    func testTheTabBarScrollsOnlyForANotebookThatCameForwardWithoutATapOnItsTab() {
+        let navigator = WorksheetNavigator(tabStore: NotebookTabStore(defaults: defaults()))
+        let scroll = navigator.tabBarScroll
+        let (a, b, c) = (UUID(), UUID(), UUID())
+        navigator.reopen(a)
+        XCTAssertTrue(scroll.takeReveal(of: a), "a launch reopen shows its tab")
+        XCTAssertFalse(scroll.takeReveal(of: a), "once: a bar drawn again later keeps its place")
+        navigator.close(pageFrame: .zero, reduceMotion: true)
+        navigator.editorSwitched()
+        navigator.openFromCard(b, reduceMotion: true)
+        navigator.editorSwitched()
+        XCTAssertFalse(scroll.takeReveal(of: a), "only the notebook that came forward")
+        XCTAssertTrue(scroll.takeReveal(of: b), "a notebook opened from the library shows its tab")
+        navigator.close(pageFrame: .zero, reduceMotion: true)
+        navigator.editorSwitched()
+        navigator.openFromCard(c, reduceMotion: true)
+        navigator.editorSwitched()
+
+        navigator.switchTo(a)
+        XCTAssertFalse(scroll.takeReveal(of: a), "a tap on a tab leaves the bar where it is")
+        navigator.openFromCard(b, reduceMotion: true)
+        XCTAssertFalse(scroll.takeReveal(of: b), "a card cannot open over an open notebook")
+
+        // A reveal not yet taken is dropped by a tap.
+        scroll.reveal(c)
+        navigator.switchTo(c)
+        XCTAssertFalse(scroll.takeReveal(of: c), "a tap on a tab leaves the bar where it is")
+
+        navigator.closeTab(c, pageFrame: .zero, reduceMotion: true)
+        XCTAssertEqual(navigator.openWorksheet, b, "the tab to the left comes forward when the last is closed")
+        XCTAssertTrue(scroll.takeReveal(of: b), "the tab beside a closed one shows")
+        navigator.closeTab(a, pageFrame: .zero, reduceMotion: true)
+        XCTAssertFalse(scroll.takeReveal(of: b), "closing a tab behind the one in front scrolls nothing")
+    }
+
     // MARK: Each tab keeps its place
 
     /// Leaving a worksheet for another tab remembers where it was left in EP121's per-notebook store (its page, the
