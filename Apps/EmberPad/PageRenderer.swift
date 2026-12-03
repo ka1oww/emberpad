@@ -1073,6 +1073,10 @@ extension EditorScreen {
             ReadyToTeachSheet(present: presentation.present, teacherCopies: readyToTeachCopies)
         }
         Menu {
+            if focusMode.available, !chrome.readOnly {
+                Button("Focus mode", systemImage: "arrow.up.left.and.arrow.down.right") { toggleFocusMode() }
+                    .disabled(editingPages || leavingForTab)
+            }
             pageRows
             WorksheetSharingRows(framing: $presentation.studentFraming)
             PresentOnMacRows(present: presentation.present)
