@@ -308,6 +308,8 @@ struct EditorTabs {
     /// Closes a tab, with the page area in window coordinates for the close transition when it is the last; false
     /// when the notebook in front stays.
     let close: (UUID, CGRect) -> Bool
+    /// Where the tab bar is scrolled, kept from one editor's bar to the next (EP207).
+    let scroll: NotebookTabBarScroll
 }
 
 struct EditorScreen: View {
@@ -497,7 +499,7 @@ struct EditorScreen: View {
             // EP119: GoodNotes' tab bar, just under the status bar, above the worksheet's own bar.
             VStack(spacing: 0) {
                 if !focusMode.active, let tabs {
-                    NotebookTabBar(tabs: tabs.bar(), active: documentID,
+                    NotebookTabBar(tabs: tabs.bar(), active: documentID, scroll: tabs.scroll,
                                    onSelect: { id in selectTab(id) }, onClose: { id in closeTab(id) })
                         .disabled(leavingForTab || editingPages)
                 }
