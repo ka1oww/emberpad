@@ -92,7 +92,12 @@ public struct PresentMotion: Sendable {
         return nil
     }
 
-    /// EP203: more than 25% scale change, or half a viewport's centre displacement, in one captured sample is
+    /// EP205: a full-range 0.8 s pinch at 30 Hz changes scale by 1.247 per sample, below the old 1.25 trigger.
+    /// A 1.20 trigger catches it while medium and slow pinches remain continuous.
+    static let abruptScaleRatio: CGFloat = 1.20
+    static let abruptCentreFraction: CGFloat = 0.5
+
+    /// EP203/EP205: more than 20% scale change, or half a viewport's centre displacement, in one captured sample is
     /// too large to interpolate safely. Compare in a shared page's space: changing the anchor page alone is no jump.
     /// Slow pinches and scrolling stay on the continuous playback path, with no dissolve.
     static func abrupt(_ a: PresentFrame, _ b: PresentFrame) -> Bool {
@@ -104,9 +109,9 @@ public struct PresentMotion: Sendable {
                         y: shared.a.minY + (pb.visibleRect.minY - shared.b.minY) * scale,
                         width: pb.visibleRect.width * scale, height: pb.visibleRect.height * scale)
         guard from.width > 0, from.height > 0, to.width > 0, to.height > 0 else { return false }
-        return max(from.width / to.width, to.width / from.width, from.height / to.height, to.height / from.height) > 1.25
-            || abs(from.midX - to.midX) > min(from.width, to.width) * 0.5
-            || abs(from.midY - to.midY) > min(from.height, to.height) * 0.5
+        return max(from.width / to.width, to.width / from.width, from.height / to.height, to.height / from.height) > abruptScaleRatio
+            || abs(from.midX - to.midX) > min(from.width, to.width) * abruptCentreFraction
+            || abs(from.midY - to.midY) > min(from.height, to.height) * abruptCentreFraction
     }
 }
 
@@ -206,10 +211,12 @@ public struct PresentPlayback: Sendable {
         if let active = activeDissolve, playhead >= active.start + Self.dissolveDuration { activeDissolve = nil }
         if let jump = motion.samples.last(where: { $0.beginsDissolve && $0.time <= playhead }),
            jump.time > (lastDissolveSample ?? -.infinity) {
+            let beginsBurst = jump.time - (lastDissolveSample ?? -.infinity) > Self.continuousGap
             lastDissolveSample = jump.time
             // One bounded dissolve per burst. Further jumps change the destination, without stacking copies of
             // old viewports or keeping the old picture alive indefinitely during a fast pinch/reversal.
-            if activeDissolve == nil, playhead < jump.time + Self.dissolveDuration {
+            // Consecutive abrupt samples remain the same burst even after its first fade has finished.
+            if beginsBurst, activeDissolve == nil, playhead < jump.time + Self.dissolveDuration {
                 dissolveID &+= 1
                 activeDissolve = (dissolveID, jump.time)
             }
