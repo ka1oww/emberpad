@@ -36,13 +36,16 @@ jobs:
           python3 -I scripts/check_test_shards.py
 
   # The iPad tests (the EmberPadTests unit target and the EmberPadUITests real-touch target) are split into
-  # four parallel shards, balanced by the per-class runtimes in CI at about twelve minutes of tests each, so
-  # that with the build and the Simulator's boot each stays well inside the job's 30 minutes. Shards 1, 2
-  # and 4 list their classes explicitly; shard 3 skips exactly those classes, so it runs everything else in
-  # both targets, including any test class added later. Every test therefore runs in exactly one shard,
-  # except DeviceDrawingStressTests and DevicePresentLatencyTests, which run only from
+  # five parallel shards, balanced by the per-class runtimes in CI at about twelve to fourteen minutes of tests
+  # each, so that with the build (7 to 11 minutes) and the Simulator's boot each stays well inside the job's
+  # 30 minutes. Shards 1, 2, 4 and 5 list their classes explicitly; shard 3 skips exactly those classes, so it
+  # runs everything else in both targets, including any test class added later. Every test therefore runs
+  # in exactly one shard, except DeviceDrawingStressTests and DevicePresentLatencyTests, which run only from
   # scripts/device-stress-test.sh and scripts/device-present-latency.sh.
   # scripts/check_test_shards.py holds the lists to that, and runs in the unsigned-builds job.
+  # Because new classes land in shard 3, it grows: when it nears 15 minutes of tests, move classes from it
+  # into a named shard. In December 2026 it had reached about 25 minutes and was cancelled at the job's
+  # limit on every run while still passing tests, until shard 5 took its real-touch classes.
   ipad-tests:
     name: ipad-tests (shard ${{ matrix.shard }})
     runs-on: macos-26
@@ -122,6 +125,16 @@ jobs:
               -skip-testing:EmberPadUITests/PencilPaletteUITests
               -skip-testing:EmberPadTests/SidebarSelectedRowTests
               -skip-testing:EmberPadUITests/SidebarKeyboardFocusUITests
+              -skip-testing:EmberPadUITests/AddPageA4SquaredUITests
+              -skip-testing:EmberPadUITests/DeletePageUITests
+              -skip-testing:EmberPadUITests/ExportInkChoiceUITests
+              -skip-testing:EmberPadUITests/FingerOnInkUITests
+              -skip-testing:EmberPadUITests/FocusModeUITests
+              -skip-testing:EmberPadUITests/GridNotebookUITests
+              -skip-testing:EmberPadUITests/MoveToFolderUITests
+              -skip-testing:EmberPadUITests/RecordingPagesUITests
+              -skip-testing:EmberPadUITests/StatusBarTapUITests
+              -skip-testing:EmberPadUITests/TeacherSwapUITests
           - shard: 4
             selection: >-
               -only-testing:EmberPadUITests/ReadingPositionUITests
@@ -131,6 +144,18 @@ jobs:
               -only-testing:EmberPadTests/PDFImportTests
               -only-testing:EmberPadUITests/ImportPDFUITests
               -only-testing:EmberPadUITests/PencilPaletteUITests
+          - shard: 5
+            selection: >-
+              -only-testing:EmberPadUITests/AddPageA4SquaredUITests
+              -only-testing:EmberPadUITests/DeletePageUITests
+              -only-testing:EmberPadUITests/ExportInkChoiceUITests
+              -only-testing:EmberPadUITests/FingerOnInkUITests
+              -only-testing:EmberPadUITests/FocusModeUITests
+              -only-testing:EmberPadUITests/GridNotebookUITests
+              -only-testing:EmberPadUITests/MoveToFolderUITests
+              -only-testing:EmberPadUITests/RecordingPagesUITests
+              -only-testing:EmberPadUITests/StatusBarTapUITests
+              -only-testing:EmberPadUITests/TeacherSwapUITests
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
