@@ -9,6 +9,9 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     let student: StudentDisplayModel
     let tools: ToolState
     weak var focusMode: WorksheetFocusMode?
+    /// EP209: More's TikTok outline, which shows the recording column over this worksheet too.
+    let recordingOutline: RecordingOutlineSetting
+    private var recordingOutlineObserver: NSObjectProtocol?
     private let focusTap = UITapGestureRecognizer()
     private var focusAnchor: (page: PDFPage, point: CGPoint, screenY: CGFloat)?
     private var normalPageTop: CGFloat = 0
@@ -209,9 +212,10 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     override var undoManager: UndoManager? { ownUndoManager }
 
     init(session: DocumentSession, student: StudentDisplayModel, tools: ToolState,
-         focusMode: WorksheetFocusMode? = nil) {
+         focusMode: WorksheetFocusMode? = nil, recordingOutline: RecordingOutlineSetting = .shared) {
         self.session = session; self.student = student; self.tools = tools
         self.focusMode = focusMode
+        self.recordingOutline = recordingOutline
         super.init(nibName: nil, bundle: nil)
         focusMode?.register(self)
         claimTools()
@@ -234,8 +238,15 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
             pdfView.topAnchor.constraint(equalTo: view.topAnchor), pdfView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
             pdfView.leadingAnchor.constraint(equalTo: view.leadingAnchor), pdfView.trailingAnchor.constraint(equalTo: view.trailingAnchor)
         ])
-        // EP196: a worksheet with a Teach (Recording) page shows the column while that page is in view.
+        // EP196: a worksheet with a Teach (Recording) page shows the column while that page is in view. EP209: with
+        // the TikTok outline on, every worksheet shows it, from the moment it is switched on.
         if session.record.isRecordingPages || session.pages.pages.contains(where: \.isRecordingPage) { addRecordingColumnGuide() }
+        updateRecordingColumnGuideShown()
+        recordingOutlineObserver = NotificationCenter.default.addObserver(
+            forName: RecordingOutlineSetting.didChange, object: recordingOutline, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.updateRecordingColumnGuideShown() }
+        }
         pdfView.pageOverlayViewProvider = self // Must precede document assignment.
         pdfView.usePageViewController(false)
         pdfView.isInMarkupMode = true
@@ -353,25 +364,39 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         publishPage()
     }
 
-    /// EP195: a Recording Pages worksheet's column, over the PDF view and exactly its size, on the iPad only.
+    /// EP195: a Recording Pages worksheet's column, over the PDF view and exactly its size, on the iPad only. EP209:
+    /// on any other worksheet it is made the first time the TikTok outline shows it. Internal for tests.
     private(set) var recordingColumnGuide: RecordingColumnGuide?
 
-    private func addRecordingColumnGuide() {
+    @discardableResult
+    private func addRecordingColumnGuide() -> RecordingColumnGuide {
+        if let recordingColumnGuide { return recordingColumnGuide }
         let guide = RecordingColumnGuide()
         guide.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(guide)
+        // Just above the pages, under the selection, the laser and the eraser's circle, whenever it is made.
+        view.insertSubview(guide, aboveSubview: pdfView)
         NSLayoutConstraint.activate([
             guide.topAnchor.constraint(equalTo: pdfView.topAnchor), guide.bottomAnchor.constraint(equalTo: pdfView.bottomAnchor),
             guide.leadingAnchor.constraint(equalTo: pdfView.leadingAnchor), guide.trailingAnchor.constraint(equalTo: pdfView.trailingAnchor)
         ])
         recordingColumnGuide = guide
-        updateRecordingColumnGuideShown()
+        guide.paper = recordingColumnPaper()
+        return guide
     }
 
     /// EP196: the guide shows over all of a Recording Pages worksheet, and over any other worksheet only while a Teach
-    /// (Recording) page is the page in view.
+    /// (Recording) page is the page in view. EP209: and over every worksheet while More's TikTok outline is on.
+    var showsRecordingColumn: Bool {
+        session.record.isRecordingPages || session.page(at: currentPage)?.isRecordingPage == true || recordingOutline.isOn
+    }
+
     private func updateRecordingColumnGuideShown() {
-        recordingColumnGuide?.isHidden = !(session.record.isRecordingPages || session.page(at: currentPage)?.isRecordingPage == true)
+        guard isViewLoaded else { return }
+        if showsRecordingColumn {
+            addRecordingColumnGuide().isHidden = false
+        } else {
+            recordingColumnGuide?.isHidden = true
+        }
     }
 
     /// The paper the guide's column must start on: the narrowest page's edges at the notes fit, centred as the PDF
@@ -578,6 +603,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
 
     deinit {
         if let pageObserver { NotificationCenter.default.removeObserver(pageObserver) }
+        if let recordingOutlineObserver { NotificationCenter.default.removeObserver(recordingOutlineObserver) }
         lifecycleObservers.forEach(NotificationCenter.default.removeObserver)
         viewportObservers.forEach(NotificationCenter.default.removeObserver)
         scrollObservation?.invalidate()

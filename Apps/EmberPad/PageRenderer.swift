@@ -1082,6 +1082,8 @@ extension EditorScreen {
             PresentOnMacRows(present: presentation.present)
             ReadyToTeachRow(isOpen: $chrome.readyToTeachOpen)
             ClassViewFreezeRows(presentation: presentation, present: presentation.present, freeze: presentation.student.freeze)
+            // EP209: the recording column over every worksheet, for a talk-over recorded on notes or a worksheet.
+            RecordingOutlineRow(setting: .shared)
             exportRows
         } label: {
             HeaderIcon(symbol: "ellipsis")
