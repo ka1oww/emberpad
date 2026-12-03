@@ -125,6 +125,62 @@ final class PresentZoomTests: XCTestCase {
         }
     }
 
+    func testContinuousFullRangePinchesUseOneFadingPictureAndNeverBlankThePaper() throws {
+        func sweep(_ from: Double, _ to: Double, steps: Int) -> [Double] {
+            (0...steps).map { from * pow(to / from, Double($0) / Double(steps)) }
+        }
+        let gestures = [sweep(20, 0.1, steps: 24), sweep(0.1, 20, steps: 24),
+                        sweep(0.1, 20, steps: 12) + sweep(20, 0.1, steps: 12).dropFirst()]
+        for scales in gestures {
+            let canvas = PresentCanvasView(frame: CGRect(origin: .zero, size: size))
+            canvas.scaleOverride = 1
+            canvas.showsStatusDot = false
+            canvas.smoothsMotion = true
+            var scene = PresentScene()
+            scene.linkOpened()
+            let baseLayers = Set((canvas.layer?.sublayers ?? []).map(ObjectIdentifier.init))
+            // Retain the layers so a replacement cannot reuse the old object's address.
+            var outgoing: [CALayer] = []
+            var opacity: Float = 1
+            for tick in 0...156 {
+                let now = Double(tick) / 120
+                if tick.isMultiple(of: 4), tick / 4 < scales.count {
+                    let index = tick / 4
+                    let extent = 400 / scales[index]
+                    let rect = CGRect(x: 200 - extent / 2, y: 200 - extent / 2, width: extent, height: extent)
+                    _ = scene.apply(update(UInt64(index + 1), rect: rect), arrival: now)
+                    canvas.render(scene, status: .connected, at: now)
+                }
+                canvas.refresh(at: now)
+                let extra = (canvas.layer?.sublayers ?? []).filter { !baseLayers.contains(ObjectIdentifier($0)) }
+                XCTAssertLessThanOrEqual(extra.count, 1, "do not stack outgoing pictures")
+                if let layer = extra.first {
+                    if !outgoing.contains(where: { $0 === layer }) { outgoing.append(layer) }
+                    XCTAssertLessThanOrEqual(layer.opacity, opacity, "no fade restart or flicker on reversal")
+                    XCTAssertGreaterThan(layer.opacity, 0)
+                    opacity = layer.opacity
+                    XCTAssertLessThan(now, 0.4, "keep the original 0.25 s deadline")
+                }
+                // The paper centre stays visible throughout even at the 0.1x limit.
+                let color = try pixel(canvas, x: 200, y: 200)
+                XCTAssertGreaterThan(color.red + color.blue, 245, "no blank paper during a full-range pinch")
+                if tick >= 112 {
+                    XCTAssertTrue(extra.isEmpty)
+                    XCTAssertFalse(canvas.isRefreshing)
+                }
+            }
+            XCTAssertEqual(outgoing.count, 1, "one dissolve for the entire 0.8 s gesture burst")
+            let control = PresentCanvasView(frame: CGRect(origin: .zero, size: size))
+            control.scaleOverride = 1
+            control.showsStatusDot = false
+            control.render(scene, status: .connected, at: 1.3)
+            for x in [150, 199, 201, 250] {
+                let expected = try pixel(control, x: x, y: 200)
+                assertColor(try pixel(canvas, x: x, y: 200), red: expected.red, blue: expected.blue)
+            }
+        }
+    }
+
     func testCPUAndGPURecordTheDissolveWithoutChangingFrameCountOrTimestamps() async throws {
         for gpu in [false, true] {
             let control = try await recording(gpu: gpu, smooth: false)
@@ -237,14 +293,14 @@ final class PresentZoomTests: XCTestCase {
         return result
     }
 
-    private func pixel(_ canvas: PresentCanvasView, x: Int) throws -> (red: Int, blue: Int) {
+    private func pixel(_ canvas: PresentCanvasView, x: Int, y: Int = 100) throws -> (red: Int, blue: Int) {
         let image = try XCTUnwrap(canvas.snapshotImage())
         var bytes = [UInt8](repeating: 0, count: 400 * 400 * 4)
         let context = try XCTUnwrap(CGContext(data: &bytes, width: 400, height: 400, bitsPerComponent: 8,
                                              bytesPerRow: 1600, space: CGColorSpaceCreateDeviceRGB(),
                                              bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
         context.draw(image, in: CGRect(origin: .zero, size: size))
-        let offset = (100 * 400 + x) * 4
+        let offset = (y * 400 + x) * 4
         return (Int(bytes[offset]), Int(bytes[offset + 2]))
     }
 
