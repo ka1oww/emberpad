@@ -62,6 +62,39 @@ final class FocusModeUITests: XCTestCase {
         XCTAssertGreaterThan(tools.frame.minY, 100, "tabs, title and status bar are restored")
     }
 
+    /// EP206: catches a missing or unwired More-menu action without synthesizing four-finger touches.
+    func testMoreMenuEntersFocusAndPaletteExitRestoresBars() {
+        openWorksheet()
+        let tabs = app.scrollViews["notebook-tabs"]
+        XCTAssertTrue(tabs.exists)
+        XCTAssertTrue(app.buttons["Back"].exists)
+        let normalPaletteTop = tools.frame.minY
+
+        app.buttons["More options"].tap()
+        // Scope to the menu so the existing header button cannot satisfy this lookup.
+        let enter = app.collectionViews.buttons["Focus mode"]
+        XCTAssertTrue(enter.waitForExistence(timeout: 10))
+        screenshot("More menu offers Focus mode")
+        enter.tap()
+
+        let exit = tools.buttons["Exit Focus mode"]
+        XCTAssertTrue(exit.waitForExistence(timeout: 10))
+        XCTAssertTrue(exit.isHittable, "Focus keeps its visible palette exit")
+        XCTAssertFalse(tabs.exists)
+        XCTAssertFalse(app.buttons["Back"].exists)
+        XCTAssertFalse(app.buttons["More options"].exists)
+        XCTAssertFalse(app.statusBars.firstMatch.exists)
+        XCTAssertLessThan(tools.frame.minY, 40, "the page and palette gain the status-bar area")
+        screenshot("Focus entered through More menu")
+
+        exit.tap()
+        XCTAssertTrue(app.buttons["More options"].waitForExistence(timeout: 10))
+        XCTAssertTrue(tabs.exists)
+        XCTAssertTrue(app.buttons["Back"].exists)
+        XCTAssertEqual(tools.frame.minY, normalPaletteTop, accuracy: 2, "normal chrome space is restored")
+        XCTAssertFalse(exit.exists)
+    }
+
     func testFocusBarsInLandscape() {
         XCUIDevice.shared.orientation = .landscapeLeft
         testFocusHidesAndRestoresBarsAndCarriesOnlyTheRequestedControls()
