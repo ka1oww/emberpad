@@ -157,21 +157,3 @@ public struct PresentedView: Equatable, Codable, Sendable {
         if case .page(let page) = screen { page.role == .teacher } else { false }
     }
 }
-
-extension PresentedView.Page {
-    /// EP194: the page as an upright clip shows it, whole and still: only the focused page (the first shown, when the
-    /// focused one is not among them), its whole frame as the shown rect with no margin, so the page runs the full
-    /// width of an upright frame; the strokes in progress, laser and trail on it. Where the iPad has scrolled or zoomed
-    /// to does not move it; turning to another page changes it.
-    public var wholeFocusedPage: PresentedView.Page {
-        guard let focused = pages.first(where: { $0.pageIndex == focusedPageIndex }) ?? pages.first else { return self }
-        var whole = self
-        whole.visibleRect = focused.frame
-        whole.margin = 0
-        whole.pages = [focused]
-        whole.liveStrokes = liveStrokes.filter { $0.pageIndex == focused.pageIndex }
-        whole.laser = laser.flatMap { $0.pageIndex == focused.pageIndex ? $0 : nil }
-        whole.laserTrail = laserTrail.filter { $0.pageIndex == focused.pageIndex }
-        return whole
-    }
-}

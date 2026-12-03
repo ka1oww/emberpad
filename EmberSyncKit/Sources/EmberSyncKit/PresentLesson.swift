@@ -39,13 +39,9 @@ public struct PresentLessonCommand: Equatable, Codable, Sendable {
     public enum Action: String, Codable, Sendable {
         /// Start recording with the BOYA microphone; when it is not connected the Mac asks instead of starting.
         case start
-        /// Start recording with the Mac's built-in microphone, after the teacher chose it when the BOYA was missing. It
-        /// starts what the teacher asked for, a lesson or an upright clip.
+        /// Start recording with the Mac's built-in microphone, after the teacher chose it when the BOYA was missing.
         case startWithBuiltInMic
         case end
-        /// EP194: start an upright clip with the BOYA (`LessonKind.clip`). Sent only to a Mac whose status offers clips
-        /// (`PresentLessonStatus.offersClips`): an older Companion could not read it.
-        case startClip
     }
 
     public var id: UUID
@@ -55,13 +51,6 @@ public struct PresentLessonCommand: Equatable, Codable, Sendable {
         self.id = id
         self.action = action
     }
-}
-
-/// What the Mac records (EP194): a lesson, for the class library, or an upright clip, for social video. A clip is drawn
-/// 1080 by 1920, the page the iPad is on shown whole and still, and lands outside the lessons folder, so the video
-/// pipeline never takes it for a lesson.
-public enum LessonKind: String, Codable, Sendable {
-    case lesson, clip
 }
 
 /// The Mac's lesson recording, as the iPad shows it.
@@ -91,14 +80,10 @@ public struct PresentLessonStatus: Equatable, Codable, Sendable {
     public var handledCommand: UUID?
     /// EP189: whether the Mac is ready to record, for the iPad's Ready to teach. Nil from a Companion older than this.
     public var readiness: PresentLessonReadiness?
-    /// EP194: what is recording, while it records. Nil is a lesson, as from a Companion older than this.
-    public var kind: LessonKind?
-    /// EP194: the Mac records upright clips (`PresentLessonCommand.Action.startClip`). Nil from an older Companion.
-    public var offersClips: Bool?
 
     public init(state: State, startedAt: Date? = nil, micName: String? = nil, micIsFallback: Bool = false,
                 warning: String? = nil, message: String? = nil, handledCommand: UUID? = nil,
-                readiness: PresentLessonReadiness? = nil, kind: LessonKind? = nil, offersClips: Bool? = nil) {
+                readiness: PresentLessonReadiness? = nil) {
         self.state = state
         self.startedAt = startedAt
         self.micName = micName
@@ -107,12 +92,7 @@ public struct PresentLessonStatus: Equatable, Codable, Sendable {
         self.message = message
         self.handledCommand = handledCommand
         self.readiness = readiness
-        self.kind = kind
-        self.offersClips = offersClips
     }
-
-    /// An upright clip is recording.
-    public var recordsClip: Bool { state == .recording && kind == .clip }
 
     public static let idle = PresentLessonStatus(state: .idle)
 }

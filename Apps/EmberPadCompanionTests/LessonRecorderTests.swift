@@ -11,14 +11,11 @@ import XCTest
 @MainActor
 final class LessonRecorderTests: XCTestCase {
     private var root: URL!
-    /// EP194: where upright clips land in these tests, apart from `root`.
-    private var clipRoot: URL!
     private var windows: [PresentWindowController] = []
 
     override func setUp() {
         super.setUp()
         root = FileManager.default.temporaryDirectory.appendingPathComponent("ep129-companion-\(UUID().uuidString)", isDirectory: true)
-        clipRoot = FileManager.default.temporaryDirectory.appendingPathComponent("ep194-clips-\(UUID().uuidString)", isDirectory: true)
     }
 
     override func tearDown() {
@@ -28,16 +25,12 @@ final class LessonRecorderTests: XCTestCase {
         }
         windows = []
         try? FileManager.default.removeItem(at: root)
-        try? FileManager.default.removeItem(at: clipRoot)
         super.tearDown()
     }
 
     private func options(warnAfter: TimeInterval = 60) -> CompanionLessonModel.Options {
         var options = CompanionLessonModel.Options()
         options.root = root
-        options.clipRoot = clipRoot
-        options.clipWidth = 540
-        options.clipHeight = 960
         options.settings.width = 640
         options.settings.height = 360
         options.settings.fragmentInterval = 1
@@ -178,148 +171,6 @@ final class LessonRecorderTests: XCTestCase {
         XCTAssertGreaterThan(red.first ?? 0, 3.0, "a Teacher copy before the flip was recorded: \(red)")
         XCTAssertTrue(zip(red, red.dropFirst()).allSatisfy { $1 - $0 < 0.15 }, "the Teacher copy was recorded twice: \(red)")
         XCTAssertGreaterThan(frames.filter { $0.whiteShare > 0.3 }.count, frames.count / 2, "the Student copy was recorded")
-    }
-
-    // MARK: Upright clip (EP194)
-
-    /// Started from the iPad, an upright clip records the page the iPad is on whole, still and upright, while the iPad
-    /// is zoomed into part of it and scrolls: every frame has the page across the full width at the same place. It
-    /// lands as `clip.mp4` and `clip.json` under the clips folder, and nothing reaches the lessons folder.
-    func testAnUprightClipRecordsTheWholePageStillInPortraitApartFromLessons() async throws {
-        let microphones = FakeMicrophones(available: [FakeMicrophones.boya, FakeMicrophones.builtIn])
-        let (model, iPad, _) = presenting(microphones)
-        let lesson = model.lesson
-
-        iPad.present(.student)
-        try await waitUntil { iPad.statuses.last?.offersClips == true }
-        // Zoomed into the top of the page, as a landscape iPad shows it.
-        iPad.show(.student, visible: CGRect(x: 0, y: 0, width: 612, height: 344))
-        let start = PresentLessonCommand(action: .startClip)
-        iPad.send(command: start)
-        try await waitUntil { lesson.status.state == .recording }
-        XCTAssertEqual(lesson.status.kind, .clip)
-        XCTAssertEqual(iPad.statuses.last?.recordsClip, true, "the iPad is told a clip records")
-        XCTAssertEqual(iPad.statuses.last?.handledCommand, start.id)
-        let folder = try XCTUnwrap(lesson.folder)
-        XCTAssertEqual(folder.deletingLastPathComponent().standardizedFileURL, clipRoot.standardizedFileURL)
-        try await pause(1.2)
-        // Scrolling down and zooming in further never moves the clip's page.
-        iPad.show(.student, visible: CGRect(x: 100, y: 300, width: 306, height: 172))
-        try await pause(0.8)
-        iPad.show(.student, visible: CGRect(x: 0, y: 448, width: 612, height: 344))
-        try await pause(1.2)
-
-        let end = PresentLessonCommand(action: .end)
-        iPad.send(command: end)
-        try await waitUntil { lesson.status.state == .idle && lesson.lastLesson == folder }
-        XCTAssertEqual(lesson.status.kind, nil)
-        XCTAssertEqual(lesson.status.offersClips, true, "clips are still offered after one")
-        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path), "nothing reached the lessons folder")
-
-        let deadline = Date().addingTimeInterval(8)
-        var record = try LessonRecord.read(from: folder, kind: .clip)
-        while record.status != .complete, Date() < deadline {
-            try await pause(0.05)
-            record = try LessonRecord.read(from: folder, kind: .clip)
-        }
-        XCTAssertEqual(record.status, .complete)
-        XCTAssertEqual(record.schema, LessonRecord.clipSchema)
-        XCTAssertEqual(record.video.width, 540)
-        XCTAssertEqual(record.video.height, 960)
-        XCTAssertEqual(record.files.map(\.name), ["clip.mp4"])
-        XCTAssertEqual(record.microphone.name, FakeMicrophones.boya.name)
-        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), ["clip.json", "clip.mp4"],
-                       "no lesson.json and no lesson.mp4: the lessons' watcher has nothing to take")
-
-        let asset = AVURLAsset(url: folder.appendingPathComponent("clip.mp4"))
-        let videoTracks = try await asset.loadTracks(withMediaType: .video)
-        let video = try XCTUnwrap(videoTracks.first)
-        let size = try await video.load(.naturalSize)
-        XCTAssertEqual(size, CGSize(width: 540, height: 960), "upright")
-        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
-        let audio = try XCTUnwrap(audioTracks.first)
-        let formats = try await audio.load(.formatDescriptions)
-        let format = try XCTUnwrap(formats.first)
-        XCTAssertEqual(CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee.mSampleRate, 48_000,
-                       "the lesson's voice path")
-        let duration = try await asset.load(.duration).seconds
-        XCTAssertGreaterThan(duration, 2.8)
-        let generator = AVAssetImageGenerator(asset: asset)
-        generator.requestedTimeToleranceBefore = .zero
-        generator.requestedTimeToleranceAfter = .zero
-        var boxes: [CGRect] = []
-        var time = 0.5
-        while time < duration - 0.1 {
-            defer { time += 0.25 }
-            // A frame the generator cannot decode is skipped, as `sampleFrames` does; enough must decode.
-            guard let image = try? await generator.image(at: CMTime(seconds: time, preferredTimescale: 600)).image else { continue }
-            XCTAssertEqual(image.width, 540)
-            XCTAssertEqual(image.height, 960)
-            boxes.append(try XCTUnwrap(Self.paperBox(image), "the page at \(time) s"))
-        }
-        XCTAssertGreaterThan(boxes.count, 8)
-        // A Letter page fitted to 540 wide is 699 tall: the full width, 73% of the height, centred.
-        let expected = CGRect(x: 0, y: (960 - 540 * 792 / 612) / 2, width: 540, height: 540 * 792 / 612)
-        for box in boxes {
-            XCTAssertEqual(box.minX, expected.minX, accuracy: 3, "the page runs the full width: \(box)")
-            XCTAssertEqual(box.maxX, expected.maxX, accuracy: 3, "the page runs the full width: \(box)")
-            XCTAssertEqual(box.minY, expected.minY, accuracy: 4, "the whole page, top to bottom: \(box)")
-            XCTAssertEqual(box.maxY, expected.maxY, accuracy: 4, "the whole page, top to bottom: \(box)")
-        }
-        XCTAssertTrue(boxes.allSatisfy { $0 == boxes[0] }, "the page sits still: \(Set(boxes.map { "\($0)" }))")
-    }
-
-    /// The BOYA missing, the teacher asked to start a clip: choosing the built-in microphone starts the clip, and the
-    /// next Start lesson is a lesson again, landscape and in the lessons folder.
-    func testTheBuiltInMicChoiceStartsWhatWasAskedFor() async throws {
-        let microphones = FakeMicrophones(available: [FakeMicrophones.builtIn])
-        let lesson = CompanionLessonModel(options: options(), microphones: microphones)
-        lesson.startClip()
-        try await waitUntil { lesson.status.state == .needsMicChoice }
-        lesson.startWithBuiltInMic()
-        try await waitUntil { lesson.status.state == .recording }
-        XCTAssertEqual(lesson.status.kind, .clip)
-        let clip = try XCTUnwrap(lesson.folder)
-        XCTAssertEqual(clip.deletingLastPathComponent().standardizedFileURL, clipRoot.standardizedFileURL)
-        try await pause(0.6)
-        await lesson.finish()
-        let clipRecord = try LessonRecord.read(from: clip, kind: .clip)
-        XCTAssertEqual(clipRecord.status, .complete)
-        XCTAssertFalse(clipRecord.microphone.preferred)
-
-        lesson.start()
-        try await waitUntil { lesson.status.state == .needsMicChoice }
-        lesson.startWithBuiltInMic()
-        try await waitUntil { lesson.status.state == .recording }
-        XCTAssertNotEqual(lesson.status.kind, .clip)
-        let folder = try XCTUnwrap(lesson.folder)
-        XCTAssertEqual(folder.deletingLastPathComponent().standardizedFileURL, root.standardizedFileURL)
-        try await pause(0.6)
-        await lesson.finish()
-        let record = try LessonRecord.read(from: folder)
-        XCTAssertEqual(record.schema, "emberpad.lesson/1")
-        XCTAssertEqual(record.video.width, 640)
-        XCTAssertEqual(record.video.height, 360)
-        XCTAssertEqual(record.files.map(\.name), ["lesson.mp4"])
-    }
-
-    /// Where the white paper is in a frame, in pixels from the top left.
-    private static func paperBox(_ image: CGImage) -> CGRect? {
-        let width = image.width, height = image.height
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        let context = CGContext(data: &pixels, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                                space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
-        var minX = width, maxX = -1, minY = height, maxY = -1
-        for y in 0..<height {
-            for x in 0..<width {
-                let index = (y * width + x) * 4
-                guard pixels[index] > 225, pixels[index + 1] > 225, pixels[index + 2] > 225 else { continue }
-                minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
-            }
-        }
-        guard maxX >= minX, maxY >= minY else { return nil }
-        return CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1)
     }
 
     // MARK: Microphone
@@ -1082,11 +933,6 @@ private final class LessonIPad: PresentReplying, @unchecked Sendable {
         send(page(copy))
     }
 
-    /// EP194: the page as an iPad zoomed or scrolled into `visible` of it shows it.
-    func show(_ copy: Copy, visible: CGRect) {
-        send(page(copy, visible: visible))
-    }
-
     /// What an EP130 iPad sends when the teacher swaps the class onto the Teacher copy: its pages under a reveal of
     /// their own (a new document id and session), marked `role == .teacher`, while it still names the Student copy.
     func revealTeacherCopy() {
@@ -1111,11 +957,11 @@ private final class LessonIPad: PresentReplying, @unchecked Sendable {
         send(update)
     }
 
-    private func page(_ copy: Copy, visible: CGRect = LessonIPad.letter) -> PresentUpdate {
+    private func page(_ copy: Copy) -> PresentUpdate {
         seq += 1
         let paper = copy.paper
         let view = PresentedView(screen: .page(.init(documentID: copy.document.id, framing: "presenterPage", focusedPageIndex: 0,
-                                                     visibleRect: visible, margin: 0,
+                                                     visibleRect: Self.letter, margin: 0,
                                                      pages: [.init(pageIndex: 0, frame: Self.letter, inkRevision: 0)],
                                                      liveStrokes: [], laser: nil, laserTrail: [])))
         var update = PresentUpdate(seq: seq)

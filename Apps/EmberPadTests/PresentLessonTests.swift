@@ -67,37 +67,6 @@ final class PresentLessonTests: XCTestCase {
         XCTAssertTrue(PresentLessonText.line(controller.lesson).contains("not the BOYA"))
     }
 
-    /// EP194: Start upright clip goes only to a Companion that offers clips; an older one is never sent it, as it could
-    /// not read it. While a clip records, the menu line and the badge say so.
-    func testStartUprightClipReachesOnlyAMacThatOffersClips() async throws {
-        let older = FakeRecordingMac(boyaConnected: true)
-        let first = try await presenting(to: older)
-        try await waitUntil { first.lesson != nil }
-        XCTAssertFalse(first.offersClips)
-        first.startClip()
-        XCTAssertNil(first.pendingLesson, "nothing is sent to a Companion that does not offer clips")
-        try await Task.sleep(for: .milliseconds(200))
-        XCTAssertTrue(older.commands.isEmpty)
-        first.stop()
-
-        let mac = FakeRecordingMac(boyaConnected: true, offersClips: true)
-        let controller = try await presenting(to: mac)
-        try await waitUntil { controller.offersClips }
-        controller.startClip()
-        XCTAssertNotNil(controller.pendingLesson)
-        try await waitUntil { controller.isRecordingClip }
-        XCTAssertTrue(controller.isRecordingLesson, "a clip shows the REC badge and End as a lesson does")
-        XCTAssertEqual(mac.commands.map(\.action), [.startClip])
-        XCTAssertTrue(PresentLessonText.line(controller.lesson).hasPrefix("Recording upright clip "))
-        let status = try XCTUnwrap(controller.lesson)
-        XCTAssertEqual(PresentLessonBadge.what(status), "Recording upright clip")
-
-        controller.endLesson()
-        try await waitUntil { controller.lesson?.state == .idle }
-        XCTAssertFalse(controller.isRecordingClip)
-        XCTAssertEqual(mac.commands.map(\.action), [.startClip, .end])
-    }
-
     func testTurningPresentOffWhileRecordingAsksFirst() async throws {
         let mac = FakeRecordingMac(boyaConnected: true)
         let controller = try await presenting(to: mac)
@@ -238,15 +207,13 @@ final class FakeRecordingMac: @unchecked Sendable {
     private var received: [PresentLessonCommand] = []
     private var named: [PresentLessonDocument?] = []
 
-    /// `offersClips`: a Companion that records upright clips (EP194); without it, one from before them.
-    init(boyaConnected: Bool, versions: ClosedRange<UInt16> = WireProtocol.supportedVersions, offersClips: Bool = false) {
+    init(boyaConnected: Bool, versions: ClosedRange<UInt16> = WireProtocol.supportedVersions) {
         self.versions = versions
         let box = HostBox()
         let log = Log()
-        let offers: Bool? = offersClips ? true : nil
         host = PresentHost(onChange: { scene, _ in log.saw(scene.document) }, onLesson: { command in
             log.got(command)
-            var status: PresentLessonStatus = switch command.action {
+            let status: PresentLessonStatus = switch command.action {
             case .start where !boyaConnected:
                 PresentLessonStatus(state: .needsMicChoice, message: "The BOYA microphone is not connected.", handledCommand: command.id)
             case .start:
@@ -254,17 +221,13 @@ final class FakeRecordingMac: @unchecked Sendable {
             case .startWithBuiltInMic:
                 PresentLessonStatus(state: .recording, startedAt: Date(), micName: "MacBook Pro Microphone", micIsFallback: true,
                                     handledCommand: command.id)
-            case .startClip:
-                PresentLessonStatus(state: .recording, startedAt: Date(), micName: "BOYA BY-M1", handledCommand: command.id, kind: .clip)
             case .end:
                 PresentLessonStatus(state: .idle, handledCommand: command.id)
             }
-            status.offersClips = offers
             box.host?.setLessonStatus(status)
         })
         box.host = host
         log.owner = self
-        if offersClips { host.setLessonStatus(PresentLessonStatus(state: .idle, offersClips: true)) }
     }
 
     var commands: [PresentLessonCommand] { lock.withLock { received } }

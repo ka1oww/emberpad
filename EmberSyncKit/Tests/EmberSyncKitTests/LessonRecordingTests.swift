@@ -58,6 +58,27 @@ struct LessonRecordingTests {
                                        bytesPerHour: 0).hoursOfRoom == 0)
     }
 
+    /// EP208: the upright clip (EP194) is gone. A status from an EP194 Companion, which says it offers clips and is
+    /// recording one, still decodes here as a plain recording; and an EP194 iPad's `startClip` is dropped from its
+    /// update, the rest of the update kept, so the Mac never starts anything from it and the link stays open.
+    @Test func anUprightClipFromAnEP194PeerIsIgnored() throws {
+        let started = Date(timeIntervalSince1970: 1_794_700_000)
+        let ep194Status = EP194Reply.lesson(EP194Status(state: "recording", startedAt: started, micIsFallback: false,
+                                                        kind: "clip", offersClips: true))
+        let data = try PropertyListEncoder().encode(ep194Status)
+        #expect(try PresentCodec.decodeReply(data) == .lesson(PresentLessonStatus(state: .recording, startedAt: started)))
+
+        let clip = EP194Update(s: 9, o: true, c: EP194Command(id: UUID(), action: "startClip"))
+        let update = try PresentCodec.decodeUpdate(PropertyListEncoder().encode(clip))
+        #expect(update.seq == 9 && update.open && update.lesson == nil)
+
+        // A command this Mac reads is still read.
+        let end = PresentLessonCommand(action: .end)
+        let ended = try PresentCodec.decodeUpdate(PropertyListEncoder().encode(EP194Update(s: 10, o: false,
+            c: EP194Command(id: end.id, action: "end"))))
+        #expect(ended.lesson == end)
+    }
+
     @Test func theDocumentTravelsWithItsFrameAndACommandOncePerLink() throws {
         var encoder = PresentEncoder()
         _ = encoder.open(now: 0)
@@ -643,6 +664,30 @@ struct LessonRecordingTests {
 /// The fields a version-4 Companion decodes.
 private struct LegacyUpdate: Decodable {
     var s: UInt64
+}
+
+/// An EP194 build's lesson messages, as it put them on the wire, with its upright-clip fields.
+private struct EP194Status: Encodable {
+    var state: String
+    var startedAt: Date
+    var micIsFallback: Bool
+    var kind: String
+    var offersClips: Bool
+}
+
+private enum EP194Reply: Encodable {
+    case lesson(EP194Status)
+}
+
+private struct EP194Command: Encodable {
+    var id: UUID
+    var action: String
+}
+
+private struct EP194Update: Encodable {
+    var s: UInt64
+    var o: Bool
+    var c: EP194Command
 }
 
 private final class ReplyLog: PresentReplying, @unchecked Sendable {
