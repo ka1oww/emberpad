@@ -224,20 +224,13 @@ public enum LessonMicrophone {
 
 // MARK: - Folder
 
-/// Where finished lessons land: `~/EmberRecordings/<YYYY-MM-DD>_<HHMM>/`, in the Mac's time zone at the start. An
-/// upright clip (EP194) lands in a folder named the same way under `~/EmberSocial/TikTok/raw/`, as `clip.mp4` and
-/// `clip.json`, so nothing that reads the lessons folder ever sees it.
+/// Where finished lessons land: `~/EmberRecordings/<YYYY-MM-DD>_<HHMM>/`, in the Mac's time zone at the start.
 public enum LessonFolder {
     public static let manifestName = "lesson.json"
 
     #if os(macOS)
     public static var defaultRoot: URL {
         FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("EmberRecordings", isDirectory: true)
-    }
-
-    /// EP194: where upright clips land.
-    public static var clipRoot: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("EmberSocial/TikTok/raw", isDirectory: true)
     }
     #endif
 
@@ -268,29 +261,8 @@ public enum LessonFolder {
 
     /// The video file names in order: `lesson.mp4`, then `lesson-2.mp4` and on for each continuation after the Mac
     /// slept or the writer had to start again.
-    public static func videoName(segment: Int, kind: LessonKind = .lesson) -> String {
-        segment <= 1 ? "\(kind.fileStem).mp4" : "\(kind.fileStem)-\(segment).mp4"
-    }
-}
-
-extension LessonKind {
-    /// The start of its file names: `lesson.mp4` and `lesson.json`, or `clip.mp4` and `clip.json`.
-    public var fileStem: String {
-        switch self {
-        case .lesson: "lesson"
-        case .clip: "clip"
-        }
-    }
-
-    /// Its record's file name.
-    public var manifestName: String { self == .lesson ? LessonFolder.manifestName : "\(fileStem).json" }
-
-    /// Its record's `schema`: a clip's is not a lesson's, so nothing that reads lessons can take one for a lesson.
-    public var schema: String {
-        switch self {
-        case .lesson: LessonRecord.currentSchema
-        case .clip: LessonRecord.clipSchema
-        }
+    public static func videoName(segment: Int) -> String {
+        segment <= 1 ? "lesson.mp4" : "lesson-\(segment).mp4"
     }
 }
 
@@ -303,8 +275,6 @@ extension LessonKind {
 /// the start. Every `*Offset` is seconds since `startedAt`. The README documents every field.
 public struct LessonRecord: Codable, Equatable, Sendable {
     public static let currentSchema = "emberpad.lesson/1"
-    /// EP194: an upright clip's record, `clip.json`, otherwise as a lesson's.
-    public static let clipSchema = "emberpad.clip/1"
 
     public enum Status: String, Codable, Sendable {
         case recording, complete, interrupted
@@ -459,17 +429,13 @@ public struct LessonRecord: Codable, Equatable, Sendable {
         return String(format: "%@%02d:%02d", sign, abs(seconds) / 3600, abs(seconds) % 3600 / 60)
     }
 
-    /// What the record is of, by its schema.
-    public var kind: LessonKind { schema == Self.clipSchema ? .clip : .lesson }
-
-    /// Writes the record into `folder` atomically, so a reader never sees half a file: `lesson.json`, or a clip's
-    /// `clip.json`.
+    /// Writes the record into `folder` atomically, so a reader never sees half a file.
     public func write(to folder: URL) throws {
-        try Self.encode(self).write(to: folder.appendingPathComponent(kind.manifestName), options: .atomic)
+        try Self.encode(self).write(to: folder.appendingPathComponent(LessonFolder.manifestName), options: .atomic)
     }
 
-    public static func read(from folder: URL, kind: LessonKind = .lesson) throws -> LessonRecord {
-        try decode(Data(contentsOf: folder.appendingPathComponent(kind.manifestName)))
+    public static func read(from folder: URL) throws -> LessonRecord {
+        try decode(Data(contentsOf: folder.appendingPathComponent(LessonFolder.manifestName)))
     }
 
     // MARK: Closing
@@ -507,8 +473,8 @@ public struct LessonLog: Sendable {
     public private(set) var record: LessonRecord
 
     public init(start: Date, timeZone: TimeZone = .current, origin: LessonRecord.Origin, microphone: LessonRecord.Microphone,
-                video: LessonRecord.Video, audio: LessonRecord.Audio, kind: LessonKind = .lesson) {
-        record = LessonRecord(schema: kind.schema, status: .recording, startedAt: start, endedAt: nil, updatedAt: start,
+                video: LessonRecord.Video, audio: LessonRecord.Audio) {
+        record = LessonRecord(status: .recording, startedAt: start, endedAt: nil, updatedAt: start,
                               timeZone: timeZone.identifier, utcOffset: LessonRecord.utcOffset(timeZone, at: start),
                               startedFrom: origin, microphone: microphone, video: video, audio: audio, files: [], documents: [],
                               audioWarnings: [])
@@ -592,18 +558,16 @@ public struct LessonLog: Sendable {
 public enum LessonRecovery {
     public static let quietFor: TimeInterval = 60
 
-    /// Closes every unfinished lesson under `root` (or, for `.clip`, every unfinished clip: only `clip.json` is read),
-    /// returning the folders it closed.
+    /// Closes every unfinished lesson under `root`, returning the folders it closed.
     @discardableResult
-    public static func recover(in root: URL, kind: LessonKind = .lesson, skipping active: URL? = nil, now: Date = Date(),
+    public static func recover(in root: URL, skipping active: URL? = nil, now: Date = Date(),
                                quietFor: TimeInterval = Self.quietFor) -> [URL] {
         let files = FileManager.default
         guard let folders = try? files.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey]) else { return [] }
         var closed: [URL] = []
         for folder in folders.sorted(by: { $0.lastPathComponent < $1.lastPathComponent })
         where folder.standardizedFileURL != active?.standardizedFileURL {
-            guard var record = try? LessonRecord.read(from: folder, kind: kind), record.kind == kind,
-                  record.status == .recording else { continue }
+            guard var record = try? LessonRecord.read(from: folder), record.status == .recording else { continue }
             var last = record.updatedAt
             for file in record.files {
                 let attributes = try? files.attributesOfItem(atPath: folder.appendingPathComponent(file.name).path)

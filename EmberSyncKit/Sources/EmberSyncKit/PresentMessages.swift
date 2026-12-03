@@ -194,7 +194,9 @@ public struct PresentUpdate: Equatable, Codable, Sendable {
         laser = try container.decodeIfPresent(PresentLaserChange.self, forKey: .laser)
         trail = try container.decodeIfPresent([PresentedView.TrailPiece].self, forKey: .trail)
         document = try container.decodeIfPresent(PresentDocumentChange.self, forKey: .document)
-        lesson = try container.decodeIfPresent(PresentLessonCommand.self, forKey: .lesson)
+        // EP208: a lesson command this Mac cannot read (an EP194 iPad's `startClip`, now removed) is dropped, not the
+        // whole update, so the link stays open and the frame still shows.
+        lesson = try? container.decodeIfPresent(PresentLessonCommand.self, forKey: .lesson)
         time = try container.decodeIfPresent(TimeInterval.self, forKey: .time)
         timed = try container.decodeIfPresent(Bool.self, forKey: .timed) ?? false
         takesEnd = try container.decodeIfPresent(Bool.self, forKey: .takesEnd) ?? false
