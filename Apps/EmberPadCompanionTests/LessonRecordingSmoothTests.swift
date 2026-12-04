@@ -122,12 +122,19 @@ final class LessonRecordingSmoothTests: XCTestCase {
     /// EP211: Wi-Fi held a stroke back and handed it over at once. The iPad captured it as 10 updates over 0.3 s, which
     /// reached the Mac together 0.3 s after the first. Drawn as they arrived, the whole stroke landed in one frame (the
     /// "pop-in" and "rushed fill" of the TikTok drawing checks); replayed by the iPad's capture times, it grows over about
-    /// 10 frames, as it was written.
+    /// 10 frames, as it was written. The test ticks the recorder itself, 30 times a second of the recording's time, so a
+    /// slow machine's late timer cannot merge frames: what is measured is the replay, not the run loop.
     func testAStrokeTheWiFiHeldBackGrowsAsItWasWritten() async throws {
-        let (model, iPad, folder) = try await recordingLesson()
+        let (model, iPad, folder) = try await recordingLesson(ticksByTimer: false)
         try await iPad.idle(for: 1.5)
-        try await iPad.writeHeldBack(updates: 10, over: 0.3)
-        try await iPad.idle(for: 1.5)
+        let began = try await iPad.writeHeldBack(updates: 10, over: 0.3)
+        try await iPad.idle(for: 0.2)
+        // From 0.2 s before the stroke to 0.4 s after it ends, as the recording plays it `PresentReplay.delay` behind.
+        let rate = Double(CompanionLessonModel.Options().maxFrameRate)
+        for tick in 0..<Int(0.9 * rate) {
+            await model.lesson.tick(at: CMTime(seconds: began - 0.2 + PresentReplay.delay + Double(tick) / rate,
+                                               preferredTimescale: 1_000_000_000))
+        }
         iPad.endLesson()
         try await ended(model.lesson, folder)
 
@@ -138,9 +145,8 @@ final class LessonRecordingSmoothTests: XCTestCase {
         let biggest = steps.map(\.added).max() ?? 0
         print(String(format: "EP211 held-back stroke: grew in %d frames over %.2f s, at most %.0f%% of it in one frame",
                      steps.count, (steps.last?.time ?? 0) - (steps.first?.time ?? 0), Double(biggest) * 100 / Double(ink)))
-        // A loaded machine may stall the recorder for a few frames; drawn as it arrived, the stroke is 1 or 2 steps, 100% in one.
-        XCTAssertGreaterThanOrEqual(steps.count, 5, "the held-back stroke landed in jumps: \(steps)")
-        XCTAssertLessThan(Double(biggest), Double(ink) * 0.5, "most of the held-back stroke landed in one frame: \(steps)")
+        XCTAssertGreaterThanOrEqual(steps.count, 7, "the held-back stroke landed in jumps: \(steps)")
+        XCTAssertLessThan(Double(biggest), Double(ink) * 0.3, "most of the held-back stroke landed in one frame: \(steps)")
         XCTAssertEqual((steps.last?.time ?? 0) - (steps.first?.time ?? 0), 0.27, accuracy: 0.1,
                        "the stroke grew over the time it was written in")
     }
@@ -193,12 +199,14 @@ final class LessonRecordingSmoothTests: XCTestCase {
 
     /// A lesson recording at the real size from a synthetic iPad at `endTop`, where its strokes land in `inkRows`. The
     /// model is kept by the caller: the link host hands it the iPad's commands only while it lives.
-    private func recordingLesson(watchSleep: Bool = false) async throws -> (CompanionPresentModel, ScrollingIPad, URL) {
+    private func recordingLesson(watchSleep: Bool = false, ticksByTimer: Bool = true) async throws
+        -> (CompanionPresentModel, ScrollingIPad, URL) {
         var options = CompanionLessonModel.Options()
         options.root = root
         options.settings.fragmentInterval = 1
         options.recoverAtLaunch = false
         options.watchSleep = watchSleep
+        options.ticksByTimer = ticksByTimer
         let window = PresentWindowController()
         windows.append(window)
         let model = CompanionPresentModel(window: window, lesson: CompanionLessonModel(
@@ -429,7 +437,8 @@ private final class ScrollingIPad: PresentReplying, @unchecked Sendable {
 
     /// Writes the same stroke as `write`, captured as `updates` even updates over `seconds`, which Wi-Fi holds back and
     /// hands to the Mac all at once at the end.
-    func writeHeldBack(updates: Int, over seconds: TimeInterval) async throws {
+    /// Returns the Mac time the first update was captured at.
+    func writeHeldBack(updates: Int, over seconds: TimeInterval) async throws -> TimeInterval {
         let began = CACurrentMediaTime()
         let perUpdate = 8
         var held: [PresentUpdate] = []
@@ -448,6 +457,7 @@ private final class ScrollingIPad: PresentReplying, @unchecked Sendable {
         }
         try await Task.sleep(for: .milliseconds(Int(seconds * 1_000)))
         for update in held { send(update) }
+        return began
     }
 
     private func frame() -> PresentUpdate {

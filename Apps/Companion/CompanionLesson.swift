@@ -328,6 +328,9 @@ final class CompanionLessonModel: ObservableObject {
         var frameCompletionDelay: TimeInterval?
         /// How long ending a file waits for the frames still on the GPU before dropping them.
         var frameDrainLimit: TimeInterval = 1
+        /// Test seam: false runs no frame timer, and the test ticks the recorder itself with `tick(at:)`, at the times
+        /// it chooses, so a slow machine's late timer cannot merge frames. True in production.
+        var ticksByTimer = true
     }
 
     /// The recording as the iPad and the menu show it.
@@ -721,7 +724,9 @@ final class CompanionLessonModel: ObservableObject {
         recording.log.show(presenting == .off ? nil : scene?.document, at: dateStart)
         if withSound { startSource(recording) } else { recording.noAccess = LessonMicrophoneAccess.askingWarning }
         holdPower(recording)
-        recording.frameTimer = repeating(1 / Double(max(1, options.maxFrameRate))) { [weak self] in self?.frame() }
+        if options.ticksByTimer {
+            recording.frameTimer = repeating(1 / Double(max(1, options.maxFrameRate))) { [weak self] in self?.frame() }
+        }
         recording.healthTimer = repeating(1) { [weak self] in self?.check() }
         setStatus(PresentLessonStatus(state: .recording, startedAt: dateStart, micName: candidate.name, micIsFallback: fallback,
                                       warning: recording.noAccess))
@@ -1002,8 +1007,20 @@ final class CompanionLessonModel: ObservableObject {
     /// captured it (EP211), so ink the Wi-Fi held back lands as it was written, not all at once. A file's first frame
     /// is drawn for its start, and the next once the playhead has passed it.
     private func frame() {
+        frame(at: CMClockGetTime(hostClock))
+    }
+
+    /// Test seam (with `Options.ticksByTimer` false): one tick of the frame timer as if it fired at host time `now`,
+    /// returning once its frame has left the GPU, so the next tick starts afresh.
+    func tick(at now: CMTime) async {
+        frame(at: now)
+        guard let flight = recording?.flight else { return }
+        await flight.drained(within: options.frameDrainLimit)
+    }
+
+    private func frame(at now: CMTime) {
         guard let recording, !recording.sleeping, let writer = recording.writer else { return }
-        let stamp = max(CMClockGetTime(hostClock) - Self.replayDelay, recording.segmentStart)
+        let stamp = max(now - Self.replayDelay, recording.segmentStart)
         if let last = recording.lastStamp, stamp <= last { return }
         let replayed = replay.shown(at: stamp.seconds)
         prepare(recording, scene: replayed.status == .off ? nil : replayed.scene)
