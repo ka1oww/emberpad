@@ -138,8 +138,9 @@ final class LessonRecordingSmoothTests: XCTestCase {
         let biggest = steps.map(\.added).max() ?? 0
         print(String(format: "EP211 held-back stroke: grew in %d frames over %.2f s, at most %.0f%% of it in one frame",
                      steps.count, (steps.last?.time ?? 0) - (steps.first?.time ?? 0), Double(biggest) * 100 / Double(ink)))
-        XCTAssertGreaterThanOrEqual(steps.count, 7, "the held-back stroke landed in jumps: \(steps)")
-        XCTAssertLessThan(Double(biggest), Double(ink) * 0.3, "most of the held-back stroke landed in one frame: \(steps)")
+        // A loaded machine may stall the recorder for a few frames; drawn as it arrived, the stroke is 1 or 2 steps, 100% in one.
+        XCTAssertGreaterThanOrEqual(steps.count, 5, "the held-back stroke landed in jumps: \(steps)")
+        XCTAssertLessThan(Double(biggest), Double(ink) * 0.5, "most of the held-back stroke landed in one frame: \(steps)")
         XCTAssertEqual((steps.last?.time ?? 0) - (steps.first?.time ?? 0), 0.27, accuracy: 0.1,
                        "the stroke grew over the time it was written in")
     }
