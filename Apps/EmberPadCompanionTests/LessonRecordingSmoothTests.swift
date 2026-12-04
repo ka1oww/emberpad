@@ -62,7 +62,7 @@ final class LessonRecordingSmoothTests: XCTestCase {
         try await iPad.idle(for: 0.8)
 
         iPad.endLesson()
-        try await waitUntil(timeout: 10) { lesson.status.state == .idle && lesson.lastLesson == folder }
+        try await ended(lesson, folder)
         let frames = try await Self.frames(of: AVURLAsset(url: folder.appendingPathComponent("lesson.mp4")))
 
         // The scroll: the band between pages 0 and 1 moves up the picture.
@@ -117,6 +117,83 @@ final class LessonRecordingSmoothTests: XCTestCase {
         let video = try await XCTUnwrap(videoTracks.first).load(.timeRange)
         XCTAssertEqual(audio.start.seconds, video.start.seconds, accuracy: 0.2)
         XCTAssertEqual(audio.duration.seconds, video.duration.seconds, accuracy: 1)
+    }
+
+    /// EP211: Wi-Fi held a stroke back and handed it over at once. The iPad captured it as 10 updates over 0.3 s, which
+    /// reached the Mac together 0.3 s after the first. Drawn as they arrived, the whole stroke landed in one frame (the
+    /// "pop-in" and "rushed fill" of the TikTok drawing checks); replayed by the iPad's capture times, it grows over about
+    /// 10 frames, as it was written.
+    func testAStrokeTheWiFiHeldBackGrowsAsItWasWritten() async throws {
+        let (model, iPad, folder) = try await recordingLesson()
+        try await iPad.idle(for: 1.5)
+        try await iPad.writeHeldBack(updates: 10, over: 0.3)
+        try await iPad.idle(for: 1.5)
+        iPad.endLesson()
+        try await ended(model.lesson, folder)
+
+        let frames = try await Self.frames(of: AVURLAsset(url: folder.appendingPathComponent("lesson.mp4")))
+        let ink = try XCTUnwrap(frames.last).ink
+        XCTAssertGreaterThan(ink, 1_500, "the stroke is in the last frame")
+        let steps = zip(frames, frames.dropFirst()).map { (time: $1.time, added: $1.ink - $0.ink) }.filter { $0.added > 8 }
+        let biggest = steps.map(\.added).max() ?? 0
+        print(String(format: "EP211 held-back stroke: grew in %d frames over %.2f s, at most %.0f%% of it in one frame",
+                     steps.count, (steps.last?.time ?? 0) - (steps.first?.time ?? 0), Double(biggest) * 100 / Double(ink)))
+        XCTAssertGreaterThanOrEqual(steps.count, 7, "the held-back stroke landed in jumps: \(steps)")
+        XCTAssertLessThan(Double(biggest), Double(ink) * 0.3, "most of the held-back stroke landed in one frame: \(steps)")
+        XCTAssertEqual((steps.last?.time ?? 0) - (steps.first?.time ?? 0), 0.27, accuracy: 0.1,
+                       "the stroke grew over the time it was written in")
+    }
+
+    /// EP211: the recording draws a second behind the iPad, so End lesson draws that last second before the file closes.
+    /// A stroke written in the half second before End is in the file, growing as it was written, and the picture runs
+    /// to the end of the sound.
+    func testEndLessonPlaysOutTheLastSecond() async throws {
+        let (model, iPad, folder) = try await recordingLesson()
+        try await iPad.idle(for: 1.5)
+        try await iPad.write(for: 0.5)
+        iPad.endLesson()
+        try await ended(model.lesson, folder)
+
+        let asset = AVURLAsset(url: folder.appendingPathComponent("lesson.mp4"))
+        let frames = try await Self.frames(of: asset)
+        let last = try XCTUnwrap(frames.last)
+        let growing = zip(frames, frames.dropFirst()).filter { $1.ink > $0.ink + 8 }.map { $0.1.time }
+        print(String(format: "EP211 End: the last frame at %.2f s holds %d ink pixels; the stroke grew in %d frames",
+                     last.time, last.ink, growing.count))
+        XCTAssertGreaterThan(last.ink, 500, "the stroke written just before End is in the last frame")
+        XCTAssertGreaterThanOrEqual(growing.count, 10, "the last second was played out frame by frame")
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio), videoTracks = try await asset.loadTracks(withMediaType: .video)
+        let audio = try await XCTUnwrap(audioTracks.first).load(.timeRange)
+        let video = try await XCTUnwrap(videoTracks.first).load(.timeRange)
+        XCTAssertEqual(audio.start.seconds, video.start.seconds, accuracy: 0.2)
+        XCTAssertEqual(audio.end.seconds, video.end.seconds, accuracy: 0.2, "the picture runs to the end of the sound")
+        // The stroke ended at End: its last growth is in the file's last moments, not a second before.
+        XCTAssertGreaterThan(try XCTUnwrap(growing.last), video.end.seconds - 0.3, "the last frames of the stroke were lost")
+    }
+
+    /// A lesson recording at the real size from a synthetic iPad at `endTop`, where its strokes land in `inkRows`. The
+    /// model is kept by the caller: the link host hands it the iPad's commands only while it lives.
+    private func recordingLesson() async throws -> (CompanionPresentModel, ScrollingIPad, URL) {
+        var options = CompanionLessonModel.Options()
+        options.root = root
+        options.settings.fragmentInterval = 1
+        options.recoverAtLaunch = false
+        options.watchSleep = false
+        let window = PresentWindowController()
+        windows.append(window)
+        let model = CompanionPresentModel(window: window, lesson: CompanionLessonModel(
+            options: options, microphones: FakeMicrophones(available: [FakeMicrophones.boya])))
+        let iPad = ScrollingIPad(host: model.host)
+        iPad.open(top: ScrollingIPad.endTop)
+        iPad.startLesson()
+        try await waitUntil { model.lesson.status.state == .recording }
+        return (model, iPad, try XCTUnwrap(model.lesson.folder))
+    }
+
+    /// The lesson has ended and its file is finished.
+    private func ended(_ lesson: CompanionLessonModel, _ folder: URL) async throws {
+        try await waitUntil(timeout: 10) { lesson.status.state == .idle && lesson.lastLesson == folder }
+        try await waitUntil(timeout: 10) { (try? LessonRecord.read(from: folder))?.status == .complete }
     }
 
     /// The host clock the recording stamps its frames by is the one the link stamps arrivals by.
@@ -328,6 +405,29 @@ private final class ScrollingIPad: PresentReplying, @unchecked Sendable {
             count += 1
             try await Task.sleep(for: .milliseconds(16))
         }
+    }
+
+    /// Writes the same stroke as `write`, captured as `updates` even updates over `seconds`, which Wi-Fi holds back and
+    /// hands to the Mac all at once at the end.
+    func writeHeldBack(updates: Int, over seconds: TimeInterval) async throws {
+        let began = CACurrentMediaTime()
+        let perUpdate = 8
+        var held: [PresentUpdate] = []
+        for index in 0..<updates {
+            let points = (0..<perUpdate).map { step in
+                let u = CGFloat(index * perUpdate + step) / CGFloat(updates * perUpdate - 1)
+                let x = Self.strokeFrom.x + Self.strokeLength * u
+                return CGPoint(x: x, y: Self.strokeFrom.y + 6 * sin(x / 9))
+            }
+            seq += 1
+            var update = PresentUpdate(seq: seq)
+            update.live = [index == 0 ? .begin(id: 2, pageIndex: 1, rgba: [0, 0, 0, 1], width: 4, points: PresentPoints(points))
+                                      : .extend(id: 2, keep: index * perUpdate, points: PresentPoints(points))]
+            update.time = began + seconds * Double(index) / Double(updates) - 1_000
+            held.append(update)
+        }
+        try await Task.sleep(for: .milliseconds(Int(seconds * 1_000)))
+        for update in held { send(update) }
     }
 
     private func frame() -> PresentUpdate {
