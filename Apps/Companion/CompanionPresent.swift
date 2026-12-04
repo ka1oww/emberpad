@@ -87,9 +87,13 @@ final class CompanionPresentModel: ObservableObject {
         self.backdrop = backdrop
         let mailbox = PresentMailbox()
         let box = WeakPresentModel()
+        let lesson = lesson ?? CompanionLessonModel()
+        let replay = lesson.replay
         // Arrivals are timed on the clock the canvas's display link runs by, for smooth playback (EP141).
         host = PresentHost(now: { CACurrentMediaTime() }, onChange: { scene, status in
-            // Called on the server's queue for every update; the main thread draws only the latest.
+            // Called on the server's queue for every update. The recording replays every one (EP211); the main thread
+            // draws only the latest.
+            replay.record(scene, status: status, at: CACurrentMediaTime())
             if mailbox.put(scene, status) {
                 DispatchQueue.main.async { MainActor.assumeIsolated { box.model?.drain() } }
             }
@@ -97,7 +101,7 @@ final class CompanionPresentModel: ObservableObject {
             DispatchQueue.main.async { MainActor.assumeIsolated { box.model?.lesson.handle(command) } }
         })
         self.mailbox = mailbox
-        self.lesson = lesson ?? CompanionLessonModel()
+        self.lesson = lesson
         let host = host
         self.lesson.onStatus = { host.setLessonStatus($0) }
         displayChoice = UserDefaults.standard.string(forKey: Self.displayKey) ?? ""

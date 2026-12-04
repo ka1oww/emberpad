@@ -52,6 +52,10 @@ public struct PresentScene: Sendable {
     /// EP141: the recent frames by the iPad's capture time, for smooth playback (`PresentPlayback`). Filled only by
     /// updates applied with their arrival time.
     public private(set) var motion = PresentMotion()
+    /// EP211: when the iPad captured the last update applied with its arrival time, on the Mac's clock (its own capture
+    /// time plus the quickest recent delivery, never after its arrival); the arrival itself for an iPad that stamps
+    /// nothing. The lesson recording replays scenes by it (`PresentReplay`). Local only, never sent.
+    public private(set) var captured: TimeInterval?
     private var assets: [String: PresentAsset] = [:]
     private var assetOrder: [String] = []
     private var nextGeneration: UInt64 = 1
@@ -91,7 +95,10 @@ public struct PresentScene: Sendable {
 
     /// `arrival` is the Mac time the update arrived (EP141); with it, the update's frame is kept for smooth playback.
     public mutating func apply(_ update: PresentUpdate, arrival: TimeInterval? = nil) -> Outcome {
-        if let arrival { motion.heard(sent: update.time, arrival: arrival) }
+        if let arrival {
+            motion.heard(sent: update.time, arrival: arrival)
+            captured = update.time.map { min(arrival, $0 + (motion.offset ?? arrival - $0)) } ?? arrival
+        }
         if update.open { return .applied }
         if update.stop {
             stopped = true
@@ -163,6 +170,12 @@ public struct PresentScene: Sendable {
         if let next = update.trail { trail = next }
         awaitingSnapshot = false
         return .applied
+    }
+
+    /// EP211: the stroke in progress `id` drawn with `points` in place of its own (`PresentReplay`).
+    mutating func showLive(_ id: UInt32, points: [CGPoint]) {
+        guard let index = live.firstIndex(where: { $0.id == id }) else { return }
+        live[index].stroke.points = points
     }
 
     private mutating func askForSnapshot() -> Outcome {

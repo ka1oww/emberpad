@@ -328,6 +328,9 @@ final class CompanionLessonModel: ObservableObject {
         var frameCompletionDelay: TimeInterval?
         /// How long ending a file waits for the frames still on the GPU before dropping them.
         var frameDrainLimit: TimeInterval = 1
+        /// Test seam: false runs no frame timer, and the test ticks the recorder itself with `tick(at:)`, at the times
+        /// it chooses, so a slow machine's late timer cannot merge frames. True in production.
+        var ticksByTimer = true
     }
 
     /// The recording as the iPad and the menu show it.
@@ -350,6 +353,11 @@ final class CompanionLessonModel: ObservableObject {
     /// When to show macOS's microphone dialog: at launch, and never first under a presentation (EP137).
     private let access: LessonMicrophoneGate
     private let hostClock = CMClockGetHostTimeClock()
+    /// Every scene the link host has, by when the iPad captured it: the recording draws from it (EP211). Fed by
+    /// `CompanionPresentModel` on the host's queue.
+    nonisolated let replay = PresentReplay()
+    /// How far behind the iPad the recording draws, and so how much earlier than now each frame is stamped (EP211).
+    private static let replayDelay = CMTime(seconds: PresentReplay.delay, preferredTimescale: 1_000_000_000)
     private var recording: Recording?
     private var starting = false
     private var handled: UUID?
@@ -441,6 +449,10 @@ final class CompanionLessonModel: ObservableObject {
         var moving = false
         var lastFrame: CVPixelBuffer?
         var lastFrameTime: CMTime?
+        /// The time the last frame was drawn for, landed or still on the GPU (EP211): the next is drawn for a later one.
+        var lastStamp: CMTime?
+        /// What the replay showed at the last frame drawn (EP211).
+        var lastMark: PresentReplay.Mark?
         var document: PresentLessonDocument??
         var lastCheckpoint: CMTime
         var frameTimer: Timer?
@@ -712,15 +724,16 @@ final class CompanionLessonModel: ObservableObject {
         recording.log.show(presenting == .off ? nil : scene?.document, at: dateStart)
         if withSound { startSource(recording) } else { recording.noAccess = LessonMicrophoneAccess.askingWarning }
         holdPower(recording)
-        recording.frameTimer = repeating(1 / Double(max(1, options.maxFrameRate))) { [weak self] in self?.frame() }
+        if options.ticksByTimer {
+            recording.frameTimer = repeating(1 / Double(max(1, options.maxFrameRate))) { [weak self] in self?.frame() }
+        }
         recording.healthTimer = repeating(1) { [weak self] in self?.check() }
         setStatus(PresentLessonStatus(state: .recording, startedAt: dateStart, micName: candidate.name, micIsFallback: fallback,
                                       warning: recording.noAccess))
         // Not inside start(): preparing the papers (decoding, the GPU's first take) can take a second, and start() would
-        // hold the main thread, and the projector, for it. The first frame follows its preparation.
+        // hold the main thread, and the projector, for it. The first frame follows its preparation (`frame` prepares).
         Task { @MainActor [weak self, weak recording] in
             guard let self, let recording, recording === self.recording else { return }
-            self.prepare(recording)
             self.frame()
             self.checkpoint(recording)
         }
@@ -760,6 +773,7 @@ final class CompanionLessonModel: ObservableObject {
         recording.segmentBytes = 0
         recording.segmentProven = false
         recording.lastFrameTime = nil
+        recording.lastStamp = nil
         recording.dirty = true
         lessonLog.info("\(name, privacy: .public) started, AAC \(recording.settings.audioBitRate) bit/s")
     }
@@ -933,14 +947,13 @@ final class CompanionLessonModel: ObservableObject {
 
     // MARK: Picture
 
-    /// A new scene from the iPad, whether or not the presentation window is shown.
+    /// A new scene from the iPad, whether or not the presentation window is shown. The picture is recorded from `replay`
+    /// (EP211); this keeps `lesson.json`'s documents, at the times the class saw them.
     func present(_ scene: PresentScene, status: PresentHost.Status) {
         self.scene = scene
         if (presenting == .off) != (status == .off) { watchReadiness(status != .off) }
         presenting = status
         guard let recording else { return }
-        recording.dirty = true
-        prepare(recording)
         let document = status == .off ? nil : Self.shownDocument(scene)
         if recording.document != .some(document) {
             recording.document = .some(document)
@@ -949,16 +962,17 @@ final class CompanionLessonModel: ObservableObject {
         }
     }
 
-    /// When the scene shows papers the canvas has not drawn yet, draws them now and untimed by `frame()`: turning a page
-    /// into a bitmap and the GPU's first take of it take far longer than a frame, and are not to land in one.
-    private func prepare(_ recording: Recording) {
+    /// When `scene`, the one about to be recorded, shows papers the canvas has not drawn yet, draws them now and untimed by
+    /// `frame()`: turning a page into a bitmap and the GPU's first take of it take far longer than a frame, and are not
+    /// to land in one.
+    private func prepare(_ recording: Recording, scene: PresentScene?) {
         guard let renderer = recording.renderer else { return }
         // The first buffer from the writer's pool and the first copy out of the renderer are one-time costs as well.
         if !recording.warmed, let writer = recording.writer, let buffer = writer.makePixelBuffer() {
             recording.warmed = true
             _ = renderer.drawAndWait(into: buffer)
         }
-        guard presenting != .off, let scene else { return }
+        guard let scene else { return }
         let papers = scene.frame?.pages.map(\.asset) ?? []
         guard papers != recording.preparedPapers else { return }
         recording.preparedPapers = papers
@@ -976,9 +990,9 @@ final class CompanionLessonModel: ObservableObject {
         return document
     }
 
-    /// The scene the recording shows now; nil is the neutral card.
-    private func recordedScene(_ recording: Recording) -> (scene: PresentScene?, changed: Bool) {
-        let current = presenting == .off ? nil : scene
+    /// The scene the recording shows for `replayed`; nil is the neutral card.
+    private func recordedScene(_ recording: Recording, _ replayed: PresentReplay.Shown) -> (scene: PresentScene?, changed: Bool) {
+        let current = replayed.status == .off ? nil : replayed.scene
         let choice = LessonPicture.choice(for: current)
         let shown = recording.picture.next(current)
         // A held frame or the card does not change while it is held.
@@ -988,11 +1002,28 @@ final class CompanionLessonModel: ObservableObject {
     }
 
     /// Every `maxFrameRate` tick: a frame when the picture changed or is still moving (scrolling plays back smoothly, as
-    /// on the projector, EP141), else the last frame again once every `keepAlive`. Each frame is drawn as the picture is
-    /// at the time it is saved at, so the sound stays with what the class saw.
+    /// on the projector, EP141), else the last frame again once every `keepAlive`. Each frame is drawn as the picture was
+    /// at the time it is saved at, so the sound stays with what the class saw: `PresentReplay.delay` ago, as the iPad
+    /// captured it (EP211), so ink the Wi-Fi held back lands as it was written, not all at once. A file's first frame
+    /// is drawn for its start, and the next once the playhead has passed it.
     private func frame() {
+        frame(at: CMClockGetTime(hostClock))
+    }
+
+    /// Test seam (with `Options.ticksByTimer` false): one tick of the frame timer as if it fired at host time `now`,
+    /// returning once its frame has left the GPU, so the next tick starts afresh.
+    func tick(at now: CMTime) async {
+        frame(at: now)
+        guard let flight = recording?.flight else { return }
+        await flight.drained(within: options.frameDrainLimit)
+    }
+
+    private func frame(at now: CMTime) {
         guard let recording, !recording.sleeping, let writer = recording.writer else { return }
-        let now = CMClockGetTime(hostClock)
+        let stamp = max(now - Self.replayDelay, recording.segmentStart)
+        if let last = recording.lastStamp, stamp <= last { return }
+        let replayed = replay.shown(at: stamp.seconds)
+        prepare(recording, scene: replayed.status == .off ? nil : replayed.scene)
         let began = CACurrentMediaTime()
         var parts = FrameParts()
         parts.first = framesTimed == 0
@@ -1009,14 +1040,16 @@ final class CompanionLessonModel: ObservableObject {
         var buffer = recording.lastFrame
         // No frame has landed yet but one is on the GPU: the same picture is not drawn again until it does.
         let awaiting = buffer == nil && recording.flight.pending > 0
-        if recording.dirty || recording.moving || (buffer == nil && !awaiting) {
+        if recording.dirty || recording.moving || replayed.mark != recording.lastMark || (buffer == nil && !awaiting) {
             recording.dirty = false
             recording.moving = false
-            let (shown, changed) = recordedScene(recording)
+            recording.lastMark = replayed.mark
+            let (shown, changed) = recordedScene(recording, replayed)
             if changed || (buffer == nil && !awaiting) {
-                switch draw(shown, at: now, recording: recording, writer: writer, parts: &parts) {
+                switch draw(shown, at: stamp, recording: recording, writer: writer, parts: &parts) {
                 case .saved:
                     // On the GPU: it appends the frame itself when it is drawn (and sets `lastFrame` then), and this tick does not wait for it.
+                    recording.lastStamp = stamp
                     recording.moving = recording.canvas.isRefreshing
                     return
                 case .drawn(let fresh):
@@ -1031,16 +1064,101 @@ final class CompanionLessonModel: ObservableObject {
                     break
                 }
             }
-        } else if let last = recording.lastFrameTime, (now - last).seconds < options.keepAlive {
+        } else if let last = recording.lastFrameTime, (stamp - last).seconds < options.keepAlive {
             return
         }
         let appendStart = CACurrentMediaTime()
-        let appended = buffer.map { writer.appendVideo($0, at: now) } ?? false
+        let appended = buffer.map { writer.appendVideo($0, at: stamp) } ?? false
         parts.append = CACurrentMediaTime() - appendStart
         guard let buffer, appended else { return }
         recording.lastFrame = buffer
-        recording.lastFrameTime = now
+        recording.lastFrameTime = stamp
+        recording.lastStamp = stamp
     }
+
+    /// Ending a file: draws the picture from its last frame up to `end`, the `PresentReplay.delay` the recording runs
+    /// behind, so the file ends with what the class saw at the end (EP211), and once more at `end` itself, so the picture
+    /// runs to the end of the sound (a video track ends with its last frame). Drawn and waited for: nothing is timed now.
+    private func playOut(_ recording: Recording, writer: LessonSegmentWriter, until end: CMTime) async {
+        let step = CMTime(value: 1, timescale: CMTimeScale(max(1, options.maxFrameRate)))
+        var time = max(recording.lastStamp.map { $0 + step } ?? recording.segmentStart, end - Self.replayDelay)
+        var parts = FrameParts()
+        // The encoder takes frames in real time: one it is not ready for is waited for, up to this much in all.
+        var patience: TimeInterval = Self.playOutPatience
+        func save(_ shown: PresentScene?, at time: CMTime) async -> Bool {
+            guard case .drawn(let buffer) = draw(shown, at: time, recording: recording, writer: writer, parts: &parts, waits: true)
+            else { return false }
+            recording.moving = recording.canvas.isRefreshing
+            while !writer.appendVideo(buffer, at: time) {
+                guard patience > 0, writer.failure == nil, writer.written.video.map({ $0 < time }) ?? true else { return false }
+                try? await Task.sleep(for: .milliseconds(5))
+                patience -= 0.005
+            }
+            recording.lastStamp = time
+            return true
+        }
+        while time < end {
+            let replayed = replay.shown(at: time.seconds)
+            if recording.moving || replayed.mark != recording.lastMark || recording.lastStamp == nil {
+                prepare(recording, scene: replayed.status == .off ? nil : replayed.scene)
+                let (shown, changed) = recordedScene(recording, replayed)
+                recording.moving = false
+                var saved = !changed && recording.lastStamp != nil
+                if !saved { saved = await save(shown, at: time) }
+                // A picture that did not reach the file is drawn again at the next step.
+                if saved {
+                    recording.lastMark = replayed.mark
+                } else {
+                    recording.lastMark = nil
+                    recording.lastChoice = nil
+                }
+            }
+            time = time + step
+        }
+        let replayed = replay.shown(at: end.seconds)
+        prepare(recording, scene: replayed.status == .off ? nil : replayed.scene)
+        _ = await save(recordedScene(recording, replayed).scene, at: end)
+    }
+
+    /// Going to sleep: the same stretch `playOut` draws, drawn now and kept, so nothing is touched after the Mac sleeps.
+    private func renderOut(_ recording: Recording, writer: LessonSegmentWriter, until end: CMTime) -> [(CVPixelBuffer, CMTime)] {
+        let step = CMTime(value: 1, timescale: CMTimeScale(max(1, options.maxFrameRate)))
+        var time = max(recording.lastStamp.map { $0 + step } ?? recording.segmentStart, end - Self.replayDelay)
+        var parts = FrameParts()
+        var frames: [(CVPixelBuffer, CMTime)] = []
+        func save(_ shown: PresentScene?, at time: CMTime) -> Bool {
+            guard case .drawn(let buffer) = draw(shown, at: time, recording: recording, writer: writer, parts: &parts, waits: true)
+            else { return false }
+            recording.moving = recording.canvas.isRefreshing
+            frames.append((buffer, time))
+            recording.lastStamp = time
+            return true
+        }
+        while time < end {
+            let replayed = replay.shown(at: time.seconds)
+            if recording.moving || replayed.mark != recording.lastMark || recording.lastStamp == nil {
+                prepare(recording, scene: replayed.status == .off ? nil : replayed.scene)
+                let (shown, changed) = recordedScene(recording, replayed)
+                recording.moving = false
+                var saved = !changed && recording.lastStamp != nil
+                if !saved { saved = save(shown, at: time) }
+                if saved {
+                    recording.lastMark = replayed.mark
+                } else {
+                    recording.lastMark = nil
+                    recording.lastChoice = nil
+                }
+            }
+            time = time + step
+        }
+        let replayed = replay.shown(at: end.seconds)
+        prepare(recording, scene: replayed.status == .off ? nil : replayed.scene)
+        _ = save(recordedScene(recording, replayed).scene, at: end)
+        return frames
+    }
+
+    /// The longest End lesson waits, in all, for the encoder to take the last second's frames.
+    private static let playOutPatience: TimeInterval = 2
 
     /// A frame the GPU drew has been appended: it is the one the keep-alive repeats, while its file is still the current one.
     private func landed(_ frame: CVPixelBuffer, at time: CMTime, writer: LessonSegmentWriter) {
@@ -1068,8 +1186,10 @@ final class CompanionLessonModel: ObservableObject {
         case failed
     }
 
+    /// Draws `scene` for `time`. A timed frame (`waits` false) is handed to the GPU, which appends it itself; with
+    /// `waits`, the GPU's frame is waited for and returned, to be appended.
     private func draw(_ scene: PresentScene?, at time: CMTime, recording: Recording, writer: LessonSegmentWriter,
-                      parts: inout FrameParts) -> Drawn {
+                      parts: inout FrameParts, waits: Bool = false) -> Drawn {
         // The host clock is the one the link stamps arrivals by (`CACurrentMediaTime`).
         var mark = CACurrentMediaTime()
         func lap() -> TimeInterval { defer { mark = CACurrentMediaTime() }; return mark.distance(to: CACurrentMediaTime()) }
@@ -1078,7 +1198,8 @@ final class CompanionLessonModel: ObservableObject {
         let made = writer.makePixelBuffer()
         parts.buffer = lap()
         guard let buffer = made else { return .failed }
-        if let renderer = recording.renderer {
+        if waits, let renderer = recording.renderer, renderer.drawAndWait(into: buffer) { return .drawn(buffer) }
+        if !waits, let renderer = recording.renderer {
             // The completion belongs to this writer alone: a writer that has finished, or been replaced, drops the frame.
             nonisolated(unsafe) let frame = buffer
             let flight = recording.flight
@@ -1182,8 +1303,15 @@ final class CompanionLessonModel: ObservableObject {
         if let writer = recording.writer {
             recording.writer = nil
             let flight = recording.flight
+            nonisolated(unsafe) let last = renderOut(recording, writer: writer, until: now)
             Task {
                 await flight.drained(within: options.frameDrainLimit)
+                let deadline = ContinuousClock.now + .seconds(options.frameDrainLimit)
+                for (buffer, time) in last {
+                    while !writer.appendVideo(buffer, at: time), writer.failure == nil, ContinuousClock.now < deadline {
+                        try? await Task.sleep(for: .milliseconds(5))
+                    }
+                }
                 _ = await writer.finish(at: now)
             }
         }
@@ -1234,6 +1362,8 @@ final class CompanionLessonModel: ObservableObject {
         if let writer = recording.writer {
             recording.writer = nil
             await recording.flight.drained(within: options.frameDrainLimit)
+            // The picture runs `PresentReplay.delay` behind: its last stretch is drawn now, so no video is lost (EP211).
+            await playOut(recording, writer: writer, until: now)
             if await !writer.finish(at: now) {
                 lessonLog.error("\(writer.url.lastPathComponent, privacy: .public) did not finish: \(writer.failure ?? "unknown", privacy: .public)")
             }
