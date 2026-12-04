@@ -1251,6 +1251,7 @@ final class CompanionLessonModel: ObservableObject {
             let flight = recording.flight
             Task {
                 await flight.drained(within: options.frameDrainLimit)
+                await playOut(recording, writer: writer, until: now)
                 _ = await writer.finish(at: now)
             }
         }

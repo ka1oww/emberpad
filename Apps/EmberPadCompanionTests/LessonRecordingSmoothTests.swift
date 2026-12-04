@@ -171,14 +171,33 @@ final class LessonRecordingSmoothTests: XCTestCase {
         XCTAssertGreaterThan(try XCTUnwrap(growing.last), video.end.seconds - 0.3, "the last frames of the stroke were lost")
     }
 
+    /// EP211: a Mac that sleeps closes the file at once, so the second the picture runs behind is drawn first. A stroke
+    /// written just before the lid closes is in the file, and the picture runs to the end of the sound.
+    func testSleepPlaysOutTheLastSecond() async throws {
+        let (model, iPad, folder) = try await recordingLesson(watchSleep: true)
+        try await iPad.idle(for: 1.5)
+        try await iPad.write(for: 0.5)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.willSleepNotification, object: nil)
+        try await Task.sleep(for: .seconds(3))
+        await model.lesson.finish()
+
+        let asset = AVURLAsset(url: folder.appendingPathComponent("lesson.mp4"))
+        let frames = try await Self.frames(of: asset)
+        XCTAssertGreaterThan(try XCTUnwrap(frames.last).ink, 500, "the stroke written just before sleep is in the file")
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio), videoTracks = try await asset.loadTracks(withMediaType: .video)
+        let audio = try await XCTUnwrap(audioTracks.first).load(.timeRange)
+        let video = try await XCTUnwrap(videoTracks.first).load(.timeRange)
+        XCTAssertEqual(audio.end.seconds, video.end.seconds, accuracy: 0.2, "the picture runs to the end of the sound")
+    }
+
     /// A lesson recording at the real size from a synthetic iPad at `endTop`, where its strokes land in `inkRows`. The
     /// model is kept by the caller: the link host hands it the iPad's commands only while it lives.
-    private func recordingLesson() async throws -> (CompanionPresentModel, ScrollingIPad, URL) {
+    private func recordingLesson(watchSleep: Bool = false) async throws -> (CompanionPresentModel, ScrollingIPad, URL) {
         var options = CompanionLessonModel.Options()
         options.root = root
         options.settings.fragmentInterval = 1
         options.recoverAtLaunch = false
-        options.watchSleep = false
+        options.watchSleep = watchSleep
         let window = PresentWindowController()
         windows.append(window)
         let model = CompanionPresentModel(window: window, lesson: CompanionLessonModel(
