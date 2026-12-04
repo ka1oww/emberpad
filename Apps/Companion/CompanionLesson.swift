@@ -1103,6 +1103,43 @@ final class CompanionLessonModel: ObservableObject {
         _ = await save(recordedScene(recording, replayed).scene, at: end)
     }
 
+    /// Going to sleep: the same stretch `playOut` draws, drawn now and kept, so nothing is touched after the Mac sleeps.
+    private func renderOut(_ recording: Recording, writer: LessonSegmentWriter, until end: CMTime) -> [(CVPixelBuffer, CMTime)] {
+        let step = CMTime(value: 1, timescale: CMTimeScale(max(1, options.maxFrameRate)))
+        var time = max(recording.lastStamp.map { $0 + step } ?? recording.segmentStart, end - Self.replayDelay)
+        var parts = FrameParts()
+        var frames: [(CVPixelBuffer, CMTime)] = []
+        func save(_ shown: PresentScene?, at time: CMTime) -> Bool {
+            guard case .drawn(let buffer) = draw(shown, at: time, recording: recording, writer: writer, parts: &parts, waits: true)
+            else { return false }
+            recording.moving = recording.canvas.isRefreshing
+            frames.append((buffer, time))
+            recording.lastStamp = time
+            return true
+        }
+        while time < end {
+            let replayed = replay.shown(at: time.seconds)
+            if recording.moving || replayed.mark != recording.lastMark || recording.lastStamp == nil {
+                prepare(recording, scene: replayed.status == .off ? nil : replayed.scene)
+                let (shown, changed) = recordedScene(recording, replayed)
+                recording.moving = false
+                var saved = !changed && recording.lastStamp != nil
+                if !saved { saved = save(shown, at: time) }
+                if saved {
+                    recording.lastMark = replayed.mark
+                } else {
+                    recording.lastMark = nil
+                    recording.lastChoice = nil
+                }
+            }
+            time = time + step
+        }
+        let replayed = replay.shown(at: end.seconds)
+        prepare(recording, scene: replayed.status == .off ? nil : replayed.scene)
+        _ = save(recordedScene(recording, replayed).scene, at: end)
+        return frames
+    }
+
     /// The longest End lesson waits, in all, for the encoder to take the last second's frames.
     private static let playOutPatience: TimeInterval = 2
 
@@ -1249,9 +1286,15 @@ final class CompanionLessonModel: ObservableObject {
         if let writer = recording.writer {
             recording.writer = nil
             let flight = recording.flight
+            nonisolated(unsafe) let last = renderOut(recording, writer: writer, until: now)
             Task {
                 await flight.drained(within: options.frameDrainLimit)
-                await playOut(recording, writer: writer, until: now)
+                let deadline = ContinuousClock.now + .seconds(options.frameDrainLimit)
+                for (buffer, time) in last {
+                    while !writer.appendVideo(buffer, at: time), writer.failure == nil, ContinuousClock.now < deadline {
+                        try? await Task.sleep(for: .milliseconds(5))
+                    }
+                }
                 _ = await writer.finish(at: now)
             }
         }
