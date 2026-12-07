@@ -10,6 +10,8 @@ import Foundation
 // keeps the tutor framed as he walks. The camera is optional: finding it, asking for it and opening it all happen off
 // the lesson's start, and a camera that is missing, not allowed or unplugged leaves the lesson recording the
 // presentation and the BOYA exactly as without one. An unplugged camera's file simply ends at its last frame.
+// EP214: while a lesson records with no camera, the camera is looked for again every 30 s, so one that froze without
+// macOS saying so comes back in the next file.
 
 /// How the camera is recorded.
 struct LessonCameraSettings: Equatable, Sendable {
@@ -420,6 +422,8 @@ final class FakeCameras: LessonCameraSystem {
     /// The camera cannot be opened at all.
     var failsToOpen = false
     private(set) var requests = 0
+    /// How many times the cameras were listed.
+    private(set) var searches = 0
     private(set) var sources: [SyntheticVideoSource] = []
 
     init(available: [LessonCamera.Candidate]) {
@@ -432,6 +436,7 @@ final class FakeCameras: LessonCameraSystem {
     }
 
     func candidates() async -> [LessonCamera.Candidate] {
+        searches += 1
         if answerDelay > 0 { try? await Task.sleep(nanoseconds: UInt64(answerDelay * 1_000_000_000)) }
         return available
     }
@@ -456,7 +461,7 @@ final class FakeCameras: LessonCameraSystem {
 /// deliver. Synthetic only: no camera, no person.
 final class SyntheticVideoSource: LessonVideoSource, @unchecked Sendable {
     let candidate: LessonCamera.Candidate
-    private let delivers: Bool
+    private var delivers: Bool
     private let failsToOpen: Bool
     private let queue = DispatchQueue(label: "EmberPadCompanion.lesson.fake-camera")
     private let lock = NSLock()
@@ -500,7 +505,7 @@ final class SyntheticVideoSource: LessonVideoSource, @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: .nanoseconds(Int(1_000_000_000 / max(1, settings.frameRate))))
         timer.setEventHandler { [weak self] in
-            guard let self, self.delivers else { return }
+            guard let self, self.lock.withLock({ self.delivers }) else { return }
             var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),
                                             decodeTimeStamp: .invalid)
             var sample: CMSampleBuffer?
@@ -519,6 +524,12 @@ final class SyntheticVideoSource: LessonVideoSource, @unchecked Sendable {
 
     private func report(_ event: LessonVideoEvent) {
         lock.withLock { onEvent }?(event)
+    }
+
+    /// EP214: the camera freezes, as a wireless phone can, without saying so: frames stop, it stays open and listed, and
+    /// no event comes.
+    func stall() {
+        lock.withLock { delivers = false }
     }
 
     /// The cable was pulled: frames stop and the camera says it is gone.

@@ -231,6 +231,167 @@ final class LessonCameraTests: XCTestCase {
         XCTAssertGreaterThan(again, 0.5)
     }
 
+    // MARK: Retrying the camera (EP214)
+
+    /// The camera freezes mid-lesson without macOS saying so (a wireless phone, still listed): its file ends at its last
+    /// frame, still the camera's picture, and within about 30 s the camera is looked for again and picks up in
+    /// `camera-2.mp4`, placed on the lesson's clock, with no warning at any point and no frame written for the freeze.
+    /// Runs at the real 30 s.
+    func testAStalledCameraStillListedResumesWithinAboutThirtySeconds() async throws {
+        XCTAssertEqual(CompanionLessonModel.Options().cameraRetryInterval, 30)
+        let cameras = FakeCameras(available: [FakeCameras.iPhone])
+        let lesson = lesson(cameras)
+        let statuses = Statuses()
+        lesson.onStatus = { statuses.all.append($0) }
+        lesson.start()
+        try await waitUntil { lesson.status.state == .recording }
+        let folder = try XCTUnwrap(lesson.folder)
+        try await waitUntil { lesson.status.cameraName != nil }
+        try await pause(1.5)
+        let first = try XCTUnwrap(cameras.sources.first)
+        first.stall()
+        try await waitUntil { lesson.status.cameraName == nil }
+        let closed = Date()
+        XCTAssertTrue(lesson.isRecording, "the lesson goes on")
+        try await waitUntil(timeout: 40) { lesson.status.cameraName == FakeCameras.iPhone.name }
+        let back = Date().timeIntervalSince(closed)
+        XCTAssertLessThan(back, 34, "picked up again within about 30 s")
+        XCTAssertGreaterThan(back, 25, "by the retry, not by anything macOS said")
+        XCTAssertEqual(cameras.sources.count, 2)
+        try await pause(1.2)
+        await lesson.finish()
+
+        XCTAssertTrue(statuses.all.allSatisfy { $0.warning == nil }, "the camera is optional: no warning at any point")
+        let record = try LessonRecord.read(from: folder)
+        XCTAssertEqual(record.status, .complete)
+        let camera = try XCTUnwrap(record.camera)
+        XCTAssertEqual(camera.files.map(\.name), ["camera.mp4", "camera-2.mp4"])
+        guard camera.files.count == 2 else { return }
+        let frozen = try XCTUnwrap(camera.files[0].endOffset)
+        let resumed = camera.files[1].startOffset
+        XCTAssertGreaterThan(resumed, frozen + 25, "camera-2.mp4 starts on the lesson's clock where the camera came back")
+        let resumedEnd = try XCTUnwrap(camera.files[1].endOffset)
+
+        let cut = AVURLAsset(url: folder.appendingPathComponent("camera.mp4"))
+        let cutLength = try await cut.load(.duration).seconds
+        XCTAssertEqual(cutLength, frozen - camera.files[0].startOffset, accuracy: 0.1, "no frame is written for the freeze")
+        let last = try await frame(of: cut, at: max(0, cutLength - 0.05))
+        XCTAssertGreaterThan(Self.greenShare(last), 0.9, "its last frame is the camera's picture, not black")
+        let again = AVURLAsset(url: folder.appendingPathComponent("camera-2.mp4"))
+        let againLength = try await again.load(.duration).seconds
+        XCTAssertEqual(againLength, resumedEnd - resumed, accuracy: 0.1)
+        let firstAgain = try await frame(of: again, at: 0)
+        XCTAssertGreaterThan(Self.greenShare(firstAgain), 0.9, "the next file starts on the camera's picture, not black")
+        let lessonAsset = AVURLAsset(url: folder.appendingPathComponent("lesson.mp4"))
+        let lessonLength = try await lessonAsset.load(.duration).seconds
+        XCTAssertGreaterThan(lessonLength, resumedEnd - 0.5, "the lesson's file ran throughout")
+        let lessonAudio = try await lessonAsset.loadTracks(withMediaType: .audio)
+        XCTAssertEqual(lessonAudio.count, 1, "the lesson's sound is the BOYA's, as before")
+    }
+
+    /// A lesson that never has a camera is retried quietly: the cameras are listed again every interval, and the lesson
+    /// records as before, with no camera file, no camera key in `lesson.json` and no warning. With camera access off,
+    /// nothing is retried at all.
+    func testALessonWithNoCameraIsUnchangedByTheRetries() async throws {
+        for access in [PresentCameraReadiness.Access.allowed, .off] {
+            var options = options()
+            options.cameraRetryInterval = 1
+            let cameras = FakeCameras(available: [])
+            cameras.access = access
+            let lesson = lesson(cameras, options: options)
+            let statuses = Statuses()
+            lesson.onStatus = { statuses.all.append($0) }
+            lesson.start()
+            try await waitUntil { lesson.status.state == .recording }
+            let folder = try XCTUnwrap(lesson.folder)
+            try await pause(4.5)
+            if access == .allowed {
+                XCTAssertGreaterThanOrEqual(cameras.searches, 3, "the camera is looked for again")
+            } else {
+                XCTAssertEqual(cameras.searches, 0, "never retried while the camera is not allowed")
+            }
+            XCTAssertTrue(cameras.sources.isEmpty)
+            await lesson.finish()
+            XCTAssertTrue(statuses.all.allSatisfy { $0.warning == nil && $0.cameraName == nil }, "\(access)")
+            let record = try LessonRecord.read(from: folder)
+            XCTAssertEqual(record.status, .complete)
+            XCTAssertNil(record.camera)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("lesson.json"))) as? [String: Any])
+            XCTAssertNil(json["camera"])
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), ["lesson.json", "lesson.mp4"],
+                           "\(access)")
+        }
+    }
+
+    /// A phone that stays frozen: each retry opens it, gets nothing and closes it again, with no warning ever shown, no
+    /// camera named and no camera file left; the lesson's own file records throughout.
+    func testRetriesOfACameraThatStaysSilentWarnNothingAndLeaveNoFile() async throws {
+        var options = options()
+        options.cameraStartupLimit = 1
+        options.cameraRetryInterval = 1
+        let cameras = FakeCameras(available: [FakeCameras.iPhone])
+        cameras.deliversFrames = false
+        let lesson = lesson(cameras, options: options)
+        let statuses = Statuses()
+        lesson.onStatus = { statuses.all.append($0) }
+        lesson.start()
+        try await waitUntil { lesson.status.state == .recording }
+        let folder = try XCTUnwrap(lesson.folder)
+        try await waitUntil(timeout: 15) { cameras.sources.count >= 3 }
+        XCTAssertTrue(cameras.sources.dropLast().allSatisfy { !$0.isRunning }, "each silent camera is closed before the next try")
+        XCTAssertTrue(lesson.isRecording)
+        await lesson.finish()
+        XCTAssertTrue(statuses.all.allSatisfy { $0.warning == nil && $0.cameraName == nil }, "no warning, ever")
+        XCTAssertEqual(Set(statuses.all.map(\.state)), [.recording, .idle], "the status changes only with the lesson")
+        let record = try LessonRecord.read(from: folder)
+        XCTAssertEqual(record.status, .complete)
+        XCTAssertNil(record.camera)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted(), ["lesson.json", "lesson.mp4"])
+        let playable = await CompanionLessonModel.playable([folder.appendingPathComponent("lesson.mp4")])
+        XCTAssertTrue(playable)
+    }
+
+    /// Retries stop when the lesson ends: no search after End lesson, and a camera that turns up afterwards is never
+    /// opened.
+    func testRetriesStopWhenTheLessonEnds() async throws {
+        var options = options()
+        options.cameraRetryInterval = 1
+        let cameras = FakeCameras(available: [])
+        let lesson = lesson(cameras, options: options)
+        lesson.start()
+        try await waitUntil { lesson.status.state == .recording }
+        let folder = try XCTUnwrap(lesson.folder)
+        try await waitUntil(timeout: 6) { cameras.searches >= 2 }
+        await lesson.finish()
+        let searches = cameras.searches
+        cameras.available = [FakeCameras.iPhone]
+        try await pause(3)
+        XCTAssertEqual(cameras.searches, searches, "no retry after End lesson")
+        XCTAssertTrue(cameras.sources.isEmpty)
+        XCTAssertNil(try LessonRecord.read(from: folder).camera)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: folder.appendingPathComponent("camera.mp4").path))
+    }
+
+    /// A camera search macOS never answers is not asked again on top of itself: the retry waits for that answer.
+    func testARetryNeverPilesASearchOnOneMacOSHasNotAnswered() async throws {
+        var options = options()
+        options.cameraTimeout = 0.5
+        options.cameraRetryInterval = 1
+        let cameras = FakeCameras(available: [FakeCameras.iPhone])
+        cameras.answerDelay = 6
+        let lesson = lesson(cameras, options: options)
+        lesson.start()
+        try await waitUntil { lesson.status.state == .recording }
+        try await pause(4)
+        XCTAssertEqual(cameras.searches, 1, "one search at a time")
+        XCTAssertTrue(cameras.sources.isEmpty)
+        // Once macOS answers, the retries go on and find the camera.
+        cameras.answerDelay = 0
+        try await waitUntil(timeout: 8) { lesson.status.cameraName == FakeCameras.iPhone.name }
+        XCTAssertNil(lesson.status.warning)
+        await lesson.finish()
+    }
+
     // MARK: Ready to teach
 
     /// Ready to teach hears which camera a lesson would record, whether macOS allows it, and the room an hour takes
@@ -297,6 +458,11 @@ final class LessonCameraTests: XCTestCase {
     }
 
     // MARK: Helpers
+
+    /// Every status the lesson sent, as the iPad would see them.
+    private final class Statuses {
+        var all: [PresentLessonStatus] = []
+    }
 
     private func frame(of asset: AVURLAsset, at seconds: Double) async throws -> CGImage {
         let generator = AVAssetImageGenerator(asset: asset)
