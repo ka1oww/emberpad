@@ -339,6 +339,9 @@ final class CompanionLessonModel: ObservableObject {
         /// `cameraStallLimit` (its cable pulled without macOS saying so): its file ends at its last frame.
         var cameraStartupLimit: TimeInterval = 20
         var cameraStallLimit: TimeInterval = 3
+        /// EP214: while a lesson records with no camera (none found, unplugged, or closed for sending nothing, as when
+        /// a wireless phone freezes and macOS never says so), the camera is looked for again this often.
+        var cameraRetryInterval: TimeInterval = 30
     }
 
     /// The recording as the iPad and the menu show it.
@@ -479,6 +482,13 @@ final class CompanionLessonModel: ObservableObject {
         var cameraSegment = 0
         /// EP213: camera files still being finished, waited for at End lesson.
         var cameraFinishing: [Task<Void, Never>] = []
+        /// EP214: since when the lesson has had no camera and none is being looked for; the next retry is
+        /// `cameraRetryInterval` after it.
+        var cameraIdleSince: CMTime?
+        /// EP214: retries so far this lesson, for the log.
+        var cameraRetries = 0
+        /// EP214: camera searches macOS has not answered yet (an answer given up on still runs); none is retried on top.
+        var cameraSearches = 0
 
         init(folder: URL, hostStart: CMTime, dateStart: Date, candidate: LessonMicrophone.Candidate, channels: Int,
              settings: LessonSegmentWriter.Settings, log: LessonLog, health: LessonAudioHealth,
@@ -1031,9 +1041,14 @@ final class CompanionLessonModel: ObservableObject {
             return
         }
         recording.cameraStarting = true
+        recording.cameraSearches += 1
         let timeout = options.cameraTimeout
         Task {
-            let found = await answer(within: timeout) { await cameras.candidates() }
+            let found = await answer(within: timeout) {
+                let found = await cameras.candidates()
+                recording.cameraSearches -= 1
+                return found
+            }
             recording.cameraStarting = false
             guard recording === self.recording, !recording.sleeping, recording.camera == nil else { return }
             guard let found else {
@@ -1121,9 +1136,10 @@ final class CompanionLessonModel: ObservableObject {
     }
 
     /// Once a second, from `check`: a camera whose writer failed, that never sent a frame, or that stopped sending
-    /// (its cable pulled without macOS saying so) is closed at its last frame.
+    /// (its cable pulled without macOS saying so) is closed at its last frame. With no camera, it is retried (EP214).
     private func checkCamera(_ recording: Recording, at now: CMTime) {
-        guard let track = recording.camera else { return }
+        guard let track = recording.camera else { return retryCamera(recording, at: now) }
+        recording.cameraIdleSince = nil
         if let failure = track.writer.failure {
             closeCamera(recording, because: "its file failed: \(failure)")
         } else if let last = track.writer.lastFrame {
@@ -1133,6 +1149,32 @@ final class CompanionLessonModel: ObservableObject {
         } else if (now - track.openedAt).seconds > options.cameraStartupLimit {
             closeCamera(recording, because: "no frame in \(Int(options.cameraStartupLimit)) s")
         }
+    }
+
+    /// EP214: once a second, from `checkCamera`, while the lesson has no camera: after `cameraRetryInterval` with none,
+    /// the camera is looked for again, as when it is plugged back in, so a camera that froze without macOS saying so
+    /// (a wireless phone, still listed) comes back in the next file, `camera-2.mp4`. A retry is a search off the main
+    /// thread and nothing more: it shows no warning, writes nothing until the camera sends a frame, and stops with the
+    /// lesson (the check stops at End lesson and while the Mac sleeps). Never while the camera is not allowed, and never
+    /// on top of a search macOS has not answered.
+    private func retryCamera(_ recording: Recording, at now: CMTime) {
+        guard !recording.cameraStarting, cameras.access == .allowed else {
+            recording.cameraIdleSince = nil
+            return
+        }
+        guard let since = recording.cameraIdleSince else {
+            recording.cameraIdleSince = now
+            return
+        }
+        let idle = (now - since).seconds
+        guard idle >= options.cameraRetryInterval else { return }
+        recording.cameraIdleSince = now
+        recording.cameraRetries += 1
+        guard recording.cameraSearches == 0 else {
+            return lessonLog.notice("Camera retry \(recording.cameraRetries): skipped, macOS has not answered the last camera search")
+        }
+        lessonLog.notice("Camera retry \(recording.cameraRetries): no camera for \(Int(idle)) s, looking again")
+        startCamera(recording)
     }
 
     /// A camera was plugged in or out: Ready to teach hears of it, and a lesson recording without a camera picks the
@@ -1494,6 +1536,7 @@ final class CompanionLessonModel: ObservableObject {
         recording.source = nil
         recording.sink.use(nil)
         closeCamera(recording, because: "the Mac is going to sleep")
+        recording.cameraIdleSince = nil
         recording.log.endFile(at: date(now, in: recording))
         // A warning open when the Mac slept ends then; the check starts afresh on waking.
         var episodes = recording.health.episodes
