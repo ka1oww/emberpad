@@ -80,10 +80,13 @@ public struct PresentLessonStatus: Equatable, Codable, Sendable {
     public var handledCommand: UUID?
     /// EP189: whether the Mac is ready to record, for the iPad's Ready to teach. Nil from a Companion older than this.
     public var readiness: PresentLessonReadiness?
+    /// EP213: the camera being recorded beside the presentation, while it records; nil while none is (the camera is
+    /// optional, so a lesson without one is not a problem). Always nil from a Companion older than this.
+    public var cameraName: String?
 
     public init(state: State, startedAt: Date? = nil, micName: String? = nil, micIsFallback: Bool = false,
                 warning: String? = nil, message: String? = nil, handledCommand: UUID? = nil,
-                readiness: PresentLessonReadiness? = nil) {
+                readiness: PresentLessonReadiness? = nil, cameraName: String? = nil) {
         self.state = state
         self.startedAt = startedAt
         self.micName = micName
@@ -92,6 +95,7 @@ public struct PresentLessonStatus: Equatable, Codable, Sendable {
         self.message = message
         self.handledCommand = handledCommand
         self.readiness = readiness
+        self.cameraName = cameraName
     }
 
     public static let idle = PresentLessonStatus(state: .idle)
@@ -115,15 +119,19 @@ public struct PresentLessonReadiness: Equatable, Codable, Sendable {
     public var micAccess: MicAccess
     /// Free space where lessons are saved; nil when the Mac could not tell.
     public var freeBytes: Int64?
-    /// What one hour of lesson takes at the recording's settings.
+    /// What one hour of lesson takes at the recording's settings (with the camera's file while a camera is connected).
     public var bytesPerHour: Int64
+    /// EP213: the camera, which is optional. Nil from a Companion older than this.
+    public var camera: PresentCameraReadiness?
 
-    public init(preferredMic: String?, hasBuiltInMic: Bool, micAccess: MicAccess, freeBytes: Int64?, bytesPerHour: Int64) {
+    public init(preferredMic: String?, hasBuiltInMic: Bool, micAccess: MicAccess, freeBytes: Int64?, bytesPerHour: Int64,
+                camera: PresentCameraReadiness? = nil) {
         self.preferredMic = preferredMic
         self.hasBuiltInMic = hasBuiltInMic
         self.micAccess = micAccess
         self.freeBytes = freeBytes
         self.bytesPerHour = bytesPerHour
+        self.camera = camera
     }
 
     /// Hours of lesson the free space holds; nil when the Mac could not tell.
@@ -131,8 +139,32 @@ public struct PresentLessonReadiness: Equatable, Codable, Sendable {
         freeBytes.map { Double(max(0, $0)) / Double(max(1, bytesPerHour)) }
     }
 
-    /// What one hour of lesson takes at `settings`: the picture and the sound at their bit rates.
-    public static func bytesPerHour(videoBitRate: Int, audioBitRate: Int) -> Int64 {
-        Int64(videoBitRate + audioBitRate) / 8 * 3_600
+    /// What one hour of lesson takes at `settings`: the picture and the sound at their bit rates, and the camera's
+    /// picture at its own when one records (EP213).
+    public static func bytesPerHour(videoBitRate: Int, audioBitRate: Int, cameraBitRate: Int = 0) -> Int64 {
+        Int64(videoBitRate + audioBitRate + cameraBitRate) / 8 * 3_600
+    }
+}
+
+/// EP213: the camera the Mac would record beside the presentation, for the iPad's Ready to teach. The camera is
+/// optional: none, or no access to it, is a warning only, and the lesson records the presentation and the sound.
+public struct PresentCameraReadiness: Equatable, Codable, Sendable {
+    public enum Access: String, Codable, Sendable {
+        case allowed
+        /// macOS has not asked yet. Ember Companion asks at launch.
+        case notAsked
+        case off
+    }
+
+    /// The camera a lesson would record (the iPhone when one is connected); nil while none is connected.
+    public var name: String?
+    public var access: Access
+    /// Center Stage will keep the tutor framed (the camera supports it).
+    public var centerStage: Bool
+
+    public init(name: String?, access: Access, centerStage: Bool) {
+        self.name = name
+        self.access = access
+        self.centerStage = centerStage
     }
 }

@@ -222,6 +222,40 @@ public enum LessonMicrophone {
     }
 }
 
+// MARK: - Camera
+
+/// EP213: which camera a lesson records beside the presentation: an iPhone seen as a Continuity Camera (wired by
+/// USB-C, on a tripod), else another external camera. The Mac's own built-in camera and Desk View are never offered
+/// (the Companion lists only external and Continuity Camera devices). The camera is optional: a lesson with none
+/// records the presentation and the microphone as before. Its sound is never recorded; the BOYA stays the only sound.
+public enum LessonCamera {
+    public struct Candidate: Equatable, Sendable {
+        public var id: String
+        public var name: String
+        /// macOS lists it as a Continuity Camera (an iPhone).
+        public var isContinuity: Bool
+        /// Center Stage can keep the tutor framed as he walks (the iPhone's ultra-wide).
+        public var supportsCenterStage: Bool
+
+        public init(id: String, name: String, isContinuity: Bool, supportsCenterStage: Bool) {
+            self.id = id
+            self.name = name
+            self.isContinuity = isContinuity
+            self.supportsCenterStage = supportsCenterStage
+        }
+
+        /// An iPhone: a Continuity Camera, or a camera macOS names as one.
+        public var isIPhone: Bool {
+            isContinuity || name.range(of: "iPhone", options: [.caseInsensitive, .diacriticInsensitive]) != nil
+        }
+    }
+
+    /// The iPhone when one is connected, else the first other camera listed; nil when there is none.
+    public static func choose(from candidates: [Candidate]) -> Candidate? {
+        candidates.first(where: \.isIPhone) ?? candidates.first
+    }
+}
+
 // MARK: - Folder
 
 /// Where finished lessons land: `~/EmberRecordings/<YYYY-MM-DD>_<HHMM>/`, in the Mac's time zone at the start.
@@ -263,6 +297,12 @@ public enum LessonFolder {
     /// slept or the writer had to start again.
     public static func videoName(segment: Int) -> String {
         segment <= 1 ? "lesson.mp4" : "lesson-\(segment).mp4"
+    }
+
+    /// EP213: the camera's file names in order: `camera.mp4`, then `camera-2.mp4` and on, each time the camera starts
+    /// again (plugged back in, or the Mac woke).
+    public static func cameraName(segment: Int) -> String {
+        segment <= 1 ? "camera.mp4" : "camera-\(segment).mp4"
     }
 }
 
@@ -366,6 +406,31 @@ public struct LessonRecord: Codable, Equatable, Sendable {
         public var endOffset: Double?
     }
 
+    /// EP213: the camera recorded beside the presentation (the tutor teaching), video only. Each of its files starts at
+    /// its own first frame, at `startOffset` on the lesson's timeline, the same clock as `files`.
+    public struct Camera: Codable, Equatable, Sendable {
+        /// The camera as macOS names it, such as "Zhehang's iPhone Camera".
+        public var name: String
+        /// Center Stage was on, keeping the tutor framed as he walks.
+        public var centerStage: Bool
+        public var codec: String
+        public var width: Int
+        public var height: Int
+        public var frameRate: Int
+        /// The camera's files in order; each ends at its last frame (the camera unplugged, the Mac slept, or End).
+        public var files: [File]
+
+        public init(name: String, centerStage: Bool, codec: String, width: Int, height: Int, frameRate: Int, files: [File] = []) {
+            self.name = name
+            self.centerStage = centerStage
+            self.codec = codec
+            self.width = width
+            self.height = height
+            self.frameRate = frameRate
+            self.files = files
+        }
+    }
+
     public var schema = Self.currentSchema
     public var status: Status
     public var startedAt: Date
@@ -381,6 +446,8 @@ public struct LessonRecord: Codable, Equatable, Sendable {
     public var files: [File]
     public var documents: [Document]
     public var audioWarnings: [Warning]
+    /// EP213: absent when no camera frame was recorded, so a lesson without a camera reads as before.
+    public var camera: Camera? = nil
 
     // MARK: Coding
 
@@ -447,6 +514,14 @@ public struct LessonRecord: Codable, Equatable, Sendable {
             files[index].endedAt = time
             files[index].endOffset = offset
             if status == .interrupted { files[index].interrupted = true }
+        }
+        if var camera {
+            for index in camera.files.indices where camera.files[index].endedAt == nil {
+                camera.files[index].endedAt = time
+                camera.files[index].endOffset = offset
+                if status == .interrupted { camera.files[index].interrupted = true }
+            }
+            self.camera = camera
         }
         for document in documents.indices {
             for range in documents[document].ranges.indices where documents[document].ranges[range].to == nil {
@@ -538,6 +613,32 @@ public struct LessonLog: Sendable {
         record.audio.bitRate = bitRate
     }
 
+    /// EP213: the camera's file `name` began with its first frame at `time`; the one before it, if still open, ended
+    /// then. `camera` says which camera and how it records (its `files` are ignored).
+    public mutating func startCameraFile(_ name: String, at time: Date, camera: LessonRecord.Camera) {
+        endCameraFile(at: time)
+        var current = record.camera ?? camera
+        current.name = camera.name
+        current.centerStage = camera.centerStage
+        current.files.append(.init(name: name, startedAt: time, endedAt: nil, startOffset: offset(time), endOffset: nil))
+        record.camera = current
+    }
+
+    /// EP213: the camera's current file ended at `time`, its last frame.
+    public mutating func endCameraFile(at time: Date) {
+        guard var camera = record.camera, let last = camera.files.indices.last, camera.files[last].endedAt == nil else { return }
+        camera.files[last].endedAt = time
+        camera.files[last].endOffset = offset(time)
+        record.camera = camera
+    }
+
+    /// EP213: the camera file `name` is taken off the list (it is gone from the folder); with no file left, the record
+    /// has no camera.
+    public mutating func dropCameraFile(_ name: String) {
+        record.camera?.files.removeAll { $0.name == name }
+        if record.camera?.files.isEmpty == true { record.camera = nil }
+    }
+
     public mutating func touch(at time: Date) {
         record.updatedAt = time
     }
@@ -569,7 +670,7 @@ public enum LessonRecovery {
         where folder.standardizedFileURL != active?.standardizedFileURL {
             guard var record = try? LessonRecord.read(from: folder), record.status == .recording else { continue }
             var last = record.updatedAt
-            for file in record.files {
+            for file in record.files + (record.camera?.files ?? []) {
                 let attributes = try? files.attributesOfItem(atPath: folder.appendingPathComponent(file.name).path)
                 if let modified = attributes?[.modificationDate] as? Date, modified > last { last = modified }
             }

@@ -331,6 +331,14 @@ final class CompanionLessonModel: ObservableObject {
         /// Test seam: false runs no frame timer, and the test ticks the recorder itself with `tick(at:)`, at the times
         /// it chooses, so a slow machine's late timer cannot merge frames. True in production.
         var ticksByTimer = true
+        /// EP213: how the camera beside the presentation is recorded.
+        var camera = LessonCameraSettings()
+        /// EP213: how long the camera search may take before the lesson goes on without a camera (it never holds the start).
+        var cameraTimeout: TimeInterval = 5
+        /// EP213: a camera that has sent no frame this long after opening is closed, and one that stops sending for
+        /// `cameraStallLimit` (its cable pulled without macOS saying so): its file ends at its last frame.
+        var cameraStartupLimit: TimeInterval = 20
+        var cameraStallLimit: TimeInterval = 3
     }
 
     /// The recording as the iPad and the menu show it.
@@ -350,6 +358,8 @@ final class CompanionLessonModel: ObservableObject {
 
     let options: Options
     private var microphones: LessonMicrophoneSystem
+    /// EP213: the cameras the lesson may record beside the presentation; optional, and never waited for.
+    private var cameras: LessonCameraSystem
     /// When to show macOS's microphone dialog: at launch, and never first under a presentation (EP137).
     private let access: LessonMicrophoneGate
     private let hostClock = CMClockGetHostTimeClock()
@@ -461,6 +471,14 @@ final class CompanionLessonModel: ObservableObject {
         var sleeping = false
         /// The warning while the microphone is not allowed: the lesson records its picture and silence (EP137).
         var noAccess: String?
+        /// EP213: the camera recording beside the presentation, while one is.
+        var camera: CameraTrack?
+        /// EP213: the camera search is running (off the main thread).
+        var cameraStarting = false
+        /// EP213: camera files that saved frames this lesson; the next is `camera-<n+1>.mp4`.
+        var cameraSegment = 0
+        /// EP213: camera files still being finished, waited for at End lesson.
+        var cameraFinishing: [Task<Void, Never>] = []
 
         init(folder: URL, hostStart: CMTime, dateStart: Date, candidate: LessonMicrophone.Candidate, channels: Int,
              settings: LessonSegmentWriter.Settings, log: LessonLog, health: LessonAudioHealth,
@@ -488,15 +506,43 @@ final class CompanionLessonModel: ObservableObject {
         var episodes: [LessonAudioHealth.Episode] { earlierEpisodes + writeFailures + health.episodes }
     }
 
-    init(options: Options = Options(), microphones: LessonMicrophoneSystem? = nil) {
+    /// EP213: one camera file while it records: its source, its writer and the name it saves under.
+    final class CameraTrack: @unchecked Sendable {
+        let candidate: LessonCamera.Candidate
+        let source: LessonVideoSource
+        let writer: LessonCameraWriter
+        let name: String
+        /// When it was opened, on the host clock, for `cameraStartupLimit`.
+        let openedAt: CMTime
+        /// Its first frame is in `lesson.json`. Main thread only.
+        var logged = false
+
+        init(candidate: LessonCamera.Candidate, source: LessonVideoSource, writer: LessonCameraWriter, name: String, openedAt: CMTime) {
+            self.candidate = candidate
+            self.source = source
+            self.writer = writer
+            self.name = name
+            self.openedAt = openedAt
+        }
+    }
+
+    init(options: Options = Options(), microphones: LessonMicrophoneSystem? = nil, cameras: LessonCameraSystem? = nil) {
         self.options = options
         self.microphones = microphones ?? Self.defaultMicrophones()
+        self.cameras = cameras ?? Self.defaultCameras()
         access = LessonMicrophoneGate(authorizer: MicrophonePermission(self.microphones))
         self.microphones.onChange = { [weak self] in self?.microphonesChanged() }
+        self.cameras.onChange = { [weak self] in self?.camerasChanged() }
         access.onLateAnswer = { [weak self] in self?.accessAnswered($0) }
         if options.asksAtLaunch {
             let access = access
             Task { await access.launched() }
+            // EP213: the camera is asked for at launch too, never under a lesson; until it is allowed, lessons record
+            // without it.
+            if self.cameras.access == .notAsked {
+                let cameras = self.cameras
+                Task { _ = await cameras.requestAccess() }
+            }
         }
         if options.recoverAtLaunch { recovered = LessonRecovery.recover(in: options.root) }
         if options.watchSleep {
@@ -515,6 +561,15 @@ final class CompanionLessonModel: ObservableObject {
         if let fake = FakeMicrophones.fromLaunchArguments() { return fake }
 #endif
         return CaptureMicrophones()
+    }
+
+    private static func defaultCameras() -> LessonCameraSystem {
+#if DEBUG
+        if let fake = FakeCameras.fromLaunchArguments() { return fake }
+#endif
+        // A test run never opens a real camera unless it brings its own.
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil { return NoCameras() }
+        return CaptureCameras()
     }
 
     var isRecording: Bool { recording != nil }
@@ -570,6 +625,7 @@ final class CompanionLessonModel: ObservableObject {
         var new = new
         new.handledCommand = handled
         new.readiness = readiness
+        new.cameraName = new.state == .recording ? recording?.camera.flatMap { $0.logged ? $0.candidate.name : nil } : nil
         status = new
     }
 
@@ -579,6 +635,8 @@ final class CompanionLessonModel: ObservableObject {
     /// Core Audio off the main thread. A Mac that does not list its microphones in time keeps its last answer.
     func refreshReadiness() async {
         let microphones = self.microphones
+        // EP213: the camera is looked for alongside, and never holds up the microphone's answer for long.
+        let camera = Task { await self.cameraReadiness() }
         guard let candidates = await answer(within: options.microphoneTimeout, { await microphones.candidates() }) else { return }
         let root = options.root
         let free = await Task.detached(priority: .utility) { LessonRoom.freeBytes(at: root) }.value
@@ -587,16 +645,30 @@ final class CompanionLessonModel: ObservableObject {
         case .notDetermined: .notAsked
         case .denied: .off
         }
+        let cameraReady = await camera.value
+        let recordsCamera = cameraReady?.name != nil && cameraReady?.access == .allowed
         let ready = PresentLessonReadiness(
             preferredMic: candidates.first { LessonMicrophone.isPreferred($0.name) }?.name,
             hasBuiltInMic: candidates.contains(where: \.isBuiltIn), micAccess: access, freeBytes: free,
             bytesPerHour: PresentLessonReadiness.bytesPerHour(videoBitRate: options.settings.videoBitRate,
-                                                              audioBitRate: options.settings.audioBitRate))
+                                                              audioBitRate: options.settings.audioBitRate,
+                                                              cameraBitRate: recordsCamera ? options.camera.bitRate : 0),
+            camera: cameraReady)
         guard ready != readiness else { return }
         readiness = ready
         var new = status
         new.readiness = ready
         status = new
+    }
+
+    /// EP213: the camera a lesson would record, and macOS's permission for it; the last answer when the cameras are not
+    /// listed within `cameraTimeout`.
+    private func cameraReadiness() async -> PresentCameraReadiness? {
+        let cameras = self.cameras
+        let access = cameras.access
+        guard let found = await answer(within: options.cameraTimeout, { await cameras.candidates() }) else { return readiness?.camera }
+        let chosen = LessonCamera.choose(from: found)
+        return PresentCameraReadiness(name: chosen?.name, access: access, centerStage: chosen?.supportsCenterStage ?? false)
     }
 
     /// While the iPad presents, and no lesson records or starts, `readiness` is refreshed every `readinessInterval`.
@@ -730,6 +802,8 @@ final class CompanionLessonModel: ObservableObject {
         recording.healthTimer = repeating(1) { [weak self] in self?.check() }
         setStatus(PresentLessonStatus(state: .recording, startedAt: dateStart, micName: candidate.name, micIsFallback: fallback,
                                       warning: recording.noAccess))
+        // EP213: the camera is found and opened in the background, after the lesson is already recording.
+        startCamera(recording)
         // Not inside start(): preparing the papers (decoding, the GPU's first take) can take a second, and start() would
         // hold the main thread, and the projector, for it. The first frame follows its preparation (`frame` prepares).
         Task { @MainActor [weak self, weak recording] in
@@ -943,6 +1017,130 @@ final class CompanionLessonModel: ObservableObject {
                 || candidates.contains { $0.name == recording.candidate.name }
             if back { startSource(recording) }
         }
+    }
+
+    // MARK: Camera (EP213)
+
+    /// Looks for a camera and records it beside the presentation. Returns at once: the search, macOS's permission and
+    /// opening the device are all off the lesson's start, and a lesson with no camera records exactly as before.
+    private func startCamera(_ recording: Recording) {
+        guard recording.camera == nil, !recording.cameraStarting, !recording.sleeping else { return }
+        let cameras = self.cameras
+        guard cameras.access == .allowed else {
+            lessonLog.notice("Camera: access is \(cameras.access.rawValue, privacy: .public); the lesson records without it")
+            return
+        }
+        recording.cameraStarting = true
+        let timeout = options.cameraTimeout
+        Task {
+            let found = await answer(within: timeout) { await cameras.candidates() }
+            recording.cameraStarting = false
+            guard recording === self.recording, !recording.sleeping, recording.camera == nil else { return }
+            guard let found else {
+                return lessonLog.notice("Camera: not listed within \(self.options.cameraTimeout) s; the lesson records without it")
+            }
+            guard let candidate = LessonCamera.choose(from: found) else {
+                return lessonLog.notice("Camera: none connected; the lesson records without it")
+            }
+            self.openCamera(candidate, in: recording)
+        }
+    }
+
+    private func openCamera(_ candidate: LessonCamera.Candidate, in recording: Recording) {
+        let name = LessonFolder.cameraName(segment: recording.cameraSegment + 1)
+        do {
+            let writer = try LessonCameraWriter(url: recording.folder.appendingPathComponent(name), settings: options.camera)
+            let source = try cameras.makeSource(candidate)
+            let track = CameraTrack(candidate: candidate, source: source, writer: writer, name: name,
+                                    openedAt: CMClockGetTime(hostClock))
+            recording.camera = track
+            try source.start(settings: options.camera, onFrame: { [weak self] sample in
+                guard writer.append(sample) == .first else { return }
+                DispatchQueue.main.async { MainActor.assumeIsolated { self?.cameraStarted(track) } }
+            }, onEvent: { [weak self] event in
+                DispatchQueue.main.async { MainActor.assumeIsolated { self?.cameraEvent(event, track: track) } }
+            })
+            lessonLog.info("Camera \(candidate.name, privacy: .public) opening for \(name, privacy: .public)")
+        } catch {
+            lessonLog.error("Camera \(candidate.name, privacy: .public) could not start: \(error.localizedDescription, privacy: .public)")
+            if let track = recording.camera, track.candidate == candidate { _ = closeCamera(recording, because: "it could not start") }
+        }
+    }
+
+    /// The camera's first frame landed: its file is listed in `lesson.json` from that frame, and the Mac and the iPad
+    /// say the camera records.
+    private func cameraStarted(_ track: CameraTrack) {
+        guard let recording, recording.camera === track else { return }
+        logCameraStart(track, in: recording)
+        setStatus(status)
+    }
+
+    private func logCameraStart(_ track: CameraTrack, in recording: Recording) {
+        guard !track.logged, let first = track.writer.firstFrame else { return }
+        track.logged = true
+        recording.cameraSegment += 1
+        let settings = options.camera
+        recording.log.startCameraFile(track.name, at: date(first, in: recording), camera: .init(
+            name: track.candidate.name, centerStage: track.source.centerStage, codec: "h264", width: settings.width,
+            height: settings.height, frameRate: settings.frameRate))
+        checkpoint(recording)
+        lessonLog.info("\(track.name, privacy: .public) is saving \(track.candidate.name, privacy: .public) from \(self.seconds(first, in: recording), format: .fixed(precision: 3)) s, Center Stage \(track.source.centerStage ? "on" : "off", privacy: .public)")
+    }
+
+    private func cameraEvent(_ event: LessonVideoEvent, track: CameraTrack) {
+        guard let recording, recording.camera === track else { return }
+        switch event {
+        case .disconnected: _ = closeCamera(recording, because: "it was disconnected")
+        }
+    }
+
+    /// Stops the camera and ends its file at its last frame, so nothing (no black picture) follows the camera stopping;
+    /// the lesson's own file goes on. Returns the file's finishing, which End lesson waits for.
+    @discardableResult
+    private func closeCamera(_ recording: Recording, because reason: String) -> Task<Void, Never>? {
+        guard let track = recording.camera else { return nil }
+        recording.camera = nil
+        track.source.stop()
+        let saved = track.writer.close()
+        if let saved {
+            // A first frame that landed while this ran is listed now.
+            logCameraStart(track, in: recording)
+            recording.log.endCameraFile(at: date(saved.end, in: recording))
+            checkpoint(recording)
+        }
+        lessonLog.notice("Camera \(track.candidate.name, privacy: .public) stopped (\(reason, privacy: .public)) after \(track.writer.frameCount) frames; the lesson goes on")
+        let writer = track.writer
+        let finishing = Task.detached {
+            if await !writer.finish(), writer.frameCount > 0 {
+                lessonLog.error("\(writer.url.lastPathComponent, privacy: .public) did not finish cleanly: \(writer.failure ?? "unknown", privacy: .public); it plays up to its last fragment")
+            }
+        }
+        recording.cameraFinishing.append(finishing)
+        if recording === self.recording { setStatus(status) }
+        return finishing
+    }
+
+    /// Once a second, from `check`: a camera whose writer failed, that never sent a frame, or that stopped sending
+    /// (its cable pulled without macOS saying so) is closed at its last frame.
+    private func checkCamera(_ recording: Recording, at now: CMTime) {
+        guard let track = recording.camera else { return }
+        if let failure = track.writer.failure {
+            closeCamera(recording, because: "its file failed: \(failure)")
+        } else if let last = track.writer.lastFrame {
+            if (now - last).seconds > options.cameraStallLimit {
+                closeCamera(recording, because: "no frame for \(Int(options.cameraStallLimit)) s")
+            }
+        } else if (now - track.openedAt).seconds > options.cameraStartupLimit {
+            closeCamera(recording, because: "no frame in \(Int(options.cameraStartupLimit)) s")
+        }
+    }
+
+    /// A camera was plugged in or out: Ready to teach hears of it, and a lesson recording without a camera picks the
+    /// camera up (a new file, `camera-2.mp4`).
+    private func camerasChanged() {
+        if presenting != .off, recording == nil, !starting { Task { await refreshReadiness() } }
+        guard let recording, recording.camera == nil, !recording.sleeping else { return }
+        startCamera(recording)
     }
 
     // MARK: Picture
@@ -1245,6 +1443,7 @@ final class CompanionLessonModel: ObservableObject {
             if heard.sound != heard.buffer { recording.health.heard(peak: 0, at: seconds(heard.buffer, in: recording)) }
         }
         let changed = recording.health.tick(at: seconds(now, in: recording))
+        checkCamera(recording, at: now)
         // While the microphone sends nothing, the audio track is kept level with the picture in silence.
         let latest = recording.sink.latest ?? recording.hostStart
         if (now - latest).seconds > 1 { recording.writer?.fillSilence(until: now - CMTime(value: 1, timescale: 4)) }
@@ -1294,6 +1493,7 @@ final class CompanionLessonModel: ObservableObject {
         recording.source?.stop()
         recording.source = nil
         recording.sink.use(nil)
+        closeCamera(recording, because: "the Mac is going to sleep")
         recording.log.endFile(at: date(now, in: recording))
         // A warning open when the Mac slept ends then; the check starts afresh on waking.
         var episodes = recording.health.episodes
@@ -1326,6 +1526,7 @@ final class CompanionLessonModel: ObservableObject {
                                              startupLimit: options.startupLimit)
         resumeSegment(recording, at: now)
         startSource(recording)
+        startCamera(recording)
         checkpoint(recording)
     }
 
@@ -1355,6 +1556,7 @@ final class CompanionLessonModel: ObservableObject {
         recording.source?.stop()
         recording.source = nil
         recording.sink.use(nil)
+        closeCamera(recording, because: "End lesson")
         if let id = recording.powerAssertion { IOPMAssertionRelease(id) }
         folder = nil
         lastLesson = recording.folder
@@ -1368,6 +1570,7 @@ final class CompanionLessonModel: ObservableObject {
                 lessonLog.error("\(writer.url.lastPathComponent, privacy: .public) did not finish: \(writer.failure ?? "unknown", privacy: .public)")
             }
         }
+        for finishing in recording.cameraFinishing { await finishing.value }
         let end = date(now, in: recording)
         recording.log.endFile(at: end)
         // Every video file with nothing in it goes, listed or not, and the list keeps only files on disk.
@@ -1375,6 +1578,10 @@ final class CompanionLessonModel: ObservableObject {
         for file in recording.log.record.files
         where !FileManager.default.fileExists(atPath: recording.folder.appendingPathComponent(file.name).path) {
             recording.log.dropFile(file.name)
+        }
+        for file in recording.log.record.camera?.files ?? []
+        where !FileManager.default.fileExists(atPath: recording.folder.appendingPathComponent(file.name).path) {
+            recording.log.dropCameraFile(file.name)
         }
         // A writer can create its file a moment after it starts (seen on CI's virtual Macs), so a file opened just
         // before End may land empty after the sweep above: the folder is swept once more a little later.
@@ -1402,11 +1609,12 @@ final class CompanionLessonModel: ObservableObject {
     /// How long after End the lesson's folder is swept again for empty video files.
     nonisolated static let lateEmptyFileSweep: TimeInterval = 2
 
-    /// Deletes the lesson's video files (`lesson.mp4`, `lesson-N.mp4`) in `folder` that hold no bytes.
+    /// Deletes the lesson's video files (`lesson.mp4`, `lesson-N.mp4`, and the camera's `camera.mp4`, `camera-N.mp4`)
+    /// in `folder` that hold no bytes.
     nonisolated static func removeEmptyVideos(in folder: URL) {
         let files = FileManager.default
         for name in (try? files.contentsOfDirectory(atPath: folder.path)) ?? []
-        where name.hasPrefix("lesson") && name.hasSuffix(".mp4") {
+        where (name.hasPrefix("lesson") || name.hasPrefix("camera")) && name.hasSuffix(".mp4") {
             let url = folder.appendingPathComponent(name)
             guard (try? files.attributesOfItem(atPath: url.path)[.size] as? Int) == 0 else { continue }
             try? files.removeItem(at: url)
@@ -1490,6 +1698,9 @@ struct CompanionLessonSection: View {
                     Text(model.status.micIsFallback ? "\(mic) (not the \(LessonMicrophone.preferredName))" : mic)
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                // EP213: the camera is optional, so no camera is said plainly, never as a warning.
+                Text(model.status.cameraName.map { "Camera: \($0)" } ?? "No camera: recording the presentation and sound")
+                    .font(.caption).foregroundStyle(.secondary)
                 // Its warning (not saving sound) is in the warning row at the top of the window (EP139).
                 Button("End lesson") { model.end() }
             case .needsMicChoice:
@@ -1503,7 +1714,7 @@ struct CompanionLessonSection: View {
                 }
             case .idle, .failed:
                 // Why it failed is in the warning row at the top of the window (EP139).
-                Text("Records the presentation and the \(LessonMicrophone.preferredName) microphone. A Teacher copy is recorded only when you flip to it.")
+                Text("Records the presentation and the \(LessonMicrophone.preferredName) microphone, and the iPhone camera when it is plugged in. A Teacher copy is recorded only when you flip to it.")
                     .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 Button("Start lesson") { model.start() }
             }

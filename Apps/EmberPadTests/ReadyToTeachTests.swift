@@ -3,16 +3,19 @@ import XCTest
 @testable import EmberPad
 
 /// EP189: Ready to teach says, before class, whether the Mac presents and can record, which microphone it has, the
-/// iPad's battery, and which worksheets in the open folder lack a Teacher copy. Synthetic records only.
+/// camera (EP213, optional), the iPad's battery, and which worksheets in the open folder lack a Teacher copy.
+/// Synthetic records only.
 @MainActor
 final class ReadyToTeachTests: XCTestCase {
     private let boya = "BOYA BY-M1"
     private let hour: Int64 = PresentLessonReadiness.bytesPerHour(videoBitRate: 4_000_000, audioBitRate: 192_000)
 
+    private static let iPhone = PresentCameraReadiness(name: "Synthetic iPhone Camera", access: .allowed, centerStage: true)
+
     private func readiness(mic: String? = "BOYA BY-M1", builtIn: Bool = true, access: PresentLessonReadiness.MicAccess = .allowed,
-                           hours: Double? = 20) -> PresentLessonReadiness {
+                           hours: Double? = 20, camera: PresentCameraReadiness? = iPhone) -> PresentLessonReadiness {
         PresentLessonReadiness(preferredMic: mic, hasBuiltInMic: builtIn, micAccess: access,
-                               freeBytes: hours.map { Int64($0 * Double(hour)) }, bytesPerHour: hour)
+                               freeBytes: hours.map { Int64($0 * Double(hour)) }, bytesPerHour: hour, camera: camera)
     }
 
     private func checks(paired: Bool = true, light: PresentController.Light = .connected, macRecords: Bool = true,
@@ -99,6 +102,58 @@ final class ReadyToTeachTests: XCTestCase {
                                                          warning: "The microphone is silent"))
         XCTAssertEqual(silent[.microphone]?.level, .problem)
         XCTAssertEqual(silent[.microphone]?.detail, "The microphone is silent")
+    }
+
+    // MARK: Camera (EP213)
+
+    func testAConnectedIPhoneIsReadyWithCenterStage() {
+        let result = checks(lesson: PresentLessonStatus(state: .idle, readiness: readiness()))
+        XCTAssertEqual(result[.camera], .init(item: .camera, level: .ready,
+                                              detail: "Synthetic iPhone Camera is connected. Center Stage keeps you framed."))
+        let plain = checks(lesson: PresentLessonStatus(state: .idle, readiness: readiness(camera: .init(name: "USB Camera", access: .allowed,
+                                                                                                         centerStage: false))))
+        XCTAssertEqual(plain[.camera]?.detail, "USB Camera is connected.")
+    }
+
+    /// The camera is optional for now: no camera, an unplugged one, camera access off or not asked, an older
+    /// Companion, or a lesson recording without one, each only warns, and none changes the recording check (which
+    /// alone offers Start lesson) or whether the iPad is ready to teach.
+    func testAMissingOrRefusedCameraOnlyWarnsAndNeverBlocksTheLesson() {
+        let withCamera = checks(lesson: PresentLessonStatus(state: .idle, readiness: readiness()))
+        let cases: [(String, PresentLessonStatus)] = [
+            ("none connected", PresentLessonStatus(state: .idle, readiness: readiness(camera: .init(name: nil, access: .allowed, centerStage: false)))),
+            ("access off", PresentLessonStatus(state: .idle, readiness: readiness(camera: .init(name: "iPhone", access: .off, centerStage: true)))),
+            ("not asked", PresentLessonStatus(state: .idle, readiness: readiness(camera: .init(name: "iPhone", access: .notAsked, centerStage: true)))),
+            ("older Companion", PresentLessonStatus(state: .idle, readiness: readiness(camera: nil))),
+        ]
+        for (name, lesson) in cases {
+            let result = checks(lesson: lesson)
+            XCTAssertEqual(result[.camera]?.level, .warning, name)
+            XCTAssertEqual(result[.recording], withCamera[.recording], "\(name): Start lesson is offered as with a camera")
+            XCTAssertEqual(result[.recording]?.level, .ready, name)
+            XCTAssertTrue(ReadyToTeach.isReady(Array(result.values)), "\(name): still ready to teach")
+            XCTAssertTrue(result[.camera]?.detail.contains("without it") == true || name == "older Companion",
+                          "\(name): says the lesson records anyway: \(result[.camera]?.detail ?? "")")
+        }
+        XCTAssertTrue(checks(lesson: cases[0].1)[.camera]?.detail.contains("USB-C cable") == true)
+        XCTAssertTrue(checks(lesson: cases[1].1)[.camera]?.detail.contains("Privacy & Security, Camera") == true)
+    }
+
+    func testWhileRecordingTheCameraRowSaysWhetherItRecords() {
+        let start = Date(timeIntervalSince1970: 100 - 60)
+        let recording = checks(lesson: PresentLessonStatus(state: .recording, startedAt: start, micName: boya, readiness: readiness(),
+                                                           cameraName: "Synthetic iPhone Camera"))
+        XCTAssertEqual(recording[.camera], .init(item: .camera, level: .ready, detail: "Recording Synthetic iPhone Camera."))
+        let unplugged = checks(lesson: PresentLessonStatus(state: .recording, startedAt: start, micName: boya, readiness: readiness()))
+        XCTAssertEqual(unplugged[.camera]?.level, .warning)
+        XCTAssertEqual(unplugged[.camera]?.detail, "Not recording a camera. The lesson records the presentation and sound without it.")
+        XCTAssertEqual(unplugged[.recording]?.level, .ready, "the lesson records on")
+        XCTAssertEqual(unplugged[.microphone]?.level, .ready)
+    }
+
+    func testTheCameraWaitsOnlyUntilTheMacCanRecord() {
+        XCTAssertEqual(checks(paired: false, light: .off, macRecords: false, lesson: nil)[.camera]?.level, .waiting)
+        XCTAssertEqual(checks(macRecords: false, lesson: nil)[.camera]?.level, .waiting)
     }
 
     func testBattery() {
