@@ -4,18 +4,20 @@ import EmberSyncKit
 
 /// Ready to teach (EP189): one screen before class that says whether the iPad is set to teach. It checks the Mac
 /// (paired and presenting), the lesson recording (macOS's microphone permission and the room for recordings), the
-/// microphone (the BOYA plugged into the Mac), the iPad's battery, and the Teacher copies of the open worksheet's
-/// folder. The Mac's part comes from `PresentLessonReadiness`, on the lesson status of the Present on Mac link, so it
-/// is known only while presenting; nothing is checked or sent until the teacher opens this screen.
+/// microphone (the BOYA plugged into the Mac), the camera (EP213: the iPhone wired to the Mac, optional), the iPad's
+/// battery, and the Teacher copies of the open worksheet's folder. The Mac's part comes from `PresentLessonReadiness`,
+/// on the lesson status of the Present on Mac link, so it is known only while presenting; nothing is checked or sent
+/// until the teacher opens this screen.
 enum ReadyToTeach {
     enum Item: String, CaseIterable, Equatable {
-        case mac, recording, microphone, battery, teacherCopies
+        case mac, recording, microphone, camera, battery, teacherCopies
 
         var title: String {
             switch self {
             case .mac: "Mac"
             case .recording: "Lesson recording"
             case .microphone: "Microphone"
+            case .camera: "Camera"
             case .battery: "Battery"
             case .teacherCopies: "Teacher copies"
             }
@@ -26,6 +28,7 @@ enum ReadyToTeach {
             case .mac: "macbook.and.ipad"
             case .recording: "record.circle"
             case .microphone: "mic"
+            case .camera: "video"
             case .battery: "battery.75percent"
             case .teacherCopies: "book.closed"
             }
@@ -83,6 +86,7 @@ enum ReadyToTeach {
             macCheck(paired: paired, light: light),
             recordingCheck(connected: connected, macRecords: macRecords, lesson: lesson, now: now),
             microphoneCheck(connected: connected, macRecords: macRecords, lesson: lesson),
+            cameraCheck(connected: connected, macRecords: macRecords, lesson: lesson),
             batteryCheck(battery),
             teacherCopiesCheck(teacherCopies),
         ]
@@ -167,6 +171,39 @@ enum ReadyToTeach {
             ? Check(item: .microphone, level: .warning, detail:
                 "The \(LessonMicrophone.preferredName) is not connected. Plug its receiver into your Mac, or record with the Mac's built-in microphone.")
             : Check(item: .microphone, level: .problem, detail: "Your Mac has no microphone connected.")
+    }
+
+    /// EP213: the camera is optional for now. It is never a problem and never waits once the Mac can record: a missing,
+    /// unplugged or not-allowed camera only warns, and the lesson records the presentation and the sound without it.
+    /// Nothing here touches the recording check, so Start lesson is offered with or without a camera.
+    static func cameraCheck(connected: Bool, macRecords: Bool, lesson: PresentLessonStatus?) -> Check {
+        guard connected, macRecords, let lesson else {
+            return Check(item: .camera, level: .waiting, detail: "Checked once your Mac can record.")
+        }
+        let without = "The lesson records the presentation and sound without it."
+        if lesson.state == .recording {
+            if let name = lesson.cameraName { return Check(item: .camera, level: .ready, detail: "Recording \(name).") }
+            return Check(item: .camera, level: .warning, detail: "Not recording a camera. \(without)")
+        }
+        guard let camera = lesson.readiness?.camera else {
+            return Check(item: .camera, level: .warning, detail: "Update Ember Companion on your Mac to record your iPhone camera.")
+        }
+        switch camera.access {
+        case .off:
+            return Check(item: .camera, level: .warning, detail:
+                "Camera access is off for Ember Companion. \(without) To record it, turn it on in System Settings, Privacy & Security, Camera.")
+        case .notAsked:
+            return Check(item: .camera, level: .warning, detail:
+                "Ember Companion has not been allowed the camera yet. Allow it on the Mac to record it. \(without)")
+        case .allowed:
+            break
+        }
+        guard let name = camera.name else {
+            return Check(item: .camera, level: .warning, detail:
+                "No iPhone camera is connected. \(without) To record it, plug the iPhone into your Mac with its USB-C cable.")
+        }
+        return Check(item: .camera, level: .ready, detail: camera.centerStage
+            ? "\(name) is connected. Center Stage keeps you framed." : "\(name) is connected.")
     }
 
     static func batteryCheck(_ battery: Battery) -> Check {
@@ -287,7 +324,7 @@ struct ReadyToTeachSheet: View {
                 Button { present.startLesson() } label: { Label("Start Lesson", systemImage: "record.circle") }
                     .disabled(present.pendingLesson != nil)
             } footer: {
-                Text("Your Mac records the presentation and the BOYA microphone. A Teacher copy is recorded only when you flip to it.")
+                Text("Your Mac records the presentation and the BOYA microphone, and your iPhone camera when it is plugged in. A Teacher copy is recorded only when you flip to it.")
             }
         }
     }

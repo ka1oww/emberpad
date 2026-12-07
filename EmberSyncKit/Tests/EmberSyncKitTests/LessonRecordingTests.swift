@@ -58,6 +58,30 @@ struct LessonRecordingTests {
                                        bytesPerHour: 0).hoursOfRoom == 0)
     }
 
+    /// EP213: the camera's readiness and the camera being recorded ride on the lesson status. A status without them (an
+    /// older Companion) decodes as nil, and a connected camera adds its picture to the room an hour takes.
+    @Test func cameraReadinessRoundTripsAndAnOlderStatusHasNone() throws {
+        let hour = PresentLessonReadiness.bytesPerHour(videoBitRate: 4_000_000, audioBitRate: 192_000)
+        #expect(PresentLessonReadiness.bytesPerHour(videoBitRate: 4_000_000, audioBitRate: 192_000, cameraBitRate: 6_000_000)
+                == hour + 2_700_000_000)
+        let camera = PresentCameraReadiness(name: "iPhone Camera", access: .allowed, centerStage: true)
+        let readiness = PresentLessonReadiness(preferredMic: "BOYA BY-M1", hasBuiltInMic: true, micAccess: .allowed,
+                                               freeBytes: hour * 3, bytesPerHour: hour, camera: camera)
+        let idle = PresentLessonStatus(state: .idle, readiness: readiness)
+        #expect(try PresentCodec.decodeReply(PresentCodec.encode(.lesson(idle))) == .lesson(idle))
+        let recording = PresentLessonStatus(state: .recording, startedAt: Date(timeIntervalSince1970: 1_794_700_000),
+                                            micName: "BOYA BY-M1", readiness: readiness, cameraName: "iPhone Camera")
+        #expect(try PresentCodec.decodeReply(PresentCodec.encode(.lesson(recording))) == .lesson(recording))
+
+        let older = PresentLessonStatus(state: .idle, readiness: PresentLessonReadiness(
+            preferredMic: nil, hasBuiltInMic: true, micAccess: .allowed, freeBytes: nil, bytesPerHour: hour))
+        guard case .lesson(let decoded) = try PresentCodec.decodeReply(PresentCodec.encode(.lesson(older))) else {
+            Issue.record("not a lesson reply")
+            return
+        }
+        #expect(decoded.readiness?.camera == nil && decoded.cameraName == nil)
+    }
+
     /// EP208: the upright clip (EP194) is gone. A status from an EP194 Companion, which says it offers clips and is
     /// recording one, still decodes here as a plain recording; and an EP194 iPad's `startClip` is dropped from its
     /// update, the rest of the update kept, so the Mac never starts anything from it and the link stays open.
@@ -443,7 +467,65 @@ struct LessonRecordingTests {
         #expect(LessonMicrophone.choose(from: [other], allowBuiltIn: true) == LessonMicrophone.Choice.none)
     }
 
+    /// EP213: the iPhone wired to the Mac is the camera, whatever else is plugged in or however the Mac lists them; any
+    /// other external camera only when there is no iPhone; none when there is no camera.
+    @Test func theIPhoneIsChosenOverAnyOtherCamera() {
+        let usb = LessonCamera.Candidate(id: "usb", name: "USB Camera", isContinuity: false, supportsCenterStage: false)
+        let iPhone = LessonCamera.Candidate(id: "iphone", name: "Synthetic iPhone Camera", isContinuity: true, supportsCenterStage: true)
+        let namedIPhone = LessonCamera.Candidate(id: "named", name: "iPhone 16 Pro", isContinuity: false, supportsCenterStage: false)
+        #expect(LessonCamera.choose(from: [usb, iPhone]) == iPhone)
+        #expect(LessonCamera.choose(from: [usb, namedIPhone]) == namedIPhone)
+        #expect(LessonCamera.choose(from: [usb]) == usb)
+        #expect(LessonCamera.choose(from: []) == nil)
+        #expect(LessonFolder.cameraName(segment: 1) == "camera.mp4" && LessonFolder.cameraName(segment: 3) == "camera-3.mp4")
+    }
+
     // MARK: lesson.json
+
+    /// EP213: the camera is listed in `lesson.json` beside the lesson's files, each camera file from its first frame on
+    /// the lesson's clock; its key is absent when no camera frame was saved, and a lesson left recording closes it too.
+    @Test func theCameraIsListedOnTheLessonsClockAndAbsentWithout() throws {
+        let start = try #require(LessonRecord.date("2026-12-07T01:30:00Z"))
+        let camera = LessonRecord.Camera(name: "Synthetic iPhone Camera", centerStage: true, codec: "h264", width: 1_920,
+                                         height: 1_080, frameRate: 30)
+        var log = Self.log(start: start)
+        log.startFile(LessonFolder.videoName(segment: 1), at: start)
+        log.startCameraFile(LessonFolder.cameraName(segment: 1), at: start.addingTimeInterval(1.234), camera: camera)
+        // The cable was pulled 20 minutes in: the camera's file ends at its last frame, the lesson goes on.
+        log.endCameraFile(at: start.addingTimeInterval(1_200.5))
+        log.startCameraFile(LessonFolder.cameraName(segment: 2), at: start.addingTimeInterval(1_500), camera: camera)
+        log.finish(at: start.addingTimeInterval(3_600))
+
+        let data = try LessonRecord.encode(log.record)
+        let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let recorded = try #require(json["camera"] as? [String: Any])
+        #expect(Set(recorded.keys) == ["name", "centerStage", "codec", "width", "height", "frameRate", "files"])
+        #expect(recorded["name"] as? String == "Synthetic iPhone Camera" && recorded["centerStage"] as? Bool == true)
+        #expect(recorded["width"] as? Int == 1_920 && recorded["height"] as? Int == 1_080 && recorded["frameRate"] as? Int == 30)
+        let files = try #require(recorded["files"] as? [[String: Any]])
+        #expect(files.map { $0["name"] as? String } == ["camera.mp4", "camera-2.mp4"])
+        #expect(files[0]["startOffset"] as? Double == 1.234 && files[0]["endOffset"] as? Double == 1_200.5)
+        #expect(files[0]["startedAt"] as? String == "2026-12-07T01:30:01.234Z")
+        #expect(files[1]["startOffset"] as? Double == 1_500 && files[1]["endOffset"] as? Double == 3_600, "End closes it")
+        #expect(try LessonRecord.decode(data) == log.record)
+
+        // No camera frame saved: no camera key at all, as before EP213.
+        var without = Self.log(start: start)
+        without.startFile(LessonFolder.videoName(segment: 1), at: start)
+        without.startCameraFile(LessonFolder.cameraName(segment: 1), at: start, camera: camera)
+        without.dropCameraFile(LessonFolder.cameraName(segment: 1))
+        without.finish(at: start.addingTimeInterval(60))
+        let plain = try #require(JSONSerialization.jsonObject(with: LessonRecord.encode(without.record)) as? [String: Any])
+        #expect(plain["camera"] == nil && without.record.camera == nil)
+
+        // A lesson left recording: its open camera file closes as interrupted, with the lesson.
+        var open = Self.log(start: start)
+        open.startFile(LessonFolder.videoName(segment: 1), at: start)
+        open.startCameraFile(LessonFolder.cameraName(segment: 1), at: start.addingTimeInterval(2), camera: camera)
+        var record = open.record
+        record.close(at: start.addingTimeInterval(40), status: .interrupted)
+        #expect(record.camera?.files[0].interrupted == true && record.camera?.files[0].endOffset == 40)
+    }
 
     @Test func theLessonRecordMatchesTheDocumentedContract() throws {
         let zone = try #require(TimeZone(identifier: "Asia/Singapore"))
