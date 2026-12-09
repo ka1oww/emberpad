@@ -142,6 +142,20 @@ final class WholeStrokeEraseStroke {
     private(set) var last: CGPoint?
     var lifted = false
     var retry: DispatchWorkItem?
+    /// EP193: whether this stroke has taken strokes off `strokes` that the page has not been given yet, and where
+    /// they were, in page points.
+    var unsent = false
+    private(set) var unsentBounds = CGRect.null
+    /// EP193: the drawing the page was last given, until PencilKit has drawn it: when, and the tiles under the strokes
+    /// it took off, with their seeds then. And the check that gives the page what is unsent once it has.
+    var given: (at: CFTimeInterval, tiles: [ObjectIdentifier: UInt64])?
+    var sendCheck: DispatchWorkItem?
+
+    /// What is unsent goes to the page now: returns where it was, and forgets it.
+    func takeUnsent() -> CGRect {
+        defer { unsent = false; unsentBounds = .null }
+        return unsentBounds
+    }
 
     init(page: Int, canvas: PKCanvasView, radius: CGFloat, highlighterOnly: Bool) {
         self.page = page
@@ -181,6 +195,7 @@ final class WholeStrokeEraseStroke {
                 }
                 let ink = entry.ink ?? WholeStrokeErase.Ink(entry.stroke)
                 if ink.isTouched(from: start, to: point, radius: radius) {
+                    unsentBounds = unsentBounds.union(entry.bounds)
                     entries.remove(at: index)
                     removed = true
                 } else {

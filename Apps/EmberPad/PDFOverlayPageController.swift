@@ -70,6 +70,8 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     let wholeStrokeEraserClaim = LaserPointerRecognizer()
     /// The whole-stroke eraser stroke in progress, if any. Internal for tests.
     private(set) var wholeStrokeErase: WholeStrokeEraseStroke?
+    /// How many drawings whole-stroke erases have given the pages (EP193). Internal for tests.
+    private(set) var wholeStrokeEraseDrawingCount = 0
     /// The page ink space of the eraser stroke in progress, fixed at pen-down.
     private weak var eraserStrokeSpace: UIView?
     /// EP120: a confirmed Clear Page waiting for PencilKit to commit a stroke it still holds. Internal for tests.
@@ -2087,7 +2089,42 @@ extension PDFOverlayPageController {
             }
             return
         }
-        guard erase.sweepWaiting() else { return }
+        if erase.sweepWaiting() { erase.unsent = true }
+        sendWholeStrokeErase(erase)
+    }
+
+    /// EP193: the longest the page waits for PencilKit to draw an erase before it is given the next one.
+    static let wholeStrokeEraseRenderPatience: CFTimeInterval = 0.5
+
+    /// Gives the page what the erase has taken off it since it was last given a drawing. EP193: PencilKit redraws
+    /// every tile that holds ink for each drawing it is given, however little changed, and a sweep finds a stroke to
+    /// take on almost every sample: on an A3 page full of ink the iPad was given a drawing a frame and drew them one
+    /// after another, so the ink went slowly, stroke by stroke, behind the Pencil. Now the page has one erase drawing
+    /// to draw at a time: what the sweep takes until the tiles under the last one's strokes have been redrawn waits,
+    /// and goes in one drawing then (checked each frame), or after `wholeStrokeEraseRenderPatience` at most. `now`
+    /// (the lift, the end of the erase) gives it at once.
+    private func sendWholeStrokeErase(_ erase: WholeStrokeEraseStroke, now: Bool = false) {
+        guard erase.unsent else { return }
+        let pageView = erase.canvas?.superview as? PageInkView
+        if !now, let given = erase.given, CACurrentMediaTime() - given.at < Self.wholeStrokeEraseRenderPatience,
+           pageView?.hasRedrawn(given.tiles) == false {
+            if erase.sendCheck == nil {
+                let work = DispatchWorkItem { [weak self, weak erase] in
+                    MainActor.assumeIsolated {
+                        guard let self, let erase else { return }
+                        erase.sendCheck = nil
+                        self.applyWholeStrokeErase(erase)
+                    }
+                }
+                erase.sendCheck = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0 / 60, execute: work)
+            }
+            return
+        }
+        erase.sendCheck?.cancel()
+        erase.sendCheck = nil
+        let reach = erase.takeUnsent()
+        erase.given = (CACurrentMediaTime(), pageView?.tileSeeds(over: reach) ?? [:])
         setWholeStrokeErasedDrawing(PKDrawing(strokes: erase.strokes), page: erase.page)
     }
 
@@ -2098,6 +2135,7 @@ extension PDFOverlayPageController {
             canvas.drawing = drawing
             isReplacingStroke = false
         }
+        wholeStrokeEraseDrawingCount += 1
         session.update(drawing, page: page)
     }
 
@@ -2110,6 +2148,11 @@ extension PDFOverlayPageController {
         func attempt() {
             guard wholeStrokeErase === erase else { return }
             applyWholeStrokeErase(erase)
+            // EP193: the lift gives the page what the sweep took while it was drawing, without waiting for the draw.
+            if erase.waiting.isEmpty, let canvas = erase.canvas, canvases[erase.page] === canvas, inkFlights.isEmpty,
+               !isReplacingStroke {
+                sendWholeStrokeErase(erase, now: true)
+            }
             if erase.waiting.isEmpty || Date() >= deadline || erase.canvas == nil {
                 finishWholeStrokeErase()
                 tools.eraserLifted()
@@ -2126,8 +2169,19 @@ extension PDFOverlayPageController {
     /// A path still waiting for PencilKit is dropped: the tool changed, the page left or the editor is closing.
     func finishWholeStrokeErase() {
         guard let erase = wholeStrokeErase else { return }
+        // EP193: what the erase took and the page has not been given yet goes now, so the page saves all of it.
+        if erase.unsent {
+            if let canvas = erase.canvas, canvases[erase.page] === canvas, inkFlights.isEmpty, !isReplacingStroke {
+                sendWholeStrokeErase(erase, now: true)
+            } else {
+                _ = erase.takeUnsent()
+                session.update(PKDrawing(strokes: erase.strokes), page: erase.page)
+            }
+        }
         wholeStrokeErase = nil
         erase.retry?.cancel()
+        erase.sendCheck?.cancel()
+        erase.sendCheck = nil
         guard let before = erase.before, let canvas = erase.canvas, erase.strokes.count < before.strokes.count,
               let undoManager = inkSelection.undoManagerOverride ?? canvas.undoManager else { return }
         let after = PKDrawing(strokes: erase.strokes)

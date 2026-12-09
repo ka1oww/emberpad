@@ -189,6 +189,65 @@ final class WholeStrokeEraseTests: XCTestCase {
         XCTAssertEqual(canvas.undoManager?.undoActionName, "Erase")
     }
 
+    /// EP193: PencilKit redraws every tile holding ink for each drawing the page is given, and a sweep finds a stroke
+    /// to take on almost every sample. Given one drawing a sample, a page full of ink on the iPad drew them one after
+    /// another and the ink went slowly behind the Pencil. The page now has one erase drawing to draw at a time: what
+    /// the sweep takes meanwhile goes in the next, and the page still ends with every touched stroke gone, saved, and
+    /// one undo step.
+    func testASweepGivesThePageOneDrawingAtATime() throws {
+        let tools = makeTools()
+        let session = try makeSession()
+        let controller = try host(session, tools: tools)
+        let canvas = try XCTUnwrap(controller.canvases[0])
+        let window = try XCTUnwrap(canvas.window)
+        // A page full of ink below, and 40 lines 8 pt apart that the sweep crosses, one or so a sample.
+        let filler = (0..<200).map { n -> PKStroke in
+            let x = 60 + CGFloat(n % 20) * 24, y = 380 + CGFloat(n / 20) * 20
+            return Self.line(from: CGPoint(x: x, y: y), to: CGPoint(x: x + 16, y: y + 10), width: 1.5)
+        }
+        let lines = (0..<40).map { Self.line(from: CGPoint(x: 100 + CGFloat($0) * 8, y: 100), to: CGPoint(x: 100 + CGFloat($0) * 8, y: 300), width: 1) }
+        canvas.drawing = PKDrawing(strokes: filler + lines)
+        controller.canvasViewDrawingDidChange(canvas)
+        PencilStroke.turn(1)
+        tools.select(.eraser)
+        tools.selectEraserSize(0)
+        PencilStroke.turn(0.3)
+
+        // The sweep's samples come in bursts of five, as an iPad's do while PencilKit is still drawing a page full of
+        // ink: straight to the eraser, with no turn of the run loop between them, so PencilKit cannot have reported
+        // the last drawing drawn.
+        let given = controller.wholeStrokeEraseDrawingCount
+        let space = canvas.pageSpace
+        var stroke = PencilStroke(window: window, view: canvas, recognizers: [controller.eraserTouch])
+        stroke.down(at: space.convert(CGPoint(x: 90, y: 200), to: nil))
+        var perBurst: [Int] = []
+        for burst in 0..<9 {
+            let start = controller.wholeStrokeEraseDrawingCount
+            for step in 1...5 {
+                let point = space.convert(CGPoint(x: 90 + CGFloat(burst * 5 + step) * 8, y: 200), to: controller.pdfView)
+                controller.eraserTouchEvent(.moved([LiveInkSample(location: point)], predicted: []))
+            }
+            perBurst.append(controller.wholeStrokeEraseDrawingCount - start)
+            PencilStroke.turn(1.0 / 60)
+        }
+        let duringSweep = controller.wholeStrokeEraseDrawingCount - given
+        stroke.lift()
+        let deadline = Date().addingTimeInterval(2)
+        while controller.wholeStrokeErase != nil, Date() < deadline { PencilStroke.turn(0.02) }
+        print("EP193 sweep: drawings given per burst \(perBurst), \(controller.wholeStrokeEraseDrawingCount - given) in all")
+
+        XCTAssertNil(controller.wholeStrokeErase)
+        XCTAssertEqual(perBurst.filter { $0 > 1 }, [], "never a second drawing before PencilKit has drawn the last")
+        XCTAssertGreaterThanOrEqual(duringSweep, 1, "the erase shows during the sweep, not only on the lift")
+        XCTAssertEqual(canvas.drawing.strokes.count, filler.count, "every line the sweep crossed went, and the ink below stayed")
+        XCTAssertEqual(session.drawing(on: 0).dataRepresentation(), canvas.drawing.dataRepresentation(), "the page saves what is shown")
+        XCTAssertEqual(canvas.undoManager?.undoActionName, "Erase", "one undo step")
+        canvas.undoManager?.undo()
+        XCTAssertEqual(canvas.drawing.strokes.count, filler.count + lines.count, "undo brings every erased line back")
+        canvas.undoManager?.redo()
+        XCTAssertEqual(canvas.drawing.strokes.count, filler.count, "redo erases them again")
+    }
+
     /// "Erase highlighter only" with the sized whole-stroke eraser: the highlight under the circle goes, the pen ink
     /// under it stays, and the canvas holds the whole page.
     func testHighlighterOnlyKeepsThePenInk() throws {

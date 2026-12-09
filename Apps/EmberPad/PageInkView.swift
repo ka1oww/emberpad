@@ -1431,6 +1431,19 @@ final class PageInkView: UIView {
         CATransaction.commit()
     }
 
+    /// EP193: the page's tiles over `rect` (page points), with their surfaces' seeds now.
+    func tileSeeds(over rect: CGRect) -> [ObjectIdentifier: UInt64] {
+        Dictionary(tileLayers().filter { $0.frame.intersects(rect) }.map { (ObjectIdentifier($0.layer), $0.seed) },
+                   uniquingKeysWith: { a, _ in a })
+    }
+
+    /// EP193: whether every tile in `seeds` has been redrawn (or emptied) since.
+    func hasRedrawn(_ seeds: [ObjectIdentifier: UInt64]) -> Bool {
+        guard !seeds.isEmpty else { return true }
+        let now = tileSeeds()
+        return seeds.allSatisfy { tile, seed in now[tile] != seed }
+    }
+
     private func tileSeeds() -> [ObjectIdentifier: UInt64] {
         Dictionary(tileLayers().map { (ObjectIdentifier($0.layer), $0.seed) }, uniquingKeysWith: { a, _ in a })
     }
