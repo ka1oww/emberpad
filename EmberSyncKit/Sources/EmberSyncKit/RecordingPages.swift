@@ -73,8 +73,8 @@ public enum RecordingColumn {
     /// written there, so a column starting at the crop's edge would begin off the paper wherever the picture starts at
     /// it (an 1180 by 732 view puts the picture at x 90 and the A3 paper at x 137). Nil takes the crop and the picture only.
     ///
-    /// EP214: `placement`, where the teacher has moved the column to on this iPad, puts it there instead, kept inside the
-    /// same area and no larger than it would be (`placed`). Nil leaves it where it starts.
+    /// EP214: `placement`, where the teacher has moved the column to on this iPad, puts it there instead, the same size
+    /// and kept inside the same area (`placed`). Nil leaves it where it starts.
     public static func recordedColumn(viewSize: CGSize, paper: ClosedRange<CGFloat>? = nil,
                                       placement: RecordingColumnPlacement? = nil) -> CGRect? {
         guard let area = area(viewSize: viewSize, paper: paper) else { return nil }
@@ -82,7 +82,7 @@ public enum RecordingColumn {
         let height = min(maxHeight, area.height)
         let column = CGRect(x: area.minX, y: area.midY - height / 2, width: width, height: height)
         guard let placement else { return column }
-        return placed(placement, largest: column, in: area)
+        return placed(placement, column: column, in: area)
     }
 
     /// The column on the iPad, in the worksheet view's points (origin top left): what the guide marks.
@@ -105,26 +105,21 @@ public enum RecordingColumn {
         return area
     }
 
-    /// EP214: the smallest a moved column may be made, as a share of the column it starts as.
-    public static let smallestPlacedScale: CGFloat = 0.3
-
-    /// EP214: the column `placement` puts in `area`: the shape of `largest`, the column as it starts, as wide as
-    /// `placement` asks but no wider than `largest` nor narrower than `smallestPlacedScale` of it, centred where it asks
-    /// and then moved the least that puts it all inside `area`. The talk-over tool fits all the ink of the video, so
-    /// writing anywhere in the page crop that fits in a column this size still shows at full size.
-    public static func placed(_ placement: RecordingColumnPlacement, largest: CGRect, in area: CGRect) -> CGRect {
-        guard largest.width > 0, largest.height > 0 else { return largest }
-        let scale = min(max(placement.width / largest.width, smallestPlacedScale), 1)
-        let size = CGSize(width: largest.width * scale, height: largest.height * scale)
+    /// EP214: the column `column`, as it starts, moved to where `placement` puts its centre, and then moved the least
+    /// that puts it all inside `area`. It is never made smaller or larger: it is the TikTok outline's size wherever it
+    /// goes. The talk-over tool fits all the ink of the video, so writing anywhere in the page crop that fits in it
+    /// still shows at full size.
+    public static func placed(_ placement: RecordingColumnPlacement, column: CGRect, in area: CGRect) -> CGRect {
+        let size = column.size
         let x = min(max(placement.centre.x - size.width / 2, area.minX), area.maxX - size.width)
         let y = min(max(placement.centre.y - size.height / 2, area.minY), area.maxY - size.height)
         return CGRect(origin: CGPoint(x: x, y: y), size: size)
     }
 
-    /// EP214: the placement of a column `column` in the worksheet view's points: its centre and width in recorded pixels.
+    /// EP214: the placement of a column `column` in the worksheet view's points: its centre in recorded pixels.
     public static func placement(ofViewColumn column: CGRect, viewSize: CGSize) -> RecordingColumnPlacement {
         let recorded = toRecorded(column, viewSize: viewSize)
-        return RecordingColumnPlacement(centre: CGPoint(x: recorded.midX, y: recorded.midY), width: recorded.width)
+        return RecordingColumnPlacement(centre: CGPoint(x: recorded.midX, y: recorded.midY))
     }
 
     /// A page's left and right edges in a worksheet view `viewWidth` points wide, the page `pageWidth` points wide
@@ -168,15 +163,13 @@ public enum RecordingColumn {
     }
 }
 
-/// EP214: where the teacher has moved the recording column on this iPad, and how wide they have made it, in the lesson
-/// recording's pixels, so it stays in the same place in the recording whatever the worksheet's zoom or scroll. Its
-/// height follows its width, as the column's shape never changes.
+/// EP214: where the teacher has moved the recording column on this iPad: its centre, in the lesson recording's pixels,
+/// so it stays in the same place in the recording whatever the worksheet's zoom or scroll. Only its place is kept: the
+/// column is always its own size, and a size kept by an earlier build is read past.
 public struct RecordingColumnPlacement: Codable, Equatable, Sendable {
     public var centre: CGPoint
-    public var width: CGFloat
 
-    public init(centre: CGPoint, width: CGFloat) {
+    public init(centre: CGPoint) {
         self.centre = centre
-        self.width = width
     }
 }

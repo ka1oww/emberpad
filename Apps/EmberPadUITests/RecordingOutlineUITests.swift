@@ -45,33 +45,23 @@ final class RecordingOutlineUITests: XCTestCase {
         screenshot("TikTok outline off")
     }
 
-    /// EP214: a finger drags the box by its grip and sizes it by its corner, instead of the page being zoomed and
-    /// scrolled into it; it stays where it was left across a relaunch, and a double tap on the grip puts it back.
-    func testTheBoxIsMovedAndSizedByAFingerAndKeptAcrossALaunch() {
+    /// EP214: a finger drags the box by its grip, instead of the page being zoomed and scrolled into it. It only moves,
+    /// at its own size; it stays where it was left across a relaunch, and a double tap on the grip puts it back.
+    func testTheBoxIsMovedByAFingerAndKeptAcrossALaunch() {
         openWorksheet()
         setOutline()
         XCTAssertTrue(guide.waitForExistence(timeout: 10))
         let grip = app.descendants(matching: .any)["RecordingColumnGuide.Move"].firstMatch
-        let corner = app.descendants(matching: .any)["RecordingColumnGuide.Resize"].firstMatch
         XCTAssertTrue(grip.waitForExistence(timeout: 10), "the box has a grip")
-        XCTAssertTrue(corner.exists, "and a corner")
-        let startGrip = grip.frame, startCorner = corner.frame
+        XCTAssertFalse(app.descendants(matching: .any)["RecordingColumnGuide.Resize"].exists, "and nothing that sizes it")
+        let start = grip.frame
 
-        // Made smaller by its corner: the corner comes in, the grip (the top edge's middle) with it.
-        drag(corner, by: CGVector(dx: -150, dy: -150))
-        let smallerCorner = corner.frame
-        XCTAssertLessThan(smallerCorner.midX, startCorner.midX - 60, "smaller")
-        XCTAssertLessThan(smallerCorner.midY, startCorner.midY - 60)
-        XCTAssertLessThan(grip.frame.midX, startGrip.midX - 30, "from the same top left")
-
-        // Moved by its grip, right and up.
-        let before = grip.frame
-        drag(grip, by: CGVector(dx: 160, dy: -30))
-        XCTAssertEqual(grip.frame.midX, before.midX + 160, accuracy: 4, "moved right")
-        XCTAssertEqual(grip.frame.midY, before.midY - 30, accuracy: 4, "and up")
-        XCTAssertEqual(corner.frame.midX, smallerCorner.midX + 160, accuracy: 4, "the whole box with it")
+        // Moved by its grip, right and down: as far as the finger went, less the few points a drag takes to start.
+        drag(grip, by: CGVector(dx: 160, dy: 30))
+        XCTAssertEqual(grip.frame.midX - start.midX, 160, accuracy: 25, "moved right")
+        XCTAssertGreaterThan(grip.frame.midY, start.midY + 15, "and down")
         XCTAssertTrue(app.otherElements["Tools"].exists, "the worksheet is still open")
-        screenshot("TikTok outline moved and made smaller")
+        screenshot("TikTok outline moved")
         let moved = grip.frame
 
         // A later launch finds it where it was left.
@@ -85,10 +75,9 @@ final class RecordingOutlineUITests: XCTestCase {
 
         // A double tap on the grip puts it back.
         grip.doubleTap()
-        let back = NSPredicate { _, _ in abs(grip.frame.midX - startGrip.midX) < 2 && abs(grip.frame.midY - startGrip.midY) < 2 }
+        let back = NSPredicate { _, _ in abs(grip.frame.midX - start.midX) < 2 && abs(grip.frame.midY - start.midY) < 2 }
         expectation(for: back, evaluatedWith: nil)
         waitForExpectations(timeout: 10)
-        XCTAssertEqual(corner.frame.midX, startCorner.midX, accuracy: 2, "at its first size")
     }
 
     /// A finger presses on `element` and drags it by `offset` points.

@@ -387,7 +387,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         ])
         recordingColumnGuide = guide
         guide.paper = recordingColumnPaper()
-        // EP214: where the box was left on this iPad, and where a drag on its handles leaves it.
+        // EP214: where the box was left on this iPad, and where a drag on its grip leaves it.
         guide.placement = recordingOutline.placement
         guide.onPlace = { [weak self] placement in self?.recordingOutline.placement = placement }
         return guide

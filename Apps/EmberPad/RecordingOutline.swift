@@ -13,9 +13,9 @@ import SwiftUI
 /// worksheet and launch, until it is switched off. Recording Pages, and a Teach (Recording) page in view, show the
 /// column whether it is on or off.
 ///
-/// EP214: the box is moved and made smaller on the iPad by its handles (`RecordingColumnGuide`), and `placement` keeps
-/// where it was left on this iPad, for every worksheet and launch, until a double tap on its grip puts it back. It is
-/// the same box wherever the column shows, Recording Pages and Teach (Recording) pages included.
+/// EP214: the box is moved on the iPad by its grip (`RecordingColumnGuide`), never made smaller or larger, and
+/// `placement` keeps where it was left on this iPad, for every worksheet and launch, until a double tap on its grip
+/// puts it back. It is the same box wherever the column shows, Recording Pages and Teach (Recording) pages included.
 @MainActor
 @Observable
 final class RecordingOutlineSetting {
@@ -41,7 +41,7 @@ final class RecordingOutlineSetting {
     /// EP214: where the box was moved to on this iPad, kept as data under `placementKey`.
     static let placementKey = "recordingOutline.placement.v1"
 
-    /// EP214: where the teacher has moved the box and how wide they have made it; nil where it starts. Posts `didChange`.
+    /// EP214: where the teacher has moved the box; nil where it starts. Posts `didChange`.
     var placement: RecordingColumnPlacement? {
         didSet {
             guard placement != oldValue else { return }
