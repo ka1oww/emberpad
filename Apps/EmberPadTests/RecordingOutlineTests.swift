@@ -49,7 +49,10 @@ final class RecordingOutlineTests: XCTestCase {
         let guide = try XCTUnwrap(controller.recordingColumnGuide)
         XCTAssertFalse(guide.isHidden)
         XCTAssertEqual(guide.frame, controller.pdfView.frame, "it covers the worksheet view, which the recording frames")
-        XCTAssertFalse(guide.isUserInteractionEnabled, "the Pencil and fingers reach the page through it")
+        // EP214: only its two handles take a touch; everywhere else, the column itself included, the Pencil and fingers
+        // reach the page through it.
+        XCTAssertNil(guide.hitTest(guide.convert(CGPoint(x: (guide.column?.midX ?? 0), y: (guide.column?.midY ?? 0)), to: guide),
+                                   with: nil), "the Pencil and fingers reach the page through it")
         XCTAssertFalse(guide.isDescendant(of: controller.pdfView), "never drawn on a page")
         XCTAssertEqual(controller.view.subviews.firstIndex(of: guide), controller.view.subviews.firstIndex(of: controller.pdfView).map { $0 + 1 },
                        "just above the pages")
@@ -198,6 +201,116 @@ final class RecordingOutlineTests: XCTestCase {
             let ipad = try snapshot(window)
             try ipad.pngData()?.write(to: URL(fileURLWithPath: dir).appendingPathComponent("ipad-outline-on.png"))
         }
+        try await library.close(id)
+    }
+
+    /// EP214: the box is moved by its grip, by a finger, so the writing goes where it is instead of the page being
+    /// zoomed and scrolled into it. It only moves: it has no handle to size it and is always the TikTok outline's own
+    /// size. Moving it draws nothing, selects nothing and scrolls nothing; the Pencil still reaches the page inside it;
+    /// it stays on the paper and in the page crop; and it is kept on this iPad, for every worksheet, until a double tap
+    /// on the grip puts it back.
+    func testTheBoxMovesByItsGripAtItsOwnSizeAndIsKeptOnThisIPad() async throws {
+        let (library, id) = try await makeWorksheetLibrary()
+        let session = try await library.open(id)
+        let outline = RecordingOutlineSetting(defaults: defaults)
+        XCTAssertNil(outline.placement, "where it always was until it is moved")
+        outline.isOn = true
+        let controller = PDFOverlayPageController(session: session, student: StudentDisplayModel(),
+                                                  tools: ToolState(defaults: defaults), recordingOutline: outline)
+        _ = try host(controller)
+        let guide = try XCTUnwrap(controller.recordingColumnGuide)
+        let start = try XCTUnwrap(guide.column)
+        let ink = session.drawings[0]?.dataRepresentation()
+        let scroll = try XCTUnwrap(Self.views(in: controller.pdfView).compactMap { $0 as? UIScrollView }.first)
+        let offset = scroll.contentOffset, zoom = controller.pdfView.scaleFactor
+
+        // The grip is there, outside the column, and a finger on it reaches it and not the page. Nothing sizes the box.
+        let grip = guide.moveHandle
+        XCTAssertFalse(grip.isHidden)
+        XCTAssertEqual(grip.accessibilityIdentifier, RecordingColumnGuide.moveIdentifier)
+        XCTAssertEqual(guide.subviews, [grip], "the grip is its one handle")
+        XCTAssertTrue(controller.view.hitTest(controller.view.convert(grip.center, from: guide), with: nil)?.isDescendant(of: grip) == true)
+        XCTAssertFalse(start.insetBy(dx: 8, dy: 8).intersects(grip.frame), "the grip is not over the writing")
+        XCTAssertEqual(grip.frame.minX, start.minX, accuracy: 0.5, "at the top left, clear of the tool palette in the middle")
+        XCTAssertLessThanOrEqual(grip.frame.maxY, start.minY)
+        for corner in [CGPoint(x: start.maxX - 4, y: start.maxY - 4), CGPoint(x: start.maxX + 16, y: start.maxY + 16)] {
+            XCTAssertNil(guide.hitTest(corner, with: nil), "no corner to size it at \(corner)")
+        }
+        let inside = controller.view.hitTest(controller.view.convert(CGPoint(x: start.midX, y: start.midY), from: guide), with: nil)
+        XCTAssertTrue(inside?.isDescendant(of: controller.pdfView) == true, "the Pencil writes inside the column")
+
+        // Moved by the grip: the same size, where the finger took it.
+        guide.move(.began, by: .zero)
+        guide.move(.changed, by: CGPoint(x: 150, y: 40))
+        guide.move(.ended, by: CGPoint(x: 150, y: 40))
+        let moved = try XCTUnwrap(guide.column)
+        XCTAssertEqual(moved.minX, start.minX + 150, accuracy: 0.5)
+        XCTAssertEqual(moved.minY, start.minY + 40, accuracy: 0.5)
+        XCTAssertEqual(moved.width, start.width, accuracy: 0.001, "the TikTok outline's own size")
+        XCTAssertEqual(moved.height, start.height, accuracy: 0.001)
+        XCTAssertEqual(controller.recordingViewColumn, moved, "Teach (Recording) places its question where the box is")
+
+        // Nothing on the page changed and the page did not move.
+        XCTAssertEqual(session.drawings[0]?.dataRepresentation(), ink, "no ink drawn")
+        XCTAssertNil(controller.inkSelection.selection, "nothing selected")
+        XCTAssertEqual(scroll.contentOffset, offset, "not scrolled")
+        XCTAssertEqual(controller.pdfView.scaleFactor, zoom, "not zoomed")
+
+        // Pulled far past the edge, it stops on the paper and in the crop, still its own size.
+        guide.move(.began, by: .zero)
+        guide.move(.ended, by: CGPoint(x: 5_000, y: 5_000))
+        let pinned = try XCTUnwrap(guide.column)
+        let area = try XCTUnwrap(RecordingColumn.area(viewSize: viewSize, paper: guide.paper))
+        XCTAssertTrue(RecordingColumn.toView(area, viewSize: viewSize).insetBy(dx: -0.5, dy: -0.5).contains(pinned))
+        XCTAssertEqual(pinned.size.width, start.size.width, accuracy: 0.001)
+        guide.move(.began, by: .zero)
+        guide.move(.ended, by: CGPoint(x: -120, y: -60))
+        let kept = try XCTUnwrap(guide.column)
+
+        // Kept on this iPad: a later launch, and any other worksheet open now, find it where it was left.
+        let placement = try XCTUnwrap(outline.placement)
+        XCTAssertEqual(RecordingOutlineSetting(defaults: defaults).placement, placement, "a later launch finds it there")
+        let other = PDFOverlayPageController(session: session, student: StudentDisplayModel(),
+                                             tools: ToolState(defaults: defaults), recordingOutline: outline)
+        other.loadViewIfNeeded()
+        XCTAssertEqual(other.recordingColumnGuide?.placement, placement, "every open worksheet follows it")
+
+        // A double tap on the grip puts it back where it always was.
+        guide.resetPlacement()
+        controller.view.layoutIfNeeded()
+        XCTAssertNil(outline.placement)
+        XCTAssertNil(RecordingOutlineSetting(defaults: defaults).placement)
+        XCTAssertEqual(guide.column, start)
+        XCTAssertNotEqual(kept, start)
+        XCTAssertEqual(grip.gestureRecognizers?.contains { ($0 as? UITapGestureRecognizer)?.numberOfTapsRequired == 2 }, true)
+        try await library.close(id)
+    }
+
+    /// EP214: the build first put on the iPad kept a size with the box's place. The box keeps that place and is still
+    /// its own size: an old size never makes it smaller.
+    func testASizeKeptByAnEarlierBuildNeverShrinksTheBox() async throws {
+        let (library, id) = try await makeWorksheetLibrary()
+        let session = try await library.open(id)
+        let fresh = RecordingOutlineSetting(defaults: defaults)
+        fresh.isOn = true
+        let plain = PDFOverlayPageController(session: session, student: StudentDisplayModel(),
+                                             tools: ToolState(defaults: defaults), recordingOutline: fresh)
+        _ = try host(plain)
+        let start = try XCTUnwrap(plain.recordingColumnGuide?.column)
+        let recordedStart = RecordingColumn.toRecorded(start, viewSize: viewSize)
+        hostWindow?.isHidden = true
+
+        let centre = CGPoint(x: recordedStart.midX + 200, y: recordedStart.midY - 20)
+        defaults.set(Data(#"{"centre":[\#(centre.x),\#(centre.y)],"width":300}"#.utf8), forKey: RecordingOutlineSetting.placementKey)
+        let outline = RecordingOutlineSetting(defaults: defaults)
+        XCTAssertEqual(outline.placement, RecordingColumnPlacement(centre: centre), "its place is read")
+        let controller = PDFOverlayPageController(session: session, student: StudentDisplayModel(),
+                                                  tools: ToolState(defaults: defaults), recordingOutline: outline)
+        _ = try host(controller)
+        let column = try XCTUnwrap(controller.recordingColumnGuide?.column)
+        XCTAssertEqual(column.width, start.width, accuracy: 0.001, "its own size, not the size kept before")
+        XCTAssertEqual(column.height, start.height, accuracy: 0.001)
+        XCTAssertEqual(column.midX, start.midX + 200 * viewSize.height / RecordingColumn.recordedFrame.height, accuracy: 0.5)
         try await library.close(id)
     }
 

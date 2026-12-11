@@ -45,6 +45,48 @@ final class RecordingOutlineUITests: XCTestCase {
         screenshot("TikTok outline off")
     }
 
+    /// EP214: a finger drags the box by its grip, instead of the page being zoomed and scrolled into it. It only moves,
+    /// at its own size; it stays where it was left across a relaunch, and a double tap on the grip puts it back.
+    func testTheBoxIsMovedByAFingerAndKeptAcrossALaunch() {
+        openWorksheet()
+        setOutline()
+        XCTAssertTrue(guide.waitForExistence(timeout: 10))
+        let grip = app.descendants(matching: .any)["RecordingColumnGuide.Move"].firstMatch
+        XCTAssertTrue(grip.waitForExistence(timeout: 10), "the box has a grip")
+        XCTAssertFalse(app.descendants(matching: .any)["RecordingColumnGuide.Resize"].exists, "and nothing that sizes it")
+        let start = grip.frame
+        XCTAssertFalse(app.otherElements["Tools"].frame.intersects(start), "the tool palette does not cover the grip")
+
+        // Moved by its grip, right and down: as far as the finger went, less the few points a drag takes to start.
+        drag(grip, by: CGVector(dx: 160, dy: 30))
+        XCTAssertEqual(grip.frame.midX - start.midX, 160, accuracy: 25, "moved right")
+        XCTAssertGreaterThan(grip.frame.midY, start.midY + 15, "and down")
+        XCTAssertTrue(app.otherElements["Tools"].exists, "the worksheet is still open")
+        screenshot("TikTok outline moved")
+        let moved = grip.frame
+
+        // A later launch finds it where it was left.
+        app.terminate()
+        app.launchArguments = ["-EmberPadUITestWorksheet", "-EmberPadUITestKeepLibrary"]
+        app.launch()
+        if !app.otherElements["Tools"].waitForExistence(timeout: 15) { openWorksheet() }
+        XCTAssertTrue(grip.waitForExistence(timeout: 10))
+        XCTAssertEqual(grip.frame.midX, moved.midX, accuracy: 2, "still where it was left after a relaunch")
+        XCTAssertEqual(grip.frame.midY, moved.midY, accuracy: 2)
+
+        // A double tap on the grip puts it back.
+        grip.doubleTap()
+        let back = NSPredicate { _, _ in abs(grip.frame.midX - start.midX) < 2 && abs(grip.frame.midY - start.midY) < 2 }
+        expectation(for: back, evaluatedWith: nil)
+        waitForExpectations(timeout: 10)
+    }
+
+    /// A finger presses on `element` and drags it by `offset` points.
+    private func drag(_ element: XCUIElement, by offset: CGVector) {
+        let start = element.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        start.press(forDuration: 0.2, thenDragTo: start.withOffset(offset), withVelocity: .slow, thenHoldForDuration: 0.2)
+    }
+
     /// Opens More and taps TikTok outline, which switches it.
     private func setOutline() {
         let more = app.buttons["More options"]

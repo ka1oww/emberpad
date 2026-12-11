@@ -285,3 +285,57 @@ struct RecordingPagesTests {
     }
 }
 #endif
+
+/// EP214: the teacher moves the column on the iPad, so the writing goes where the box is instead of the page being
+/// zoomed and scrolled into a box that never moves. The lesson recording frames the whole worksheet view and the
+/// talk-over tool fits all the ink, so the column can sit anywhere in the tool's page crop and on the paper: a moved
+/// column still shows its writing at full size. It only moves: it is always the size it starts as.
+struct RecordingColumnPlacementTests {
+    static let size = RecordingColumnTests.measuredAirView
+    static let paper = RecordingColumnTests.paper(pageWidth: RecordingColumnTests.a3Width, in: size)
+
+    @Test func noPlacementIsTheColumnAsItWas() throws {
+        for size in RecordingColumnTests.views {
+            #expect(RecordingColumn.recordedColumn(viewSize: size, placement: nil) == RecordingColumn.recordedColumn(viewSize: size))
+        }
+    }
+
+    @Test func aMovedColumnIsWhereItWasPutAtItsOwnSize() throws {
+        let start = try #require(RecordingColumn.recordedColumn(viewSize: Self.size, paper: Self.paper))
+        let placement = RecordingColumnPlacement(centre: CGPoint(x: 1_000, y: 500))
+        let moved = try #require(RecordingColumn.recordedColumn(viewSize: Self.size, paper: Self.paper, placement: placement))
+        #expect(abs(moved.midX - 1_000) < 0.001 && abs(moved.midY - 500) < 0.001)
+        #expect(moved.size == start.size, "the TikTok outline's own size")
+        // Its view column is the same rect on the screen, and a placement read back from it is the same placement.
+        let view = try #require(RecordingColumn.viewColumn(viewSize: Self.size, paper: Self.paper, placement: placement))
+        let back = RecordingColumn.placement(ofViewColumn: view, viewSize: Self.size)
+        #expect(abs(back.centre.x - 1_000) < 0.001 && abs(back.centre.y - 500) < 0.001)
+    }
+
+    @Test func itStaysInsideThePageCropThePictureAndThePaperAtItsOwnSize() throws {
+        for size in RecordingColumnTests.views {
+            let paper = RecordingColumnTests.paper(pageWidth: RecordingColumnTests.a3Width, in: size)
+            let start = try #require(RecordingColumn.recordedColumn(viewSize: size, paper: paper))
+            let area = try #require(RecordingColumn.area(viewSize: size, paper: paper))
+            for centre in [CGPoint(x: -5_000, y: -5_000), CGPoint(x: 5_000, y: 5_000), CGPoint(x: 960, y: 540)] {
+                let placed = try #require(RecordingColumn.recordedColumn(viewSize: size, paper: paper,
+                                                                         placement: RecordingColumnPlacement(centre: centre)))
+                #expect(area.insetBy(dx: -0.001, dy: -0.001).contains(placed), "\(size) \(centre)")
+                #expect(abs(placed.width - start.width) < 0.001 && abs(placed.height - start.height) < 0.001, "\(size): its own size")
+            }
+        }
+    }
+
+    @Test func aPlacementIsKeptAsDataAndASizeKeptByAnEarlierBuildIsReadPast() throws {
+        let placement = RecordingColumnPlacement(centre: CGPoint(x: 812.5, y: 401))
+        let data = try JSONEncoder().encode(placement)
+        #expect(try JSONDecoder().decode(RecordingColumnPlacement.self, from: data) == placement)
+        // The build installed before the box only moved kept a width too: its place is kept and its size is not.
+        let earlier = Data(#"{"centre":[812.5,401],"width":300}"#.utf8)
+        let read = try JSONDecoder().decode(RecordingColumnPlacement.self, from: earlier)
+        #expect(read == placement)
+        let start = try #require(RecordingColumn.recordedColumn(viewSize: Self.size, paper: Self.paper))
+        let placed = try #require(RecordingColumn.recordedColumn(viewSize: Self.size, paper: Self.paper, placement: read))
+        #expect(placed.size == start.size, "an old size never makes the box smaller")
+    }
+}

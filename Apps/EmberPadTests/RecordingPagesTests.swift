@@ -78,11 +78,13 @@ final class RecordingPagesTests: XCTestCase {
         let controller = PDFOverlayPageController(session: session, student: student, tools: ToolState(defaults: defaults))
         let window = try host(controller)
 
-        // The guide covers the PDF view, takes no touches and is not part of any page.
+        // The guide covers the PDF view, takes no touches but on its handles (EP214) and is not part of any page.
         let guide = try XCTUnwrap(controller.recordingColumnGuide)
         XCTAssertEqual(guide.frame, controller.pdfView.frame)
         XCTAssertEqual(controller.pdfView.bounds.size, viewSize)
-        XCTAssertFalse(guide.isUserInteractionEnabled)
+        let marked = try XCTUnwrap(guide.column)
+        let middle = CGPoint(x: marked.midX, y: marked.midY)
+        XCTAssertNil(guide.hitTest(middle, with: nil), "the Pencil and fingers reach the page through the column")
         XCTAssertFalse(guide.isDescendant(of: controller.pdfView), "never drawn on a page")
         // The column starts on the paper: the A3 page's edges as the PDF view lays it out at the notes fit.
         let page = try XCTUnwrap(session.pdf.page(at: 0))
