@@ -247,7 +247,11 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         recordingOutlineObserver = NotificationCenter.default.addObserver(
             forName: RecordingOutlineSetting.didChange, object: recordingOutline, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.updateRecordingColumnGuideShown() }
+            MainActor.assumeIsolated {
+                self?.updateRecordingColumnGuideShown()
+                // EP214: the box moved on any worksheet is moved on this one too.
+                self?.recordingColumnGuide?.placement = self?.recordingOutline.placement
+            }
         }
         pdfView.pageOverlayViewProvider = self // Must precede document assignment.
         pdfView.usePageViewController(false)
@@ -383,6 +387,9 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         ])
         recordingColumnGuide = guide
         guide.paper = recordingColumnPaper()
+        // EP214: where the box was left on this iPad, and where a drag on its handles leaves it.
+        guide.placement = recordingOutline.placement
+        guide.onPlace = { [weak self] placement in self?.recordingOutline.placement = placement }
         return guide
     }
 
@@ -417,15 +424,16 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         return narrowest.flatMap { RecordingColumn.paperEdges(viewWidth: pdfView.bounds.width, pageWidth: $0, scale: fit) }
     }
 
-    /// EP196: the recording column in the worksheet view's points, as the guide marks it. Nil before the worksheet has
-    /// laid out.
+    /// EP196: the recording column in the worksheet view's points, as the guide marks it, where it was moved to (EP214).
+    /// Nil before the worksheet has laid out.
     var recordingViewColumn: CGRect? {
-        RecordingColumn.viewColumn(viewSize: pdfView.bounds.size, paper: recordingColumnPaper())
+        RecordingColumn.viewColumn(viewSize: pdfView.bounds.size, paper: recordingColumnPaper(),
+                                   placement: recordingOutline.placement)
     }
 
     /// EP196: where Teach (Recording)'s question goes on a new page of `template` paper: the recording column as the
     /// worksheet view shows it now, on that page as the PDF view lays it out at the notes fit (centred), from the
-    /// Teach origin's height down. Nil before the worksheet has laid out.
+    /// Teach origin's height down. EP214: wherever the box was moved to. Nil before the worksheet has laid out.
     func recordingColumn(onNewPageOf template: PaperTemplate) -> CGRect? {
         var size = pdfView.bounds.size
         if let focusMode, focusMode.active, let window = view.window {
@@ -434,7 +442,8 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         }
         guard let fit = notesFit,
               let column = RecordingColumn.viewColumn(viewSize: size,
-                                                      paper: recordingColumnPaper(extraWidth: template.pageSize.width))
+                                                      paper: recordingColumnPaper(extraWidth: template.pageSize.width),
+                                                      placement: recordingOutline.placement)
         else { return nil }
         return RecordingColumn.pageColumn(column, viewWidth: pdfView.bounds.width, pageSize: template.pageSize, scale: fit,
                                           top: TeachPage.origin(on: template).y)
