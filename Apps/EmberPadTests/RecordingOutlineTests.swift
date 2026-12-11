@@ -231,6 +231,8 @@ final class RecordingOutlineTests: XCTestCase {
         XCTAssertEqual(guide.subviews, [grip], "the grip is its one handle")
         XCTAssertTrue(controller.view.hitTest(controller.view.convert(grip.center, from: guide), with: nil)?.isDescendant(of: grip) == true)
         XCTAssertFalse(start.insetBy(dx: 8, dy: 8).intersects(grip.frame), "the grip is not over the writing")
+        XCTAssertEqual(grip.frame.minX, start.minX, accuracy: 0.5, "at the top left, clear of the tool palette in the middle")
+        XCTAssertLessThanOrEqual(grip.frame.maxY, start.minY)
         for corner in [CGPoint(x: start.maxX - 4, y: start.maxY - 4), CGPoint(x: start.maxX + 16, y: start.maxY + 16)] {
             XCTAssertNil(guide.hitTest(corner, with: nil), "no corner to size it at \(corner)")
         }

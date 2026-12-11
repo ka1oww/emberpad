@@ -55,6 +55,7 @@ final class RecordingOutlineUITests: XCTestCase {
         XCTAssertTrue(grip.waitForExistence(timeout: 10), "the box has a grip")
         XCTAssertFalse(app.descendants(matching: .any)["RecordingColumnGuide.Resize"].exists, "and nothing that sizes it")
         let start = grip.frame
+        XCTAssertFalse(app.otherElements["Tools"].frame.intersects(start), "the tool palette does not cover the grip")
 
         // Moved by its grip, right and down: as far as the finger went, less the few points a drag takes to start.
         drag(grip, by: CGVector(dx: 160, dy: 30))

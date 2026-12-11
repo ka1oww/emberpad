@@ -9,7 +9,7 @@ import EmberSyncKit
 /// as the column stays in the recording. It is not paper, ink or a page overlay, so nothing of it reaches the class
 /// view, Present on Mac or the lesson recording, which draw only the pages and their ink.
 ///
-/// EP214: a grip on its top edge moves it, so the teacher puts the box over the writing instead of zooming and
+/// EP214: a grip at its top left corner moves it, so the teacher puts the box over the writing instead of zooming and
 /// scrolling the page into it. It only moves: it is always the TikTok outline's own size. A double tap on the grip puts
 /// it back where it starts. The grip sits outside the column where there is room and takes a finger or the Pencil;
 /// everywhere else, the column itself included, it takes no touches, so the Pencil writes and fingers scroll through
@@ -107,7 +107,8 @@ final class RecordingColumnGuide: UIView {
         CATransaction.commit()
     }
 
-    /// The grip centred above the column's top edge, or below its bottom edge, or else just inside its top.
+    /// The grip at the column's left edge, above its top, or below its bottom, or else just inside its top. Not at the
+    /// middle of the top edge: the tool palette floats at the top of the worksheet's middle, over everything under it.
     private func layoutGrip(around column: CGRect) {
         let grip = Self.gripSize, gap = Self.handleGap
         let gripY: CGFloat
@@ -118,7 +119,7 @@ final class RecordingColumnGuide: UIView {
         } else {
             gripY = column.minY + gap
         }
-        moveHandle.frame = CGRect(x: column.midX - grip.width / 2, y: gripY, width: grip.width, height: grip.height)
+        moveHandle.frame = CGRect(x: column.minX, y: gripY, width: grip.width, height: grip.height)
     }
 
     // MARK: - EP214 moving
@@ -207,6 +208,7 @@ final class RecordingColumnHandle: UIView {
     override func layoutSubviews() {
         super.layoutSubviews()
         layer.cornerRadius = min(bounds.width, bounds.height) / 2
+        layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
         image.frame = bounds
     }
 
