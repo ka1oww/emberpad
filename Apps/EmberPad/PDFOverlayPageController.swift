@@ -311,6 +311,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         // On the PDF view, an ancestor of every page canvas, so one recogniser sees every page's Pencil touches.
         liveInk.strokeTarget = { [weak self] touch in self?.liveInkCanvas(for: touch) }
         liveInk.onStroke = { [weak self] event in self?.liveInkEvent(event) }
+        liveInk.onEstimatedUpdate = { [weak self] updates in self?.liveInkEstimatedUpdate(updates) }
         liveInk.delegate = self
         pdfView.addGestureRecognizer(liveInk)
         laser.onEvent = { [weak self] event in self?.laserEvent(event) }
@@ -1339,6 +1340,12 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
             inkTiming.lastLift = CACurrentMediaTime()
             scheduleInkLanding()
         }
+    }
+
+    /// The Pencil's late force and angle for samples already drawn (EP219): patches them and redraws the stroke.
+    private func liveInkEstimatedUpdate(_ updates: [LiveInkSample]) {
+        guard let liveStroke, livePen.update(estimated: updates) else { return }
+        showLivePen(page: liveStroke.page)
     }
 
     /// Draws the live pen's strokes on `page` above its committed ink.

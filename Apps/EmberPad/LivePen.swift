@@ -158,6 +158,33 @@ struct LivePenStrokes {
         strokes[index].revision += 1
     }
 
+    /// The Pencil's late corrections to samples of the stroke being written (EP219): each update replaces the force and
+    /// angle of the sample with the same `estimationUpdateIndex` and leaves every other sample alone. Only with pressure
+    /// sensitivity on, because with it at 0 the stroke does not use them and must look as it always has. Returns
+    /// whether any sample changed, so the caller redraws only then.
+    @discardableResult
+    mutating func update(estimated updates: [LiveInkSample]) -> Bool {
+        guard let index = strokes.lastIndex(where: { $0.liftedAt == nil }),
+              strokes[index].settings.pressureSensitivity > 0 else { return false }
+        var changed = false
+        for update in updates {
+            guard let key = update.estimationUpdateIndex,
+                  let at = strokes[index].samples.firstIndex(where: { $0.estimationUpdateIndex == key }) else { continue }
+            var sample = strokes[index].samples[at]
+            if sample.force != update.force || sample.azimuth != update.azimuth || sample.altitude != update.altitude {
+                changed = true
+            }
+            sample.force = update.force
+            sample.azimuth = update.azimuth
+            sample.altitude = update.altitude
+            // The sample's values are final now, so a repeated update for the key finds nothing to patch.
+            sample.estimationUpdateIndex = nil
+            strokes[index].samples[at] = sample
+        }
+        if changed { strokes[index].revision += 1 }
+        return changed
+    }
+
     mutating func lift(samples: [LiveInkSample], now: TimeInterval) {
         for index in strokes.indices where strokes[index].liftedAt == nil {
             strokes[index].samples += samples

@@ -143,9 +143,14 @@ struct LiveInkSample: Equatable {
     var force: CGFloat = 0
     var azimuth: CGFloat = 0
     var altitude: CGFloat = .pi / 2
+    /// The Pencil's key for a late correction of this sample's force and angle (`touchesEstimatedPropertiesUpdated`),
+    /// or nil when the sample's values are final. Unique within one touch sequence.
+    var estimationUpdateIndex: Int?
 
-    init(location: CGPoint, time: TimeInterval = 0, force: CGFloat = 0, azimuth: CGFloat = 0, altitude: CGFloat = .pi / 2) {
+    init(location: CGPoint, time: TimeInterval = 0, force: CGFloat = 0, azimuth: CGFloat = 0, altitude: CGFloat = .pi / 2,
+         estimationUpdateIndex: Int? = nil) {
         self.location = location; self.time = time; self.force = force; self.azimuth = azimuth; self.altitude = altitude
+        self.estimationUpdateIndex = estimationUpdateIndex
     }
 }
 
@@ -165,6 +170,9 @@ final class LiveInkRecognizer: UIGestureRecognizer {
     /// The view whose coordinates the stroke's samples are reported in, or nil to ignore the stroke.
     var strokeTarget: ((UITouch) -> UIView?)?
     var onStroke: ((Event) -> Void)?
+    /// The Pencil's late corrections to samples already reported, each carrying the `estimationUpdateIndex` of the
+    /// sample it corrects and that sample's final force and angle.
+    var onEstimatedUpdate: (([LiveInkSample]) -> Void)?
     private weak var tracked: UITouch?
     private weak var space: UIView?
 
@@ -201,6 +209,15 @@ final class LiveInkRecognizer: UIGestureRecognizer {
         onStroke?(.ended(points))
     }
 
+    override func touchesEstimatedPropertiesUpdated(_ touches: Set<UITouch>) {
+        guard let space else { return }
+        let updates = touches.compactMap { touch -> LiveInkSample? in
+            guard touch.estimationUpdateIndex != nil else { return nil }
+            return Self.sample(touch, in: space)
+        }
+        if !updates.isEmpty { onEstimatedUpdate?(updates) }
+    }
+
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
         guard let tracked, touches.contains(tracked) else { return }
         finish()
@@ -232,6 +249,7 @@ final class LiveInkRecognizer: UIGestureRecognizer {
 
     private static func sample(_ touch: UITouch, in view: UIView) -> LiveInkSample {
         LiveInkSample(location: touch.preciseLocation(in: view), time: touch.timestamp, force: touch.force,
-                      azimuth: touch.azimuthAngle(in: view), altitude: touch.altitudeAngle)
+                      azimuth: touch.azimuthAngle(in: view), altitude: touch.altitudeAngle,
+                      estimationUpdateIndex: touch.estimationUpdateIndex?.intValue)
     }
 }
