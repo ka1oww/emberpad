@@ -50,9 +50,9 @@ final class PenFeelMirrorTests: XCTestCase {
         page.controller.inkTiming.lastLift = CACurrentMediaTime() + 60
         touch.time = ProcessInfo.processInfo.systemUptime
         touch.stubPhase = .ended
-        page.canvas.drawingGestureRecognizer.touchesEnded([touch], with: PencilEventStub(touch))
-        InkStaysDrawnTests.wait(until: { page.canvas.drawing.strokes.count == 1 }, timeout: 3)
-        XCTAssertEqual(page.canvas.drawing.strokes.count, 1, "PencilKit committed its copy")
+        page.canvas.pencilCanvas.drawingGestureRecognizer.touchesEnded([touch], with: PencilEventStub(touch))
+        InkStaysDrawnTests.wait(until: { page.controller.inkDrawing(of: page.canvas).strokes.count == 1 }, timeout: 3)
+        XCTAssertEqual(page.controller.inkDrawing(of: page.canvas).strokes.count, 1, "PencilKit committed its copy")
         let edit = try XCTUnwrap(page.controller.pendingInkEdits.first, "its pen feel waits")
         XCTAssertNil(edit.landingPenStroke, "before the live pen has seen the lift")
         XCTAssertEqual(try XCTUnwrap(page.session.drawing(on: 0).strokes.last).ink.inkType, PenFeel.liveInkType,
@@ -71,7 +71,7 @@ final class PenFeelMirrorTests: XCTestCase {
         // PencilKit alone sees the touch.
         let start = CGPoint(x: 120, y: 300)
         let touch = PencilTouchStub(window: page.canvas.window!, view: page.canvas, at: page.canvas.pageSpace.convert(start, to: nil))
-        let recognizer = page.canvas.drawingGestureRecognizer
+        let recognizer = page.canvas.pencilCanvas.drawingGestureRecognizer
         _ = recognizer.delegate?.gestureRecognizer?(recognizer, shouldReceive: touch)
         recognizer.touchesBegan([touch], with: PencilEventStub(touch))
         HoldPage.turn(0.004)
@@ -86,12 +86,12 @@ final class PenFeelMirrorTests: XCTestCase {
         touch.time = ProcessInfo.processInfo.systemUptime
         touch.stubPhase = .ended
         recognizer.touchesEnded([touch], with: PencilEventStub(touch))
-        InkStaysDrawnTests.wait(until: { page.canvas.drawing.strokes.count == 1 }, timeout: 3)
+        InkStaysDrawnTests.wait(until: { page.controller.inkDrawing(of: page.canvas).strokes.count == 1 }, timeout: 3)
         HoldPage.turn(0.1)
         let edit = try XCTUnwrap(page.controller.pendingInkEdits.first, "its pen feel waits")
         XCTAssertNil(edit.landingPenStroke, "with no live stroke to take it from")
         let saved = try XCTUnwrap(page.session.drawing(on: 0).strokes.last)
-        let committed = try XCTUnwrap(page.canvas.drawing.strokes.last)
+        let committed = try XCTUnwrap(page.controller.inkDrawing(of: page.canvas).strokes.last)
         XCTAssertEqual(saved.ink.inkType, PenFeel.liveInkType, "the copy is saved")
         XCTAssertFalse(PenFeel.isClearInk(saved), "made visible")
         XCTAssertEqual(InkStrokeID(saved), InkStrokeID(committed))
@@ -115,16 +115,18 @@ final class PenFeelMirrorTests: XCTestCase {
             HoldPage.turn(0.05)
         }
         InkStaysDrawnTests.wait(until: {
-            page.canvas.drawing.strokes.count == 2 && controller.pendingInkEdits.count == 2
+            controller.inkDrawing(of: page.canvas).strokes.count == 2 && controller.pendingInkEdits.count == 2
                 && controller.pendingInkEdits.allSatisfy { $0.landingPenStroke != nil }
         }, timeout: 3)
         XCTAssertEqual(page.session.drawing(on: 0).strokes.map(\.ink.inkType), [.fountainPen, .fountainPen],
                        "both saved as they land")
-        let created = page.canvas.drawing.strokes.map(\.path.creationDate)
-        // PencilKit takes the first back, outside undo.
-        let second = try XCTUnwrap(page.canvas.drawing.strokes.last)
-        page.canvas.drawing = PKDrawing(strokes: [second])
-        controller.canvasViewDrawingDidChange(page.canvas)
+        let created = controller.inkDrawing(of: page.canvas).strokes.map(\.path.creationDate)
+        // PencilKit takes the first back, outside undo, off the canvas it committed both on (since EP217, the capture
+        // canvas).
+        let input = page.canvas.pencilCanvas
+        XCTAssertEqual(input.drawing.strokes.count, 2)
+        input.drawing = PKDrawing(strokes: Array(input.drawing.strokes.dropFirst()))
+        controller.canvasViewDrawingDidChange(input)
         XCTAssertEqual(controller.pendingInkEdits.filter(\.dropped).count, 1, "the first stroke's edit knows it was taken back")
         XCTAssertEqual(controller.pendingInkEdits.count, 2, "and the second is not taken for a new stroke")
         XCTAssertEqual(page.session.drawing(on: 0).strokes.map(\.ink.inkType), [.fountainPen], "the page saves what it holds")

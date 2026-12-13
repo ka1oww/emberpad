@@ -444,11 +444,11 @@ final class ShapeToolTests: XCTestCase {
         let hold = try XCTUnwrap(PDFOverlayPageController.holdRecognizer(on: canvas))
         controller.tools.select(.shape)
         controller.focus(canvas)
-        XCTAssertTrue(canvas.drawingGestureRecognizer.isEnabled, "the Shape tool draws")
+        XCTAssertTrue(canvas.takesPencil, "the Shape tool draws")
         controller.setReadOnly(true)
-        XCTAssertFalse(canvas.drawingGestureRecognizer.isEnabled, "read-only: the Pencil draws no shapes")
+        XCTAssertFalse(canvas.takesPencil, "read-only: the Pencil draws no shapes")
         controller.focus(canvas)
-        XCTAssertFalse(canvas.drawingGestureRecognizer.isEnabled)
+        XCTAssertFalse(canvas.takesPencil)
 
         let freehand = Self.freehand(Self.hand([CGPoint(x: 60, y: 80), CGPoint(x: 300, y: 80), CGPoint(x: 300, y: 240),
                                                 CGPoint(x: 60, y: 240)], closed: true))
@@ -458,7 +458,7 @@ final class ShapeToolTests: XCTestCase {
         await Self.settle()
         XCTAssertEqual(Array(canvas.drawing.strokes[0].path).map(\.location), Array(freehand.path).map(\.location))
         controller.setReadOnly(false)
-        XCTAssertTrue(canvas.drawingGestureRecognizer.isEnabled)
+        XCTAssertTrue(canvas.takesPencil)
     }
 
     // MARK: - Settings

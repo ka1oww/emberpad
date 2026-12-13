@@ -716,14 +716,14 @@ final class CircleLassoTests: XCTestCase {
         let lasso = try XCTUnwrap(InkSelectionController.lassoRecognizer(on: canvas))
         XCTAssertEqual(lasso.allowedTouchTypes, [NSNumber(value: UITouch.TouchType.pencil.rawValue)])
         controller.focus(canvas)
-        XCTAssertTrue(canvas.drawingGestureRecognizer.isEnabled)
+        XCTAssertTrue(canvas.takesPencil)
         XCTAssertFalse(lasso.isEnabled)
 
         controller.tools.select(.lasso)
-        XCTAssertFalse(canvas.drawingGestureRecognizer.isEnabled, "PencilKit's own lasso never runs")
+        XCTAssertFalse(canvas.takesPencil, "PencilKit's own lasso never runs")
         XCTAssertTrue(lasso.isEnabled)
         XCTAssertFalse(try XCTUnwrap(InkSelectionController.lassoRecognizer(on: other)).isEnabled, "only the focused page")
-        XCTAssertFalse(other.drawingGestureRecognizer.isEnabled)
+        XCTAssertFalse(other.takesPencil)
 
         // A toolbar-lasso path need not close: the lasso closes it.
         let word = Self.penStroke(Self.row(from: 270, to: 330, y: 300))
@@ -734,7 +734,7 @@ final class CircleLassoTests: XCTestCase {
         XCTAssertNil(controller.inkSelection.selection, "a lasso round nothing selects nothing")
 
         controller.tools.select(.pen)
-        XCTAssertTrue(canvas.drawingGestureRecognizer.isEnabled)
+        XCTAssertTrue(canvas.takesPencil)
         XCTAssertFalse(lasso.isEnabled)
     }
 

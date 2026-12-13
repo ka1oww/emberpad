@@ -85,7 +85,7 @@ final class SearchReadOnlyScreenshotTests: XCTestCase {
         try save(window, "ep63-08-read-only")
         let renderer = try XCTUnwrap(Self.views(in: window).lazy.compactMap { $0.next as? PDFOverlayPageController }.first)
         XCTAssertTrue(renderer.readOnly)
-        XCTAssertFalse(renderer.canvases.values.contains { $0.drawingGestureRecognizer.isEnabled })
+        XCTAssertFalse(renderer.canvases.values.contains { $0.takesPencil })
 
         // Search still works while read-only.
         search.isOpen = true

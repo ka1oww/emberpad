@@ -78,21 +78,28 @@ final class PageInkView: UIView {
     /// masked off each tile that does, as a landed live stroke's does: removed at once, the pen ink it held vanished
     /// for a few frames, until PencilKit had redrawn the page with it. Never kept longer than `handoverPatience`.
     func removeSetAsideInk(_ layer: PKCanvasView) {
-        let points = Self.checkPoints(of: layer.drawing.strokes)
-        guard window != nil, !points.isEmpty else { return layer.removeFromSuperview() }
-        setAsideLeaving.append((layer, points, CACurrentMediaTime()))
+        removeSetAsideInk(layer, showing: layer.drawing.strokes) { $0.removeFromSuperview() }
+    }
+
+    /// `layer` leaves as the page's tiles show `strokes`, and `done` then takes it.
+    private func removeSetAsideInk(_ layer: PKCanvasView, showing strokes: [PKStroke], done: @escaping (PKCanvasView) -> Void) {
+        let points = Self.checkPoints(of: strokes)
+        guard window != nil, !points.isEmpty else { return done(layer) }
+        setAsideLeaving.append((layer, points, CACurrentMediaTime(), done))
         if handoverWatch == nil { handoverWatch = HandoverWatch(self) }
         checkHandovers()
     }
 
-    private var setAsideLeaving: [(view: PKCanvasView, points: [CGPoint], since: CFTimeInterval)] = []
+    private var setAsideLeaving: [(view: PKCanvasView, points: [CGPoint], since: CFTimeInterval,
+                                   done: (PKCanvasView) -> Void)] = []
 
     private func checkSetAsideLeaving(_ tiles: [Tile]) {
         guard !setAsideLeaving.isEmpty else { return }
         let now = CACurrentMediaTime()
+        var left: [(view: PKCanvasView, done: (PKCanvasView) -> Void)] = []
         setAsideLeaving.removeAll { item in
             if now - item.since > Self.handoverPatience || showsInk(at: item.points, tiles: tiles, unreadable: Self.cannotBeRead) {
-                item.view.removeFromSuperview()
+                left.append((item.view, item.done))
                 return true
             }
             let drawn = tiles.filter { tile in
@@ -102,6 +109,99 @@ final class PageInkView: UIView {
             if !drawn.isEmpty { mask(item.view, off: drawn.map(\.frame)) }
             return false
         }
+        for item in left { item.done(item.view) }
+    }
+
+    // MARK: The Pencil's capture canvas (EP217)
+
+    /// The canvas the pen, the highlighter and the Shape tool write on (EP217): page sized, at the page canvas's zoom,
+    /// just above the page's own ink, and holding only the strokes written since the last landing. PencilKit cannot
+    /// redraw part of a canvas: any change to a canvas's drawing redraws every inked tile it has. Written on the page
+    /// canvas, each stroke's commit, and each landing, redrew the whole page; on this nearly empty canvas a commit
+    /// redraws only the few tiles under the strokes waiting here. At a pause in the writing the waiting strokes land on
+    /// the page canvas in one drawing change (`retireCapture`), so a burst of writing costs the page one redraw.
+    /// Erasers and the lasso act on the page canvas itself, which everything is landed on before they start.
+    private(set) var capture: CaptureCanvasView?
+    /// Capture canvases whose strokes have landed, leaving as the page's tiles show those strokes.
+    private(set) var leavingCaptures: [CaptureCanvasView] = []
+    /// Capture canvases emptied once they had left, for the next landings. Never given a drawing while they take input.
+    private var spareCaptures: [CaptureCanvasView] = []
+    /// At most this many spare capture canvases are kept.
+    static let spareCaptureCount = 2
+    /// Called for a capture canvas that takes the Pencil from now on, made or reused, to set it up as the page
+    /// canvas is: its delegate, tool and input.
+    var captureWillTakeInput: ((CaptureCanvasView) -> Void)?
+    /// Called for a capture canvas that has left, before it is emptied or let go.
+    var captureWillEmpty: ((CaptureCanvasView) -> Void)?
+
+    /// The capture canvas, made the first time it is wanted.
+    @discardableResult
+    func prepareCapture() -> CaptureCanvasView {
+        if let capture { return capture }
+        let view = spareCaptures.popLast() ?? makeCaptureView()
+        view.isHidden = false
+        view.isUserInteractionEnabled = true
+        view.layer.mask = nil
+        // Above the page's own ink, where its touches reach it, and below the live pen's and set-aside layers.
+        if view.superview !== canvas {
+            if let lowest = canvas.subviews.first(where: { $0 is PKCanvasView }) {
+                canvas.insertSubview(view, belowSubview: lowest)
+            } else {
+                canvas.addSubview(view)
+            }
+        }
+        capture = view
+        fitSetAsideInk()
+        captureWillTakeInput?(view)
+        return view
+    }
+
+    /// Whether `view` is one of this page's capture canvases, taking input or leaving.
+    func isCapture(_ view: UIView) -> Bool {
+        view === capture || leavingCaptures.contains { $0 === view }
+    }
+
+    /// The capture canvas's strokes have just landed on the page canvas (`strokes`, those it showed): it stops taking
+    /// input, at once, and stays as it is (it is never given a drawing, which would redraw it, and its strokes would
+    /// blink) until the page's tiles show those strokes, as a set-aside layer leaves (EP113). An empty one takes its
+    /// place for the next strokes.
+    func retireCapture(showing strokes: [PKStroke]) {
+        guard let old = capture else { return }
+        capture = nil
+        old.drawingGestureRecognizer.isEnabled = false
+        old.isUserInteractionEnabled = false
+        old.delegate = nil
+        prepareCapture()
+        let shown = strokes.filter { $0.ink.color.cgColor.alpha > 0.01 }
+        leavingCaptures.append(old)
+        removeSetAsideInk(old, showing: shown) { [weak self, old] _ in self?.captureDidLeave(old) }
+    }
+
+    /// A retired capture canvas has left: emptied while hidden, so it is blank when it next takes input, or let go
+    /// past the spares kept.
+    private func captureDidLeave(_ view: CaptureCanvasView) {
+        leavingCaptures.removeAll { $0 === view }
+        view.isHidden = true
+        view.layer.mask = nil
+        captureWillEmpty?(view)
+        guard spareCaptures.count < Self.spareCaptureCount, window != nil else { return view.removeFromSuperview() }
+        view.drawing = PKDrawing()
+        view.pencilKitSteps.removeAllActions()
+        spareCaptures.append(view)
+    }
+
+    private func makeCaptureView() -> CaptureCanvasView {
+        let view = CaptureCanvasView(frame: canvas.bounds)
+        view.overrideUserInterfaceStyle = .light
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.autoresizingMask = []
+        view.isScrollEnabled = false
+        view.drawingPolicy = .pencilOnly
+        view.maximumSupportedContentVersion = .latest
+        // Assistive technologies read the page's canvas, which holds all its ink once it lands.
+        view.accessibilityElementsHidden = true
+        return view
     }
 
     // MARK: Live pen (EP56, EP94, EP103)
@@ -729,8 +829,12 @@ final class PageInkView: UIView {
     /// The tiles' seeds when the page's drawing or zoom last changed; nil before it first changed.
     private var seedsAtChange: [ObjectIdentifier: UInt64]?
 
+    /// How many times the page canvas has been redrawn whole, for a change to its drawing or zoom (EP217). For tests.
+    private(set) var pageDrawingChanges = 0
+
     /// The page's drawing has just changed, so PencilKit will redraw its tiles.
     func pageDrawingDidChange() {
+        pageDrawingChanges += 1
         seedsAtChange = tileSeeds()
         if isDrawingLanding { changedWhileDrawingLanding = true }
         // EP108: a handover still waiting is given its full patience again. PencilKit leaves the page as it is while it
@@ -756,7 +860,8 @@ final class PageInkView: UIView {
         landedAt = CACurrentMediaTime()
         landingReported = false
         changedWhileDrawingLanding = false
-        guard !tiles.seeds.isEmpty, !ids.isEmpty else { return }
+        // EP217: a page on screen with no tiles yet had no ink before: its first strokes waited on the capture canvas.
+        guard !tiles.seeds.isEmpty || window != nil, !ids.isEmpty else { return }
         for id in ids { handovers[id] = tiles.seeds }
         handoverStarted = CACurrentMediaTime()
         if handoverWatch == nil { handoverWatch = HandoverWatch(self) }
@@ -1681,8 +1786,19 @@ extension PageInkView: PKCanvasViewDelegate {
     }
 }
 
+/// A page's capture canvas (EP217, `PageInkView.capture`). PencilKit registers each stroke it commits as an undo step
+/// with the undo manager it finds up the responder chain, which for a page canvas is the page's history. A capture
+/// canvas keeps its own instead: the strokes it takes go on the page with steps of EmberPad's own as they land, so
+/// PencilKit's steps for them never reach the page's history, and are cleared at each landing.
+final class CaptureCanvasView: PKCanvasView {
+    /// The undo steps PencilKit makes for the strokes written here.
+    let pencilKitSteps = UndoManager()
+    override var undoManager: UndoManager? { pencilKitSteps }
+}
+
 extension PKCanvasView {
     /// The view whose coordinates are this canvas's drawing space, in page points: its page's `PageInkView`, or the
-    /// canvas itself when it is not zoomed inside one.
-    var pageSpace: UIView { superview as? PageInkView ?? self }
+    /// canvas itself when it is not zoomed inside one. A capture canvas (EP217), inside its page's canvas, has its
+    /// page's space too.
+    var pageSpace: UIView { superview as? PageInkView ?? (superview as? PKCanvasView)?.superview as? PageInkView ?? self }
 }

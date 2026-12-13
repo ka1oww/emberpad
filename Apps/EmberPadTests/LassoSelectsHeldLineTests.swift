@@ -44,7 +44,7 @@ final class LassoSelectsHeldLineTests: XCTestCase {
         page.controller.tools.select(.lasso)
         let recognizer = try XCTUnwrap(InkSelectionController.lassoRecognizer(on: page.canvas))
         XCTAssertTrue(recognizer.isEnabled, "the lasso takes the Pencil")
-        XCTAssertFalse(page.canvas.drawingGestureRecognizer.isEnabled)
+        XCTAssertFalse(page.canvas.takesPencil)
         // Nothing of PencilKit's own selection can take the lasso's Pencil touch: not its Pencil long-press, which the
         // hold looks like, nor its lasso or the drags on a selection it made.
         let pencilKitSelection = Self.recognizers(in: page.canvas)

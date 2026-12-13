@@ -270,7 +270,7 @@ final class EraserPreviewTests: XCTestCase {
             canvas.drawing = lines
             let space = canvas.pageSpace
             var stroke = PencilStroke(window: window, view: canvas,
-                                      recognizers: [canvas.drawingGestureRecognizer, controller.eraserTouch])
+                                      recognizers: [canvas.pencilCanvas.drawingGestureRecognizer, controller.eraserTouch])
             stroke.down(at: space.convert(CGPoint(x: x, y: 70), to: nil))
             stroke.move(to: space.convert(CGPoint(x: x, y: 250), to: nil))
             let circle = controller.eraserCircle.bounds.width
@@ -303,7 +303,7 @@ final class EraserPreviewTests: XCTestCase {
         for (index, zoom) in [(0, 1.0), (1, 1.0), (2, 1.0), (1, 2.5), (2, 0.6)] as [(Int, CGFloat)] {
             tools.selectEraserSize(index)
             let (canvas, window) = try zoomTo(fit * zoom, controller)
-            XCTAssertFalse(canvas.drawingGestureRecognizer.isEnabled, "EmberPad's eraser has the Pencil, not PencilKit's")
+            XCTAssertFalse(canvas.takesPencil, "EmberPad's eraser has the Pencil, not PencilKit's")
             XCTAssertTrue(controller.wholeStrokeEraserClaim.isEnabled, "the Pencil does not scroll the pages instead")
             let lines = PKDrawing(strokes: offsets.map {
                 Self.line(from: CGPoint(x: x + $0, y: 60), to: CGPoint(x: x + $0, y: 260), width: 0.3)

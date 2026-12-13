@@ -219,8 +219,8 @@ final class InkStaysDrawnTests: XCTestCase {
         pencil.wobble(to: CGPoint(x: 580, y: 330), steps: 40)
         pencil.lift()
         controller.inkTiming.lastLift = CACurrentMediaTime() + 60
-        Self.wait(until: { page.canvas.drawing.strokes.count == 1 && controller.inkFlights.isEmpty }, timeout: 3)
-        XCTAssertEqual(page.canvas.drawing.strokes.count, 1, "PencilKit committed the stroke")
+        Self.wait(until: { controller.inkDrawing(of: page.canvas).strokes.count == 1 && controller.inkFlights.isEmpty }, timeout: 3)
+        XCTAssertEqual(controller.inkDrawing(of: page.canvas).strokes.count, 1, "PencilKit committed the stroke")
         controller.inkTiming.lastLift = CACurrentMediaTime() + 60
         HoldPage.turn(0.3)
         // Only the handover and the masks are under test: PencilKit's reports and the live pen's expiry would retire
@@ -285,8 +285,8 @@ final class InkStaysDrawnTests: XCTestCase {
         pencil.wobble(to: CGPoint(x: 580, y: 330), steps: 40)
         pencil.lift()
         controller.inkTiming.lastLift = CACurrentMediaTime() + 60
-        Self.wait(until: { page.canvas.drawing.strokes.count == 1 && controller.inkFlights.isEmpty }, timeout: 3)
-        XCTAssertEqual(page.canvas.drawing.strokes.count, 1, "PencilKit committed the stroke")
+        Self.wait(until: { controller.inkDrawing(of: page.canvas).strokes.count == 1 && controller.inkFlights.isEmpty }, timeout: 3)
+        XCTAssertEqual(controller.inkDrawing(of: page.canvas).strokes.count, 1, "PencilKit committed the stroke")
         controller.inkTiming.lastLift = CACurrentMediaTime() + 60
         HoldPage.turn(0.3)
         // The stroke stays handed over, and watched: PencilKit's reports and the live pen's expiry would retire it.
@@ -343,8 +343,8 @@ final class InkStaysDrawnTests: XCTestCase {
         pencil.wobble(to: CGPoint(x: 300, y: 420), steps: 20)
         pencil.lift()
         controller.inkTiming.lastLift = CACurrentMediaTime() + 60
-        Self.wait(until: { page.canvas.drawing.strokes.count == 2 && controller.inkFlights.isEmpty }, timeout: 3)
-        XCTAssertEqual(page.canvas.drawing.strokes.count, 2, "PencilKit committed both strokes")
+        Self.wait(until: { controller.inkDrawing(of: page.canvas).strokes.count == 2 && controller.inkFlights.isEmpty }, timeout: 3)
+        XCTAssertEqual(controller.inkDrawing(of: page.canvas).strokes.count, 2, "PencilKit committed both strokes")
         controller.inkTiming.lastLift = CACurrentMediaTime() + 60
         HoldPage.turn(0.3)
         let newest = try XCTUnwrap(controller.livePen.strokes.last, "the newest stroke is the live pen's")
@@ -627,7 +627,7 @@ final class InkStaysDrawnTests: XCTestCase {
     /// and drawn its clear copies; their swaps are held back, as in a burst of writing, until the test lands them.
     private func writeHeldBack(_ count: Int, on page: HoldPage, from first: Int = 0) throws {
         let controller = page.controller
-        let before = page.canvas.drawing.strokes.count
+        let before = controller.inkDrawing(of: page.canvas).strokes.count
         for i in first..<(first + count) {
             var pencil = page.pencil()
             let x = 80 + CGFloat(i) * 90
@@ -637,8 +637,8 @@ final class InkStaysDrawnTests: XCTestCase {
             controller.inkTiming.lastLift = CACurrentMediaTime() + 60
             HoldPage.turn(0.05)
         }
-        Self.wait(until: { page.canvas.drawing.strokes.count == before + count && controller.inkFlights.isEmpty }, timeout: 3)
-        XCTAssertEqual(page.canvas.drawing.strokes.count, before + count, "PencilKit committed the strokes")
+        Self.wait(until: { controller.inkDrawing(of: page.canvas).strokes.count == before + count && controller.inkFlights.isEmpty }, timeout: 3)
+        XCTAssertEqual(controller.inkDrawing(of: page.canvas).strokes.count, before + count, "PencilKit committed the strokes")
         controller.inkTiming.lastLift = CACurrentMediaTime() + 60
         HoldPage.turn(0.3)
         XCTAssertTrue(controller.hasPendingInk, "their swaps wait")

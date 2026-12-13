@@ -55,7 +55,7 @@ final class LaserPointerScreenshotTests: XCTestCase {
         controller.laserEvent(.moved(controller.pdfView.convert(CGPoint(x: 360, y: 190), from: canvas)))
         spin(0.3)
         XCTAssertTrue(controller.laserDotVisible)
-        XCTAssertTrue(controller.canvases.values.allSatisfy { !$0.drawingGestureRecognizer.isEnabled })
+        XCTAssertTrue(controller.canvases.values.allSatisfy { !$0.takesPencil })
         try capture(window, "laser-ipad-worksheet")
 
         // The student view, both framings, while the Pencil still points.

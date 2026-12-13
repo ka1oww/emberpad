@@ -195,7 +195,7 @@ final class WorksheetZoomTests: XCTestCase {
         let onScreen = pageSpace.convert(pageSpace.bounds, to: window)
         let visible = onScreen.intersection(window.bounds.insetBy(dx: 40, dy: 150))
         let start = CGPoint(x: visible.minX + 20, y: visible.midY)
-        let recognizers: [UIGestureRecognizer] = [canvas.drawingGestureRecognizer, controller.liveInk]
+        let recognizers: [UIGestureRecognizer] = [canvas.pencilCanvas.drawingGestureRecognizer, controller.liveInk]
             + (PDFOverlayPageController.holdRecognizer(on: canvas).map { [$0] } ?? [])
         var stroke = PencilStroke(window: window, view: canvas, recognizers: recognizers, asksDelegates: true)
         stroke.down(at: start)

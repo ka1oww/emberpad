@@ -99,7 +99,7 @@ final class EraserPreviewScreenshotTests: XCTestCase {
         await pause(0.6)
         let space = canvas.pageSpace
         var stroke = PencilStroke(window: window, view: canvas,
-                                  recognizers: [canvas.drawingGestureRecognizer, renderer.eraserTouch])
+                                  recognizers: [canvas.pencilCanvas.drawingGestureRecognizer, renderer.eraserTouch])
         stroke.down(at: space.convert(CGPoint(x: 150, y: 320), to: nil))
         stroke.move(to: space.convert(CGPoint(x: 300, y: 420), to: nil), steps: 30)
         stroke.move(to: space.convert(CGPoint(x: 340, y: 470), to: nil), steps: 10)

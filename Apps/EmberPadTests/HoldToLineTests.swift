@@ -388,7 +388,7 @@ struct HeldPencil {
     init(page: HoldPage) { self.page = page }
 
     private var recognizers: [UIGestureRecognizer] {
-        [page.canvas.drawingGestureRecognizer, page.controller.liveInk, page.hold]
+        [page.canvas.pencilCanvas.drawingGestureRecognizer, page.controller.liveInk, page.hold]
     }
 
     mutating func down(at point: CGPoint) {
@@ -416,7 +416,7 @@ struct HeldPencil {
         touch.stubPhase = .moved
         let event = PencilEventStub(touch)
         let start = CACurrentMediaTime()
-        page.canvas.drawingGestureRecognizer.touchesMoved([touch], with: event)
+        page.canvas.pencilCanvas.drawingGestureRecognizer.touchesMoved([touch], with: event)
         let ownStart = CACurrentMediaTime()
         page.controller.liveInk.touchesMoved([touch], with: event)
         page.hold.touchesMoved([touch], with: event)

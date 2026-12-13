@@ -72,18 +72,18 @@ final class LaserPointerTests: XCTestCase {
         XCTAssertTrue(controller.pdfView.gestureRecognizers?.contains { $0 === controller.laser } == true)
         let canvases = Array(controller.canvases.values)
         XCTAssertFalse(canvases.isEmpty)
-        XCTAssertTrue(canvases.contains { $0.drawingGestureRecognizer.isEnabled }, "The pen inks on the focused page")
+        XCTAssertTrue(canvases.contains { $0.takesPencil }, "The pen inks on the focused page")
         XCTAssertFalse(controller.laser.isEnabled)
 
         tools.select(.laser)
         XCTAssertTrue(controller.laser.isEnabled)
-        XCTAssertTrue(controller.canvases.values.allSatisfy { !$0.drawingGestureRecognizer.isEnabled }, "No page can ink")
+        XCTAssertTrue(controller.canvases.values.allSatisfy { !$0.takesPencil }, "No page can ink")
         XCTAssertFalse(controller.gestureRecognizer(controller.laser, shouldRecognizeSimultaneouslyWith: UIPanGestureRecognizer()),
                        "Once the laser has the Pencil the pages do not scroll under it")
 
         tools.select(.pen)
         XCTAssertFalse(controller.laser.isEnabled)
-        XCTAssertTrue(controller.canvases.values.contains { $0.drawingGestureRecognizer.isEnabled }, "The pen inks again")
+        XCTAssertTrue(controller.canvases.values.contains { $0.takesPencil }, "The pen inks again")
     }
 
     func testPointingShowsTheDotOnBothScreensAndNeverChangesTheInk() throws {

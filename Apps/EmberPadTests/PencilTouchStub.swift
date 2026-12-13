@@ -1,5 +1,6 @@
 import UIKit
 import PencilKit
+@testable import EmberPad
 
 /// A stand-in Apple Pencil touch for tests (EP68). UIKit cannot synthesise Pencil touches in the Simulator, but a
 /// recogniser fed directly with a `UITouch` subclass that reports its own location, type and time behaves as it would
@@ -141,4 +142,26 @@ struct PencilStroke {
 private final class DisplayFrames: NSObject {
     var count = 0
     @objc func frame(_ link: CADisplayLink) { count += 1 }
+}
+
+extension PKCanvasView {
+    /// The canvas a Pencil stroke on this page canvas writes on now, whose drawing recogniser a stand-in stroke is
+    /// handed (EP217): the page's capture canvas while it takes the Pencil (the pen, the highlighter, the Shape tool),
+    /// else the page canvas itself (the erasers). A capture canvas is swapped for an empty one at each landing, so
+    /// this is read for each stroke.
+    var pencilCanvas: PKCanvasView {
+        if let capture = (superview as? PageInkView)?.capture, capture.drawingGestureRecognizer.isEnabled { return capture }
+        return self
+    }
+
+    /// The ink layers EmberPad lays over this page canvas (set aside, live, lifted), leaving out its capture canvases
+    /// (EP217).
+    var inkLayers: [PKCanvasView] {
+        subviews.compactMap { $0 as? PKCanvasView }.filter { !($0 is CaptureCanvasView) }
+    }
+
+    /// Whether this page canvas's page takes the Pencil now, on the page canvas or its capture canvas (EP217).
+    var takesPencil: Bool {
+        drawingGestureRecognizer.isEnabled || (superview as? PageInkView)?.capture?.drawingGestureRecognizer.isEnabled == true
+    }
 }

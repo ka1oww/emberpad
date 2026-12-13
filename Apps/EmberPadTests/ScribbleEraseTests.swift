@@ -310,7 +310,7 @@ final class ScribbleEraseTests: XCTestCase {
         let space = canvas.pageSpace
         let corners = Self.zigzagCorners()
         var stroke = PencilStroke(window: window, view: canvas,
-                                  recognizers: [canvas.drawingGestureRecognizer, controller.liveInk, hold], asksDelegates: true)
+                                  recognizers: [canvas.pencilCanvas.drawingGestureRecognizer, controller.liveInk, hold], asksDelegates: true)
         stroke.down(at: space.convert(corners[0], to: nil))
         for corner in corners.dropFirst() { stroke.move(to: space.convert(corner, to: nil), steps: 6) }
         stroke.lift()
@@ -349,7 +349,7 @@ final class ScribbleEraseTests: XCTestCase {
         let space = canvas.pageSpace
         let corners = Self.zigzagCorners()
         var stroke = PencilStroke(window: window, view: canvas,
-                                  recognizers: [canvas.drawingGestureRecognizer, controller.liveInk, hold], asksDelegates: true)
+                                  recognizers: [canvas.pencilCanvas.drawingGestureRecognizer, controller.liveInk, hold], asksDelegates: true)
         stroke.down(at: space.convert(corners[0], to: nil))
         stroke.move(to: space.convert(corners[1], to: nil), steps: 6)
         // The main thread stalls past a hold on the first straight stretch; the late timer then fires first.

@@ -1293,7 +1293,7 @@ final class DeviceDrawingStressTests: XCTestCase {
         scenario.check("the page the scroll stops on is reported once", reported == [landed],
                        "reported \(reported.map { String($0 + 1) }), stopped on page \(landed + 1)")
         scenario.check("the page the scroll stops on is focused", scenario.page.canvas(landed)?.isFirstResponder == true
-                       && scenario.page.canvas(landed)?.drawingGestureRecognizer.isEnabled == true,
+                       && scenario.page.canvas(landed)?.takesPencil == true,
                        "page \(landed + 1) focused: \(scenario.page.canvas(landed)?.isFirstResponder == true)")
 
         // The Pencil at once on the page the scroll stopped on, in the clear band above the ink already there.

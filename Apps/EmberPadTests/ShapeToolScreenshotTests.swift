@@ -151,7 +151,7 @@ final class ShapeToolScreenshotTests: XCTestCase {
         chrome.readOnly = true
         await pause(1.0)
         XCTAssertTrue(renderer.readOnly)
-        XCTAssertFalse(canvas.drawingGestureRecognizer.isEnabled)
+        XCTAssertFalse(canvas.takesPencil)
         try save(window, "ep64-08-read-only")
         chrome.readOnly = false
         await pause(0.5)
