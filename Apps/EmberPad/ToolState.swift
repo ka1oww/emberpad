@@ -99,6 +99,8 @@ struct ToolSettings: Codable, Equatable, Sendable {
     /// pressure sensitivity (default 0 = Min; no slider shows it).
     var penTipSharpness = PenFeelSettings().tipSharpness
     var penPressureSensitivity = PenFeelSettings().pressureSensitivity
+    /// How much the pen's line is steadied, 0 (off, the default) to 1 (`PenFeel.stabilised`).
+    var penStabilisation = PenFeelSettings().stabilisation
     /// Whether the teacher has moved the Tip sharpness slider. Builds before
     /// EP51 did not store this and defaulted to 50%, so a stored 50% without it
     /// is that old default and decodes to today's default instead.
@@ -181,6 +183,7 @@ struct ToolSettings: Codable, Equatable, Sendable {
             penTipSharpness = d.penTipSharpness
         }
         penPressureSensitivity = (try? c.decodeIfPresent(Double.self, forKey: .penPressureSensitivity)) ?? d.penPressureSensitivity
+        penStabilisation = (try? c.decodeIfPresent(Double.self, forKey: .penStabilisation)) ?? d.penStabilisation
         laserMode = (try? c.decodeIfPresent(LaserMode.self, forKey: .laserMode)) ?? d.laserMode
         shapeSnap = (try? c.decodeIfPresent(Bool.self, forKey: .shapeSnap)) ?? d.shapeSnap
         shapeFill = (try? c.decodeIfPresent(Bool.self, forKey: .shapeFill)) ?? d.shapeFill
@@ -203,6 +206,7 @@ struct ToolSettings: Codable, Equatable, Sendable {
         s.eraserSizeIndex = Self.clamp(s.eraserSizeIndex, count: Theme.eraserSizes.count)
         s.penTipSharpness = Self.unit(s.penTipSharpness, fallback: Self().penTipSharpness)
         s.penPressureSensitivity = Self.unit(s.penPressureSensitivity, fallback: Self().penPressureSensitivity)
+        s.penStabilisation = Self.unit(s.penStabilisation, fallback: Self().penStabilisation)
         s.toolbarAlong = Self.unit(s.toolbarAlong, fallback: Self().toolbarAlong)
         s.paletteButton = s.paletteButton.flatMap { place in
             place.x.isFinite && place.y.isFinite ? PaletteButtonPlace(x: Self.unit(place.x, fallback: 1), y: Self.unit(place.y, fallback: 1)) : nil
@@ -243,7 +247,8 @@ struct ToolSettings: Codable, Equatable, Sendable {
     var highlighterWidth: CGFloat { Theme.highlighterWidths[highlighterWidthIndex] }
     var eraserSize: CGFloat { Theme.eraserSizes[eraserSizeIndex] }
     var penFeel: PenFeelSettings {
-        PenFeelSettings(tipSharpness: penTipSharpness, pressureSensitivity: penPressureSensitivity)
+        PenFeelSettings(tipSharpness: penTipSharpness, pressureSensitivity: penPressureSensitivity,
+                        stabilisation: penStabilisation)
     }
 
     /// The PencilKit tool every page canvas uses for `tool`.
@@ -499,6 +504,7 @@ final class ToolState {
         }
     }
     func setPenPressureSensitivity(_ value: Double) { update { $0.penPressureSensitivity = value } }
+    func setPenStabilisation(_ value: Double) { update { $0.penStabilisation = value } }
     func setLaserMode(_ mode: LaserMode) { update { $0.laserMode = mode } }
     func setShapeSnap(_ on: Bool) { update { $0.shapeSnap = on } }
     func setShapeFill(_ on: Bool) { update { $0.shapeFill = on } }

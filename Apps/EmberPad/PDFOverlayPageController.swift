@@ -1897,7 +1897,7 @@ extension PDFOverlayPageController {
         guard var straight = replacement else { return false }
         if PenFeel.isPenInk(straight.ink.inkType) {
             // A held pen line takes the same pen feel as the handwriting around it, in the same one swap.
-            straight = PenFeel.reshaped(straight, settings: tools.settings.penFeel, toolWidth: tools.settings.penWidth,
+            straight = PenFeel.reshaped(straight, settings: tools.settings.penFeel.unstabilised, toolWidth: tools.settings.penWidth,
                                         color: tools.settings.penColor) ?? straight
             // It lands as the line the live pen drew while the Pencil was down (EP96); this is only its fallback.
             enqueueInkEdit(page: page, index: strokes.count - 1, stroke: stroke,

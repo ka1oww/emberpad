@@ -401,6 +401,7 @@ struct ToolSettingsPopover: View {
                     TaggedRow(title: "Ball pen, brush pen", tag: "Not planned")
                 }
                 tipSharpnessSection
+                stabilisationSection
                 colorSection(.pen)
                 Section {
                     Toggle("Draw and hold: straight line",
@@ -522,6 +523,36 @@ struct ToolSettingsPopover: View {
             }
         } footer: {
             Text("Applied when the Pencil lifts.")
+        }
+    }
+
+    /// An optional steadier line: the ink runs a little behind the Pencil's tip (`PenFeel.stabilised`), the same
+    /// while writing and after the Pencil lifts. Off by default; a five-tick slider like Tip sharpness.
+    private var stabilisationSection: some View {
+        let value = tools.settings.penStabilisation
+        let label = value == 0 ? "Off" : "\(Int((value * 100).rounded()))%"
+        return Section {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack {
+                    Text("Stabilisation")
+                    Spacer()
+                    Text(label).monospacedDigit().foregroundStyle(Theme.text2)
+                }
+                Slider(value: Binding(get: { value }, set: tools.setPenStabilisation), in: 0...1, step: PenFeel.sliderStep)
+                    .accessibilityLabel("Stabilisation")
+                    .accessibilityValue(value == 0 ? "Off" : "\(Int((value * 100).rounded())) percent")
+                // Five ticks: Off, 25, 50, 75 and 100%.
+                HStack {
+                    ForEach(0..<5, id: \.self) { index in
+                        if index > 0 { Spacer() }
+                        Capsule().fill(Theme.line).frame(width: 2, height: 6)
+                    }
+                }
+                .padding(.horizontal, 13)
+                .accessibilityHidden(true)
+            }
+        } footer: {
+            Text("Steadier lines and neater diagrams. The ink runs a little behind the Pencil, more at higher settings.")
         }
     }
 
