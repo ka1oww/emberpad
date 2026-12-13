@@ -93,7 +93,11 @@ final class PenStabilisationTests: XCTestCase {
         let landed = try XCTUnwrap(pen.landingStroke(id: try XCTUnwrap(pen.strokes.first?.id)))
         XCTAssertEqual(Array(writing.path).map(\.location), Array(landed.path).map(\.location),
                        "The ink drawn while writing is the ink that lands")
-        XCTAssertEqual(Array(landed.path).last?.location, Self.jagged().last, "and it ends where the Pencil lifted")
+        // PencilKit keeps locations as Float32, so the lifted point is the Pencil's to within that rounding.
+        let end = try XCTUnwrap(Array(landed.path).last?.location)
+        let lifted = try XCTUnwrap(Self.jagged().last)
+        XCTAssertEqual(end.x, lifted.x, accuracy: 1e-3, "and it ends where the Pencil lifted")
+        XCTAssertEqual(end.y, lifted.y, accuracy: 1e-3, "and it ends where the Pencil lifted")
     }
 
     func testAPencilKitStrokeWithNoLiveSamplesIsSteadiedTheSameWay() throws {

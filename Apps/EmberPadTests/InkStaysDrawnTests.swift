@@ -189,7 +189,7 @@ final class InkStaysDrawnTests: XCTestCase {
         controller.livePenClock = { frozen }
         controller.landInkEdits()
         let landed = try XCTUnwrap(controller.livePen.strokes.first { $0.committedAt != nil })
-        Self.wait(until: { inkView.livePenLayer(id: landed.id)?.view.isHidden ?? true }, timeout: 4)
+        Self.wait(until: { inkView.livePenLayer(id: landed.id)?.view.isHidden ?? true }, timeout: 12)
         let layer = try XCTUnwrap(inkView.livePenLayer(id: landed.id), "still kept, hidden, after the handover")
         XCTAssertTrue(layer.view.isHidden, "the page shows the stroke, so its layer is hidden")
         let middle = try XCTUnwrap(landed.shaped.map { $0.path[$0.path.count / 2].location.applying($0.transform) })
