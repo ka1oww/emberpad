@@ -929,6 +929,10 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         if eraserHover.isEnabled != erasing { eraserHover.isEnabled = erasing }
         if wholeStrokeEraserClaim.isEnabled != ownEraser { wholeStrokeEraserClaim.isEnabled = ownEraser }
         if !erasing { hideEraserCircle() }
+        // EP216: the focused page has the patches an erase shows itself with ready before the Pencil comes down.
+        if ownEraser, let page = activeCanvas?.superview as? PageInkView {
+            DispatchQueue.main.async { page.prepareErasePatches() }
+        }
     }
 
     /// Turns on, or off, the recognisers by which `canvas` takes the Pencil, as `updateCanvasInput` does for the
@@ -2098,7 +2102,14 @@ extension PDFOverlayPageController {
             }
             return
         }
-        if erase.sweepWaiting() { erase.unsent = true }
+        if erase.sweepWaiting() {
+            erase.unsent = true
+            // EP216: patches over the page show what went at once, and the page keeps its drawing until the lift.
+            let removed = erase.takeRemoved()
+            if (canvas.superview as? PageInkView)?.patchErase(removed: removed, kept: erase.kept) != true {
+                erase.unpatched = true
+            }
+        }
         sendWholeStrokeErase(erase)
     }
 
@@ -2112,8 +2123,15 @@ extension PDFOverlayPageController {
     /// to draw at a time: what the sweep takes until the tiles under the last one's strokes have been redrawn waits,
     /// and goes in one drawing then (checked each frame), or after `wholeStrokeEraseRenderPatience` at most. `now`
     /// (the lift, the end of the erase) gives it at once.
+    ///
+    /// EP216: while patches stand in for everything the erase has taken, the page is not given it until the lift: one
+    /// full pass a sweep. Only what no patch could show goes this way before then.
     private func sendWholeStrokeErase(_ erase: WholeStrokeEraseStroke, now: Bool = false) {
         guard erase.unsent else { return }
+        if !now, !erase.unpatched {
+            mirrorWholeStrokeErase(erase)
+            return
+        }
         let pageView = erase.canvas?.superview as? PageInkView
         if !now, let given = erase.given, CACurrentMediaTime() - given.at < Self.wholeStrokeEraseRenderPatience,
            pageView?.hasRedrawn(given.tiles) == false {
@@ -2132,9 +2150,37 @@ extension PDFOverlayPageController {
         }
         erase.sendCheck?.cancel()
         erase.sendCheck = nil
+        erase.mirror?.cancel()
+        erase.mirror = nil
+        erase.unpatched = false
         let reach = erase.takeUnsent()
         erase.given = (CACurrentMediaTime(), pageView?.tileSeeds(over: reach) ?? [:])
+        let tiles = pageView?.pageTiles()
         setWholeStrokeErasedDrawing(PKDrawing(strokes: erase.strokes), page: erase.page)
+        if let pageView, let tiles { pageView.erasePatchesLanded(since: tiles, kept: erase.kept) }
+    }
+
+    /// EP216: the longest the session (the student view, the save) waits for what an erase has taken while the page
+    /// keeps its drawing, in seconds.
+    static let wholeStrokeEraseMirrorInterval: CFTimeInterval = 0.25
+
+    /// EP216: gives the session what the erase has taken while patches show it on the page, at most every
+    /// `wholeStrokeEraseMirrorInterval`, so the student view follows the sweep as it did. The page itself is given it
+    /// at the lift.
+    private func mirrorWholeStrokeErase(_ erase: WholeStrokeEraseStroke) {
+        guard erase.mirror == nil else { return }
+        let work = DispatchWorkItem { [weak self, weak erase] in
+            MainActor.assumeIsolated {
+                guard let self, let erase else { return }
+                erase.mirror = nil
+                guard self.wholeStrokeErase === erase, erase.unsent else { return }
+                erase.mirroredAt = CACurrentMediaTime()
+                self.session.update(PKDrawing(strokes: erase.strokes), page: erase.page)
+            }
+        }
+        erase.mirror = work
+        let wait = max(0, erase.mirroredAt + Self.wholeStrokeEraseMirrorInterval - CACurrentMediaTime())
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
     }
 
     private func setWholeStrokeErasedDrawing(_ drawing: PKDrawing, page: Int) {
@@ -2184,6 +2230,8 @@ extension PDFOverlayPageController {
                 sendWholeStrokeErase(erase, now: true)
             } else {
                 _ = erase.takeUnsent()
+                // EP216: the page is not given the erase here, so its patches go now.
+                (erase.canvas?.superview as? PageInkView)?.dropErasePatches()
                 session.update(PKDrawing(strokes: erase.strokes), page: erase.page)
             }
         }
@@ -2191,6 +2239,8 @@ extension PDFOverlayPageController {
         erase.retry?.cancel()
         erase.sendCheck?.cancel()
         erase.sendCheck = nil
+        erase.mirror?.cancel()
+        erase.mirror = nil
         guard let before = erase.before, let canvas = erase.canvas, erase.strokes.count < before.strokes.count,
               let undoManager = inkSelection.undoManagerOverride ?? canvas.undoManager else { return }
         let after = PKDrawing(strokes: erase.strokes)

@@ -1,4 +1,5 @@
 import XCTest
+import PDFKit
 import PencilKit
 import EmberSyncKit
 @testable import EmberPad
@@ -193,13 +194,14 @@ final class WholeStrokeEraseTests: XCTestCase {
     /// to take on almost every sample. Given one drawing a sample, a page full of ink on the iPad drew them one after
     /// another and the ink went slowly behind the Pencil. The page now has one erase drawing to draw at a time: what
     /// the sweep takes meanwhile goes in the next, and the page still ends with every touched stroke gone, saved, and
-    /// one undo step.
+    /// one undo step. EP216: the page is given drawings during a sweep only where no patch can show the erase, as here.
     func testASweepGivesThePageOneDrawingAtATime() throws {
         let tools = makeTools()
         let session = try makeSession()
         let controller = try host(session, tools: tools)
         let canvas = try XCTUnwrap(controller.canvases[0])
         let window = try XCTUnwrap(canvas.window)
+        try XCTUnwrap(canvas.superview as? PageInkView).erasePatchLimit = 0
         // A page full of ink below, and 40 lines 8 pt apart that the sweep crosses, one or so a sample.
         let filler = (0..<200).map { n -> PKStroke in
             let x = 60 + CGFloat(n % 20) * 24, y = 380 + CGFloat(n / 20) * 20
@@ -246,6 +248,180 @@ final class WholeStrokeEraseTests: XCTestCase {
         XCTAssertEqual(canvas.drawing.strokes.count, filler.count + lines.count, "undo brings every erased line back")
         canvas.undoManager?.redo()
         XCTAssertEqual(canvas.drawing.strokes.count, filler.count, "redo erases them again")
+    }
+
+    /// EP216: PencilKit redraws every tile holding ink for each drawing the page is given, so on an A3 page full of
+    /// ink each drawing an erase gave the page cost a full pass. While the eraser is down the page now keeps its
+    /// drawing: patches over the squares under the strokes taken show the ink the page keeps there, and the page is
+    /// given its drawing once, at the lift. What is erased, saved and undone is as before.
+    func testALongSweepOnAFullA3PageGivesThePageOneDrawing() throws {
+        let tools = makeTools()
+        let (session, store) = try makeA3Session()
+        let controller = try host(session, tools: tools)
+        let canvas = try XCTUnwrap(controller.canvases[0])
+        let window = try XCTUnwrap(canvas.window)
+        let pageView = try XCTUnwrap(canvas.superview as? PageInkView)
+        let space = canvas.pageSpace
+        let ink = Self.fullPage(space.bounds.size)
+        canvas.drawing = PKDrawing(strokes: ink)
+        controller.canvasViewDrawingDidChange(canvas)
+        PencilStroke.turn(1)
+        tools.select(.eraser)
+        tools.selectEraserSize(1)
+        PencilStroke.turn(0.3)
+        let before = canvas.drawing.dataRepresentation()
+        let given = controller.wholeStrokeEraseDrawingCount
+
+        // About two seconds of erasing, back and forth across the part of the page on screen.
+        let shown = space.convert(window.bounds, from: window).intersection(space.bounds).insetBy(dx: 40, dy: 60)
+        // Back to where the Pencil came down at the end, where the stand-in touch lifts.
+        let zigzag = Self.zigzag(in: shown, passes: 4, samplesPerPass: 30)
+        let path = zigzag + [zigzag[0]]
+        var stroke = PencilStroke(window: window, view: canvas, recognizers: [controller.eraserTouch])
+        stroke.down(at: space.convert(path[0], to: nil))
+        var patched = 0
+        for point in path.dropFirst() {
+            controller.eraserTouchEvent(.moved([LiveInkSample(location: space.convert(point, to: controller.pdfView))], predicted: []))
+            PencilStroke.turn(1.0 / 60)
+            patched = max(patched, pageView.erasePatchCells.count)
+        }
+        PencilStroke.turn(0.5)
+        let kept = try XCTUnwrap(controller.wholeStrokeErase).strokes
+        print("EP216 sweep: \(ink.count) strokes, \(ink.count - kept.count) erased, at most \(patched) patches shown")
+        XCTAssertGreaterThan(ink.count - kept.count, 100, "the sweep erased a good part of the page")
+        XCTAssertEqual(controller.wholeStrokeEraseDrawingCount, given, "the page keeps its drawing while the eraser is down")
+        XCTAssertEqual(canvas.drawing.strokes.count, ink.count)
+        XCTAssertGreaterThan(patched, 0, "patches show the erase meanwhile")
+        XCTAssertGreaterThan(pageView.erasePatchCells.count, 0)
+        let keptIDs = Set(kept.map(InkStrokeID.init))
+        for strokes in pageView.erasePatchStrokes {
+            XCTAssertTrue(strokes.allSatisfy { keptIDs.contains(InkStrokeID($0)) }, "a patch draws only ink the page keeps")
+        }
+        XCTAssertEqual(session.drawing(on: 0).strokes.count, kept.count, "the student view follows the sweep")
+
+        stroke.lift()
+        var deadline = Date().addingTimeInterval(2)
+        while controller.wholeStrokeErase != nil, Date() < deadline { PencilStroke.turn(0.02) }
+        XCTAssertNil(controller.wholeStrokeErase)
+        XCTAssertEqual(controller.wholeStrokeEraseDrawingCount - given, 1, "one drawing, at the lift")
+        XCTAssertEqual(canvas.drawing.strokes.map(InkStrokeID.init), kept.map(InkStrokeID.init), "the page keeps what the patches showed")
+        let lifted = CACurrentMediaTime()
+        deadline = Date().addingTimeInterval(3)
+        while pageView.erasePatchCount > 0, Date() < deadline { PencilStroke.turn(0.02) }
+        XCTAssertEqual(pageView.erasePatchCount, 0, "the patches go once the page has redrawn its tiles")
+        print("EP216 patches went \(Int((CACurrentMediaTime() - lifted) * 1000)) ms after the lift")
+        XCTAssertFalse(canvas.subviews.contains { $0 is PKCanvasView && !pageView.isLivePenLayer($0) }, "no patch is left in the page")
+
+        // Saved as shown, and one undo step that brings the page back exactly.
+        XCTAssertEqual(session.drawing(on: 0).dataRepresentation(), canvas.drawing.dataRepresentation(), "the page saves what is shown")
+        try wait { try await session.flush() }
+        let pageID = session.pages.pages[0].id
+        let saved = try XCTUnwrap(try wait { try await store.drawing(documentID: session.record.id, pageID: pageID) })
+        XCTAssertEqual(try PKDrawing(data: saved).strokes.map(InkStrokeID.init), kept.map(InkStrokeID.init), "the file holds the erased page")
+        XCTAssertEqual(canvas.undoManager?.undoActionName, "Erase", "one undo step")
+        canvas.undoManager?.undo()
+        XCTAssertEqual(canvas.drawing.dataRepresentation(), before, "undo brings the page back as it was")
+        XCTAssertEqual(session.drawing(on: 0).dataRepresentation(), before)
+        XCTAssertFalse(canvas.undoManager?.canUndo ?? true, "the sweep was one undo step")
+        canvas.undoManager?.redo()
+        XCTAssertEqual(canvas.drawing.strokes.map(InkStrokeID.init), kept.map(InkStrokeID.init), "redo erases it again")
+        XCTAssertEqual(session.drawing(on: 0).strokes.map(InkStrokeID.init), kept.map(InkStrokeID.init))
+    }
+
+    /// EP216: the ink can be drawn for a new zoom while the eraser is down. The patches keep their squares and are cut
+    /// to them again, the page is still given one drawing at the lift, and the patches still go.
+    func testAZoomDuringAnEraseKeepsThePatches() throws {
+        let tools = makeTools()
+        let (session, _) = try makeA3Session()
+        let controller = try host(session, tools: tools)
+        let canvas = try XCTUnwrap(controller.canvases[0])
+        let window = try XCTUnwrap(canvas.window)
+        let pageView = try XCTUnwrap(canvas.superview as? PageInkView)
+        let space = canvas.pageSpace
+        let ink = Self.fullPage(space.bounds.size)
+        canvas.drawing = PKDrawing(strokes: ink)
+        controller.canvasViewDrawingDidChange(canvas)
+        PencilStroke.turn(1)
+        tools.select(.eraser)
+        tools.selectEraserSize(0)
+        PencilStroke.turn(0.3)
+        let given = controller.wholeStrokeEraseDrawingCount
+
+        let shown = space.convert(window.bounds, from: window).intersection(space.bounds).insetBy(dx: 60, dy: 80)
+        var stroke = PencilStroke(window: window, view: canvas, recognizers: [controller.eraserTouch])
+        func sweep(at y: CGFloat) {
+            for step in 0...20 {
+                let point = CGPoint(x: shown.minX + shown.width * CGFloat(step) / 20, y: y)
+                controller.eraserTouchEvent(.moved([LiveInkSample(location: space.convert(point, to: controller.pdfView))], predicted: []))
+                PencilStroke.turn(1.0 / 60)
+            }
+        }
+        stroke.down(at: space.convert(CGPoint(x: shown.minX, y: shown.minY), to: nil))
+        sweep(at: shown.minY)
+        PencilStroke.turn(0.5)
+        let cells = pageView.erasePatchCells
+        XCTAssertFalse(cells.isEmpty)
+        let scale = pageView.inkScale
+
+        pageView.setPDFScale(scale * 2)
+        PencilStroke.turn(0.5)
+        XCTAssertEqual(pageView.inkScale, scale * 2, "the ink is drawn for the new zoom")
+        let now = pageView.erasePatchCells
+        XCTAssertTrue(cells.allSatisfy { now.contains($0) }, "each patch keeps its square")
+        XCTAssertEqual(controller.wholeStrokeEraseDrawingCount, given, "the zoom gives the page no drawing")
+
+        sweep(at: shown.midY)
+        // Back to where the Pencil came down, where the stand-in touch lifts.
+        let start = CGPoint(x: shown.minX, y: shown.minY)
+        controller.eraserTouchEvent(.moved([LiveInkSample(location: space.convert(start, to: controller.pdfView))], predicted: []))
+        PencilStroke.turn(0.3)
+        let kept = try XCTUnwrap(controller.wholeStrokeErase).strokes
+        XCTAssertGreaterThan(pageView.erasePatchCells.count, cells.count, "the squares the sweep reaches after the zoom have patches too")
+        stroke.lift()
+        var deadline = Date().addingTimeInterval(2)
+        while controller.wholeStrokeErase != nil, Date() < deadline { PencilStroke.turn(0.02) }
+        XCTAssertEqual(controller.wholeStrokeEraseDrawingCount - given, 1, "one drawing, at the lift")
+        XCTAssertEqual(canvas.drawing.strokes.map(InkStrokeID.init), kept.map(InkStrokeID.init))
+        XCTAssertLessThan(kept.count, ink.count)
+        deadline = Date().addingTimeInterval(3)
+        while pageView.erasePatchCount > 0, Date() < deadline { PencilStroke.turn(0.02) }
+        XCTAssertEqual(pageView.erasePatchCount, 0, "the patches go once the page has redrawn")
+    }
+
+    /// EP216: an undo straight after an erase, while its patches still stand in for parts of the page, takes them away
+    /// with the erase.
+    func testAnUndoTakesThePatchesAway() throws {
+        let tools = makeTools()
+        let (session, _) = try makeA3Session()
+        let controller = try host(session, tools: tools)
+        let canvas = try XCTUnwrap(controller.canvases[0])
+        let window = try XCTUnwrap(canvas.window)
+        let pageView = try XCTUnwrap(canvas.superview as? PageInkView)
+        let space = canvas.pageSpace
+        let ink = Self.fullPage(space.bounds.size)
+        canvas.drawing = PKDrawing(strokes: ink)
+        controller.canvasViewDrawingDidChange(canvas)
+        PencilStroke.turn(1)
+        tools.select(.eraser)
+        PencilStroke.turn(0.3)
+        let before = canvas.drawing.dataRepresentation()
+        let shown = space.convert(window.bounds, from: window).intersection(space.bounds).insetBy(dx: 60, dy: 80)
+        var stroke = PencilStroke(window: window, view: canvas, recognizers: [controller.eraserTouch])
+        stroke.down(at: space.convert(CGPoint(x: shown.minX, y: shown.midY), to: nil))
+        for step in 0...10 {
+            let point = CGPoint(x: shown.minX + shown.width * CGFloat(step) / 10, y: shown.midY)
+            controller.eraserTouchEvent(.moved([LiveInkSample(location: space.convert(point, to: controller.pdfView))], predicted: []))
+            PencilStroke.turn(1.0 / 60)
+        }
+        PencilStroke.turn(0.4)
+        XCTAssertGreaterThan(pageView.erasePatchCount, 0)
+        stroke.lift()
+        XCTAssertNil(controller.wholeStrokeErase, "the erase is done")
+        // At once, before the page has redrawn.
+        canvas.undoManager?.undo()
+        XCTAssertEqual(pageView.erasePatchCount, 0, "the undo takes the patches with the erase")
+        XCTAssertEqual(canvas.drawing.dataRepresentation(), before)
+        XCTAssertEqual(session.drawing(on: 0).dataRepresentation(), before)
     }
 
     /// "Erase highlighter only" with the sized whole-stroke eraser: the highlight under the circle goes, the pen ink
@@ -331,6 +507,63 @@ final class WholeStrokeEraseTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ep99-\(UUID().uuidString)", isDirectory: true)
         roots.append(root)
         return try StudentMirrorFixture.session(.student, pages: 1, root: root)
+    }
+
+    /// An A3 squared page as the Grid Notebook adds it, with no ink yet, and the store it saves to.
+    private func makeA3Session() throws -> (DocumentSession, LibraryStore) {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ep216-\(UUID().uuidString)", isDirectory: true)
+        roots.append(root)
+        let store = try LibraryStore(root: root)
+        let data = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 595, height: 842)).pdfData { $0.beginPage() }
+        let pdf = try XCTUnwrap(PDFDocument(data: data))
+        let source = try SourcePath(classFolder: "Synthetic Subject", relativePath: "ep216.pdf")
+        let record = try wait { try await store.importPDF(data: data, source: source, pageCount: 1) }
+        let manifest = try wait { try await store.insertPage(.a3Squared, at: 0, documentID: record.id) }
+        try WorksheetPages.apply(manifest, to: pdf)
+        let session = DocumentSession(record: record, pdf: pdf, originalURL: root.appendingPathComponent("ep216.pdf"),
+                                      pages: manifest, drawings: [:], store: store)
+        return (session, store)
+    }
+
+    /// Short strokes, about as dense as handwriting, over the whole page: one every 16 by 14 points, in fountain pen
+    /// ink, which the page's tiles draw, so a patch goes only once the page shows the ink it kept.
+    static func fullPage(_ size: CGSize) -> [PKStroke] {
+        var index = 0
+        return stride(from: CGFloat(20), to: size.height - 20, by: 14).flatMap { y in
+            stride(from: CGFloat(20), to: size.width - 20, by: 16).map { x -> PKStroke in
+                index += 1
+                let points = (0...12).map { k -> PKStrokePoint in
+                    let t = CGFloat(k) / 12
+                    return PKStrokePoint(location: CGPoint(x: x + 8 * t, y: y + 6 * t), timeOffset: Double(k) * 0.008,
+                                         size: CGSize(width: 2.4, height: 2.4), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+                }
+                return PKStroke(ink: PKInk(.fountainPen, color: .black),
+                                path: PKStrokePath(controlPoints: points,
+                                                   creationDate: Date(timeIntervalSince1970: 1_800_000_000 + Double(index))))
+            }
+        }
+    }
+
+    /// Back and forth across `rect`, `passes` times, from its top to its bottom.
+    static func zigzag(in rect: CGRect, passes: Int, samplesPerPass: Int) -> [CGPoint] {
+        (0..<passes).flatMap { pass -> [CGPoint] in
+            let y = rect.minY + rect.height * CGFloat(pass) / CGFloat(max(passes - 1, 1))
+            return (0...samplesPerPass).map { step in
+                let t = CGFloat(step) / CGFloat(samplesPerPass)
+                return CGPoint(x: pass % 2 == 0 ? rect.minX + rect.width * t : rect.maxX - rect.width * t, y: y)
+            }
+        }
+    }
+
+    /// Runs `work` on the main actor, turning the run loop until it is done.
+    private func wait<T>(_ work: @escaping @MainActor () async throws -> T) throws -> T {
+        var outcome: Result<T, Error>?
+        Task { @MainActor in
+            do { outcome = .success(try await work()) } catch { outcome = .failure(error) }
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while outcome == nil, Date() < deadline { PencilStroke.turn(0.02) }
+        return try XCTUnwrap(outcome).get()
     }
 
     private func host(_ session: DocumentSession, tools: ToolState) throws -> PDFOverlayPageController {
