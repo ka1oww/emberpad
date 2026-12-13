@@ -71,13 +71,24 @@ struct LivePenStrokes {
                 return PenFeel.stroke(line.points(to: last, startTime: start), color: color, settings: settings,
                                       toolWidth: toolWidth, lifted: lifted, creationDate: date ?? creationDate)
             }
-            let points = all.map { s in
+            let real = samples.count
+            let guessed = lifted ? 0 : predicted.count
+            let points = all.enumerated().map { index, s in
                 PKStrokePoint(location: s.location, timeOffset: max(s.time - start, 0), size: CGSize(width: 2, height: 2),
-                              opacity: 1, force: s.force, azimuth: s.azimuth, altitude: s.altitude, secondaryScale: 1)
+                              opacity: index < real ? 1 : LivePenStrokes.predictedOpacity(at: index - real, of: guessed),
+                              force: s.force, azimuth: s.azimuth, altitude: s.altitude, secondaryScale: 1)
             }
             return PenFeel.stroke(points, color: color, settings: settings, toolWidth: toolWidth, lifted: lifted,
                                   creationDate: date ?? creationDate)
         }
+    }
+
+    /// The opacity of predicted point `index` of `count` beyond the last real sample: the guess is drawn fainter, and
+    /// fainter the further it reaches, so a wrong guess at a corner or a stroke end shows as a soft wisp, not a flick.
+    static func predictedOpacity(at index: Int, of count: Int) -> CGFloat {
+        guard count > 0 else { return 1 }
+        let along = CGFloat(index + 1) / CGFloat(count + 1)
+        return 0.5 * (1 - along)
     }
 
     /// A lifted stroke that PencilKit never commits (one it discarded) leaves after this long, as does a committed
