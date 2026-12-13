@@ -30,6 +30,17 @@ struct PenFeelSettings: Codable, Equatable, Sendable {
     var tipSharpness: Double = 1
     /// 0 = "Min" (pressure barely changes the width), 1 = "Max".
     var pressureSensitivity: Double = 0
+    /// 0 = off, the line goes exactly where the Pencil went (the default); up to 1, which steadies it most. The
+    /// ink then runs a little behind the Pencil's tip (`PenFeel.stabilised`).
+    var stabilisation: Double = 0
+
+    /// These settings without stabilisation, for a line the pen draws itself (a held straight line or shape), which
+    /// is already clean and would only be dragged out of true by it.
+    var unstabilised: PenFeelSettings {
+        var plain = self
+        plain.stabilisation = 0
+        return plain
+    }
 }
 
 enum PenFeel {
@@ -242,6 +253,49 @@ enum PenFeel {
         }
     }
 
+    // MARK: Stabilisation
+
+    /// How far, in page points, the ink runs behind a Pencil moving in a straight line at the strongest stabilisation.
+    /// Kept small, so even the strongest level is steady without feeling dragged.
+    static let strongestStabilisationLength: CGFloat = 6
+
+    /// How far the ink trails the Pencil, in page points, at stabilisation `level`; 0 when off.
+    static func stabilisationLength(level: Double) -> CGFloat {
+        CGFloat(clamped(level)) * strongestStabilisationLength
+    }
+
+    /// `points`, as written, steadied at stabilisation `level`: each point is pulled towards the Pencil's next position
+    /// by a share that grows with the distance the Pencil moved, so a wobble shorter than the trail is ironed out while
+    /// a long, even line is followed exactly, a fixed `stabilisationLength` behind. Each point depends only on the
+    /// ones before it, so the stroke already drawn never changes as it grows: drawn live and after lift it is one line.
+    /// The first point stays where the Pencil went down and the last where it is (or lifted), so the line always
+    /// reaches the Pencil. Off (level 0), or too short to steady, it is returned as it is.
+    static func stabilised(_ points: [CGPoint], level: Double) -> [CGPoint] {
+        let length = stabilisationLength(level: level)
+        guard length > 0, points.count > 2 else { return points }
+        var steadied = points
+        var held = points[0]
+        for i in 1..<(points.count - 1) {
+            let moved = hypot(points[i].x - points[i - 1].x, points[i].y - points[i - 1].y)
+            let share = 1 - exp(-moved / length)
+            held.x += share * (points[i].x - held.x)
+            held.y += share * (points[i].y - held.y)
+            steadied[i] = held
+        }
+        return steadied
+    }
+
+    /// `path` with its locations steadied (`stabilised`), everything else as given. The same path when stabilisation is off.
+    static func stabilised(_ path: [PKStrokePoint], settings: PenFeelSettings) -> [PKStrokePoint] {
+        guard settings.stabilisation > 0 else { return path }
+        let steadied = stabilised(path.map(\.location), level: settings.stabilisation)
+        return zip(path, steadied).map { point, location in
+            PKStrokePoint(location: location, timeOffset: point.timeOffset, size: point.size, opacity: point.opacity,
+                          force: point.force, azimuth: point.azimuth, altitude: point.altitude,
+                          secondaryScale: point.secondaryScale)
+        }
+    }
+
     // MARK: Shape
 
     /// How strongly a stroke `length` points long tapers, 0…1: not at all below `shortStrokeWidths` widths, so dots,
@@ -257,10 +311,11 @@ enum PenFeel {
     /// altitude, opacity and secondary scale as given; size and nib angle rebuilt from `toolWidth` (the pen width it
     /// is drawn with), its force, the stroke's direction and the tips. The start tip depends only on the distance from
     /// the start, so a stroke drawn live (`lifted` false) is already the lifted stroke without its end tip; `lifted`
-    /// adds the end tip.
-    static func shapedPoints(_ path: [PKStrokePoint], settings: PenFeelSettings, toolWidth: CGFloat,
+    /// adds the end tip. With stabilisation on, the locations are steadied first, the same way live and lifted.
+    static func shapedPoints(_ written: [PKStrokePoint], settings: PenFeelSettings, toolWidth: CGFloat,
                              lifted: Bool) -> [PKStrokePoint] {
-        guard !path.isEmpty, toolWidth > 0 else { return path }
+        guard !written.isEmpty, toolWidth > 0 else { return written }
+        let path = stabilised(written, settings: settings)
         let width = widthPerToolWidth * toolWidth
         let locations = path.map(\.location)
         let along = arcLengths(locations)
@@ -323,7 +378,7 @@ enum PenFeel {
         let points = shapedPoints(path, settings: settings, toolWidth: toolWidth, lifted: true)
         let changed = stroke.ink.inkType != ink.inkType || stroke.ink.requiredContentVersion != ink.requiredContentVersion
             || stroke.ink.color != ink.color
-            || zip(points, path).contains { $0.size != $1.size || abs($0.azimuth - $1.azimuth) > 1e-3 }
+            || zip(points, path).contains { $0.size != $1.size || abs($0.azimuth - $1.azimuth) > 1e-3 || $0.location != $1.location }
         guard changed else { return nil }
         let newPath = PKStrokePath(controlPoints: points, creationDate: stroke.path.creationDate)
         return PKStroke(ink: ink, path: newPath, transform: stroke.transform, mask: nil, randomSeed: stroke.randomSeed)

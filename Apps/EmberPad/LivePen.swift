@@ -68,7 +68,7 @@ struct LivePenStrokes {
                                       toolWidth: toolWidth, lifted: lifted, creationDate: date ?? creationDate)
             }
             if let line, let last = all.last {
-                return PenFeel.stroke(line.points(to: last, startTime: start), color: color, settings: settings,
+                return PenFeel.stroke(line.points(to: last, startTime: start), color: color, settings: settings.unstabilised,
                                       toolWidth: toolWidth, lifted: lifted, creationDate: date ?? creationDate)
             }
             let real = samples.count
@@ -423,12 +423,12 @@ struct HeldShape: Equatable {
     }
 
     /// The pen feel a held shape is drawn with: a closed shape has no start or end tip, so its outline is as wide
-    /// where it closes as everywhere else; an open one tapers at its ends like the pen's other strokes.
+    /// where it closes as everywhere else; an open one tapers at its ends like the pen's other strokes. Neither is
+    /// stabilised: the shape's outline is already clean.
     func feel(_ settings: PenFeelSettings) -> PenFeelSettings {
-        guard isClosed else { return settings }
-        var even = settings
-        even.tipSharpness = 0
-        return even
+        var plain = settings.unstabilised
+        if isClosed { plain.tipSharpness = 0 }
+        return plain
     }
 
     /// The shape's outline points, `StrokeSnap.pointSpacing` apart, timed evenly from the stroke's start to `last`.
