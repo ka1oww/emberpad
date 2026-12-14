@@ -56,6 +56,7 @@ final class PageInkView: UIView {
         // EP103: PencilKit redraws the page for the new zoom, as for a change to its drawing.
         pageDrawingDidChange()
         scribbleCutsDidChangeZoom()
+        erasePatchesDidChangeZoom()
     }
 
     override func layoutSubviews() {
@@ -280,7 +281,11 @@ final class PageInkView: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        guard window != nil else { return }
+        guard window != nil else {
+            dropErasePatches()
+            spareErasePatchViews = []
+            return
+        }
         // Not while the page is being put on screen: once that pass is over.
         DispatchQueue.main.async { [weak self] in self?.prepareSpareLivePenLayer() }
     }
@@ -683,6 +688,8 @@ final class PageInkView: UIView {
     /// otherwise left the moved ink showing over the page until the drop's patience ran out, as nothing the page drew
     /// would ever be under it.
     func pageDrawingReplaced(by drawing: PKDrawing) {
+        // EP216: the patches show the erase, which the page no longer holds.
+        dropErasePatches()
         for lift in lifts where lift.dropped != nil {
             let held = drawing.strokes.filter { lift.strokes.contains(InkStrokeID($0)) }
             let place = held.reduce(CGRect.null) { $0.union($1.renderBounds) }
@@ -738,6 +745,7 @@ final class PageInkView: UIView {
         if !handovers.isEmpty { handoverStarted = CACurrentMediaTime() }
         for index in scribbleCuts.indices where scribbleCuts[index].landed != nil { scribbleCuts[index].landed?.since = CACurrentMediaTime() }
         for lift in lifts where lift.dropped != nil { lift.dropped?.since = CACurrentMediaTime() }
+        for patch in erasePatches.values where patch.landed != nil { patch.landed?.since = CACurrentMediaTime() }
     }
 
     /// The page's tiles now, before a change to its drawing.
@@ -839,11 +847,14 @@ final class PageInkView: UIView {
     /// watch kept the main thread busy, and PencilKit took a quarter of a second to redraw an undone stroke away. So
     /// between frames the page is checked only once a tile has been redrawn, which is what the watch waits for.
     fileprivate func checkHandovers(betweenFrames: Bool = false) {
-        let tiles = tileLayers()
-        let stamps = tiles.map(\.seed)
+        let all = tileLayers()
+        let stamps = all.map(\.seed)
         if betweenFrames, stamps == checkedTileStamps { return }
         checkedTileStamps = stamps
         handoverChecks += 1
+        checkErasePatches(all)
+        // EP216: a tile hidden under an erase's patch shows nothing, so no live stroke leaves for what it holds.
+        let tiles = tilesOutsideErasePatches(all)
         // EP113: no layer is hidden or masked while the page is still drawing a landing its drawing has changed
         // since (an undo just after writing). PencilKit then draws the drawings the landing passed through after the
         // landed one, and a tile redrawn without strokes still on the page came to the screen a frame before the
@@ -874,15 +885,15 @@ final class PageInkView: UIView {
             }
         }
         checkMasks(tiles)
-        checkHandedOver(tiles)
+        checkHandedOver(all)
         checkLandingGuard(tiles)
         checkSetAsideLeaving(tiles)
-        checkLeaving(tiles)
+        checkLeaving(all)
         if CACurrentMediaTime() - handoverStarted > Self.handoverPatience { handovers = [:] }
         checkScribbleCuts()
-        checkDroppedLifts(tiles)
+        checkDroppedLifts(all)
         if handovers.isEmpty, handedOver.isEmpty, maskedOff.isEmpty, landingGuard == nil, setAsideLeaving.isEmpty,
-           leaving.isEmpty, !scribbleCutLanded, !liftDropping {
+           leaving.isEmpty, !scribbleCutLanded, !liftDropping, erasePatches.isEmpty {
             handoverWatch?.stop()
             handoverWatch = nil
         }
@@ -1170,6 +1181,8 @@ final class PageInkView: UIView {
     /// the erase, about half a second after the lift. Their layers are hidden with the cut, and shown again with it.
     func hideScribbledInk(_ strokes: [PKStroke], scribble: UInt64?, liveStrokes: [UInt64] = []) {
         guard !strokes.isEmpty else { return showScribbledInk(scribble: scribble) }
+        // EP216: the cut masks the page's tiles, which an erase's patches hide in places.
+        dropErasePatches()
         let hidden = Set(liveStrokes).subtracting([scribble].compactMap { $0 })
         let before = scribbleCuts.filter { $0.scribble == scribble }.reduce(Set<UInt64>()) { $0.union($1.liveStrokes) }
         scribbleCuts.removeAll { $0.scribble == scribble }
@@ -1242,6 +1255,7 @@ final class PageInkView: UIView {
         for lift in lifts where lift.dropped != nil && lift.dropped?.seeds == nil { finishDrop(lift) }
         landingGuard?.reported = true
         landingReported = true
+        for patch in erasePatches.values where patch.landed != nil { patch.reported = true }
         guard scribbleCutLanded else { return }
         releaseScribbleCuts()
     }
@@ -1475,6 +1489,387 @@ final class PageInkView: UIView {
         return tiles
     }
 
+    // MARK: Patches over a whole-stroke erase (EP216)
+
+    /// PencilKit cannot redraw part of a page: any drawing the page canvas is given redraws every tile holding ink. So
+    /// on an A3 page full of ink each drawing the whole-stroke eraser gave the page cost a full pass, and strokes went
+    /// behind the Pencil one pass at a time (EP193). Now, while the eraser is down, the page keeps its drawing. Each
+    /// square of PencilKit's tile grid under a stroke the eraser takes is hidden on the page, and a patch shows there
+    /// instead: a canvas of its own, drawn at the page's zoom as the live pen's layers are (EP56), holding only the
+    /// strokes the page keeps that cross that square, so each change redraws only those few strokes. When the Pencil
+    /// lifts, the page is given its drawing once, and each patch goes, with its square of the page shown again, once
+    /// the page's tiles there have been redrawn and show the ink the page keeps there.
+    private final class ErasePatch {
+        let view: PKCanvasView
+        /// The square of the grid this patch stands in for, in page points.
+        let cell: CGRect
+        /// The strokes the page keeps that cross the cell, as last changed, and how many changes there have been.
+        var strokes: [PKStroke] = []
+        var generation = 0
+        /// The change whose drawing is being made off the main thread, and the one PencilKit is drawing until it
+        /// reports it has: one at a time, as for the live pen (EP103).
+        var making: Int?
+        var rendering: Int?
+        /// The page's square is hidden and the patch shows in its place.
+        var shown = false
+        /// Once the page has been given the erase: its tiles' seeds then, whether it had drawn its last change by
+        /// then, and when it was given the erase or its drawing last changed.
+        var landed: (seeds: [ObjectIdentifier: UInt64], idle: Bool, since: CFTimeInterval)?
+        /// PencilKit has reported the page drawn since it was given the erase.
+        var reported = false
+        /// Points on the ink the page keeps in the cell, which its tiles must show before the patch goes.
+        var checkPoints: [CGPoint] = []
+
+        init(view: PKCanvasView, cell: CGRect) {
+            self.view = view
+            self.cell = cell
+        }
+    }
+
+    private struct ErasePatchKey: Hashable {
+        let column: Int
+        let row: Int
+    }
+
+    /// The side of PencilKit's square tiles in page points, from the page's top left corner, when it draws at `inkScale`:
+    /// a tile is at most about 1,024 pixels across, so 512 points at 1, and half as many each time the zoom passes a
+    /// power of two (256 up to 2, 128 up to 4), as measured on iOS 26.
+    static func pencilKitTileSize(inkScale: CGFloat) -> CGFloat {
+        var size: CGFloat = 512
+        var reach: CGFloat = 1
+        while inkScale > reach * 1.0001, size > 32 {
+            size /= 2
+            reach *= 2
+        }
+        return size
+    }
+
+    /// At most this many patches are up at once. A stroke taken where none is left to stand in for it goes to the page
+    /// as before, one drawing at a time (EP193).
+    static let mostErasePatches = 32
+    /// Blank patches kept ready, out of the canvas, so an erase seldom makes a new canvas (3 to 8 ms, EP108).
+    static let spareErasePatches = 4
+    /// How far ink reaches past a stroke's render bounds, in page points: PencilKit's anti-aliasing.
+    static let erasePatchMargin: CGFloat = 2
+
+    /// The most patches this page puts up: `mostErasePatches`, or none, so that tests can see the erase without them.
+    var erasePatchLimit = PageInkView.mostErasePatches
+    private var erasePatches: [ErasePatchKey: ErasePatch] = [:]
+    private var spareErasePatchViews: [PKCanvasView] = []
+    /// The squares' size in page points, kept while any patch is up, so that no two squares ever overlap, even when the
+    /// zoom changes during an erase.
+    private var erasePatchGrid: CGFloat?
+    /// The views PencilKit draws the page in that wear the holes, and the mask each wears.
+    private var erasePatchMasks: [(view: UIView, mask: CAShapeLayer)] = []
+
+    /// Where patches show in place of the page, in page points.
+    var erasePatchCells: [CGRect] { erasePatches.values.filter(\.shown).map(\.cell) }
+    /// Every patch up, shown or still being drawn.
+    var erasePatchCount: Int { erasePatches.count }
+    /// The strokes each shown patch draws.
+    var erasePatchStrokes: [[PKStroke]] { erasePatches.values.filter(\.shown).map(\.view.drawing.strokes) }
+
+    /// Makes blank patches ready, one per turn of the run loop, once the whole-stroke eraser is chosen.
+    func prepareErasePatches() {
+        guard window != nil, spareErasePatchViews.count < Self.spareErasePatches else { return }
+        spareErasePatchViews.append(makeErasePatchView())
+        DispatchQueue.main.async { [weak self] in self?.prepareErasePatches() }
+    }
+
+    /// The whole-stroke eraser has just taken strokes whose render bounds were `removed` (page points) off what the page
+    /// shows; the page keeps `kept`, with their render bounds. Each square of the grid under them gets a patch, or has
+    /// its patch drawn again, with the kept strokes that cross it, and the page's square is hidden once its patch is
+    /// drawn. Returns whether a patch stands in for every square under them: if not, the page must be given its drawing.
+    func patchErase(removed: [CGRect], kept: [(stroke: PKStroke, bounds: CGRect)]) -> Bool {
+        guard !removed.isEmpty else { return true }
+        // A scribble's cut is masking the page's tiles.
+        guard window != nil, !hidesScribbledInk else { return false }
+        let grid = erasePatchGrid ?? Self.pencilKitTileSize(inkScale: inkScale)
+        erasePatchGrid = grid
+        var keys = Set<ErasePatchKey>()
+        for rect in removed {
+            let reach = rect.insetBy(dx: -Self.erasePatchMargin, dy: -Self.erasePatchMargin).intersection(bounds)
+            guard !reach.isNull, !reach.isEmpty else { continue }
+            for column in Int(floor(reach.minX / grid))...Int(floor(reach.maxX / grid)) {
+                for row in Int(floor(reach.minY / grid))...Int(floor(reach.maxY / grid)) {
+                    keys.insert(ErasePatchKey(column: column, row: row))
+                }
+            }
+        }
+        var covered = true
+        var touched: [ErasePatchKey: ErasePatch] = [:]
+        for key in keys {
+            let patch: ErasePatch
+            if let existing = erasePatches[key] {
+                patch = existing
+            } else {
+                guard erasePatches.count < erasePatchLimit else {
+                    covered = false
+                    continue
+                }
+                let cell = CGRect(x: CGFloat(key.column) * grid, y: CGFloat(key.row) * grid, width: grid, height: grid)
+                patch = ErasePatch(view: takeErasePatchView(), cell: cell)
+                erasePatches[key] = patch
+            }
+            patch.generation += 1
+            patch.landed = nil
+            patch.reported = false
+            touched[key] = patch
+        }
+        // One bounds test a stroke against all the squares touched, and the few strokes near them sorted into each.
+        let squares = touched.values.map { ($0, $0.cell.insetBy(dx: -Self.erasePatchMargin, dy: -Self.erasePatchMargin)) }
+        let reach = squares.reduce(CGRect.null) { $0.union($1.1) }
+        let nearby = kept.filter { WholeStrokeErase.overlap($0.bounds, reach) }
+        for (patch, square) in squares {
+            patch.strokes = nearby.filter { WholeStrokeErase.overlap($0.bounds, square) }.map(\.stroke)
+            drawErasePatch(patch)
+        }
+        if handoverWatch == nil { handoverWatch = HandoverWatch(self) }
+        return covered
+    }
+
+    /// The page has just been given the erase's drawing, whose strokes are `kept`; its tiles were `tiles` before. A
+    /// patch not shown yet goes at once, as the page will have its square drawn as soon as the patch could. A shown
+    /// one goes once the page has redrawn its tiles there and they show the ink it keeps there.
+    func erasePatchesLanded(since tiles: PageTiles, kept: [(stroke: PKStroke, bounds: CGRect)]) {
+        guard !erasePatches.isEmpty else { return }
+        let landed = (seeds: tiles.seeds, idle: tiles.idle && !tiles.seeds.isEmpty, since: CACurrentMediaTime())
+        for (key, patch) in erasePatches {
+            guard patch.shown else {
+                retireErasePatch(key)
+                continue
+            }
+            patch.landed = landed
+            patch.reported = false
+            let reach = patch.cell.insetBy(dx: -Self.erasePatchMargin, dy: -Self.erasePatchMargin)
+            let inside = patch.cell.insetBy(dx: Self.erasePatchMargin, dy: Self.erasePatchMargin)
+            patch.checkPoints = Self.checkPoints(of: kept.filter { WholeStrokeErase.overlap($0.bounds, reach) }.map(\.stroke))
+                .filter { inside.contains($0) }
+        }
+        maskErasePatches()
+        if !erasePatches.isEmpty, handoverWatch == nil { handoverWatch = HandoverWatch(self) }
+    }
+
+    /// Takes every patch away at once and shows the whole page again: the page was given another drawing (an undo,
+    /// Clear Page), a scribble's cut is to mask its tiles, or the page left the screen.
+    func dropErasePatches() {
+        guard !erasePatches.isEmpty else { return }
+        for key in Array(erasePatches.keys) { retireErasePatch(key) }
+        maskErasePatches()
+    }
+
+    /// Gives `patch` a drawing of its strokes, made off the main thread (EP124), once PencilKit has drawn the last.
+    private func drawErasePatch(_ patch: ErasePatch) {
+        guard patch.making == nil, patch.rendering == nil else { return }
+        let generation = patch.generation
+        guard !patch.strokes.isEmpty else {
+            // Nothing the page keeps crosses the square: it shows blank at once.
+            patch.view.isHidden = true
+            patch.view.drawing = PKDrawing()
+            if !patch.shown {
+                patch.shown = true
+                maskErasePatches()
+            }
+            return
+        }
+        let strokes = patch.strokes
+        patch.making = generation
+        Self.livePenDrawings.async { [weak self, weak patch] in
+            let made = MadeDrawing(PKDrawing(strokes: strokes))
+            DispatchQueue.main.async {
+                if let self, let patch, patch.making == generation, let drawing = made.drawing {
+                    patch.making = nil
+                    self.give(drawing, to: patch, generation: generation)
+                }
+                // Let go of where it was made, as for the live pen.
+                Self.livePenDrawings.async { made.drawing = nil }
+            }
+        }
+    }
+
+    private func give(_ drawing: PKDrawing, to patch: ErasePatch, generation: Int) {
+        guard erasePatches.values.contains(where: { $0 === patch }) else { return }
+        patch.rendering = generation
+        patch.view.drawing = drawing
+        // Should PencilKit never report this render, the patch counts as drawn after a while all the same.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.livePenRenderPatience) { [weak self, weak patch] in
+            guard let self, let patch, patch.rendering == generation else { return }
+            self.erasePatchDidRender(patch)
+        }
+    }
+
+    /// PencilKit has drawn `patch`. The first time, the page's square is hidden and the patch shown in the same frame.
+    private func erasePatchDidRender(_ patch: ErasePatch) {
+        guard let generation = patch.rendering, erasePatches.values.contains(where: { $0 === patch }) else { return }
+        patch.rendering = nil
+        if !patch.shown {
+            patch.shown = true
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            mask(patch.view, to: [onPixels(patch.cell)])
+            maskErasePatches()
+            CATransaction.commit()
+        }
+        guard patch.generation != generation else { return }
+        // Not from inside PencilKit's report, as for the live pen.
+        DispatchQueue.main.async { [weak self, weak patch] in
+            guard let self, let patch else { return }
+            self.drawErasePatch(patch)
+        }
+    }
+
+    /// Takes away each patch whose square the page has redrawn since it was given the erase and which shows the ink
+    /// the page keeps there, with its hole; never later than `handoverPatience` after the page was given the erase or
+    /// its drawing last changed.
+    private func checkErasePatches(_ tiles: [Tile]) {
+        guard !erasePatches.isEmpty else { return }
+        let now = CACurrentMediaTime()
+        var released = false
+        for (key, patch) in erasePatches {
+            guard let landed = patch.landed else { continue }
+            if now - landed.since <= Self.handoverPatience {
+                let under = tiles.filter { Self.overlaps($0.frame, patch.cell) }
+                // While the page was still drawing an earlier change, a tile redrawn next may not have the erase yet:
+                // then PencilKit's report says when it has.
+                let redrawn = patch.reported || landed.idle && under.allSatisfy { tile in
+                    landed.seeds[ObjectIdentifier(tile.layer)].map { $0 != tile.seed } ?? true
+                }
+                guard redrawn, patch.checkPoints.allSatisfy({ point in
+                    under.contains { $0.frame.contains(point) && (showsInk(at: point, in: $0) ?? Self.cannotBeRead($0)) }
+                }) else { continue }
+            }
+            retireErasePatch(key)
+            released = true
+        }
+        if released || erasePatchHostsChanged { maskErasePatches() }
+    }
+
+    /// Whether two rectangles share more than an edge.
+    private static func overlaps(_ a: CGRect, _ b: CGRect) -> Bool {
+        let common = a.intersection(b)
+        return !common.isNull && common.width > 0.5 && common.height > 0.5
+    }
+
+    /// Whether a view PencilKit draws the page in has come or gone since the holes were cut: it draws the page in a
+    /// view of its own while a stroke is down (EP144).
+    private var erasePatchHostsChanged: Bool {
+        guard erasePatches.values.contains(where: \.shown) else { return false }
+        let hosts = erasePatchHosts()
+        return hosts.count != erasePatchMasks.count || !hosts.allSatisfy { host in erasePatchMasks.contains { $0.view === host } }
+    }
+
+    /// The views PencilKit draws the page's ink in: not the patches, the live pen's or the set-aside layers, nor the
+    /// scroll indicators, as for a scribble's cut.
+    private func erasePatchHosts() -> [UIView] {
+        canvas.subviews.filter { view in !(view is PKCanvasView) && view.bounds.width >= 32 && view.bounds.height >= 32 }
+    }
+
+    /// Hides the page in every shown patch's square: a mask on each view PencilKit draws the page in.
+    private func maskErasePatches() {
+        let holes = erasePatches.values.filter(\.shown).map { onPixels($0.cell) }
+        let hosts = holes.isEmpty ? [] : erasePatchHosts()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        for (view, mask) in erasePatchMasks where !hosts.contains(view) && view.layer.mask === mask { view.layer.mask = nil }
+        erasePatchMasks.removeAll { !hosts.contains($0.view) }
+        for view in hosts {
+            let host = view.layer
+            let mask: CAShapeLayer
+            if let entry = erasePatchMasks.first(where: { $0.view === view }) {
+                mask = entry.mask
+            } else {
+                mask = CAShapeLayer()
+                erasePatchMasks.append((view, mask))
+            }
+            // From page points to the mask's own coordinates; the mask covers the view's bounds.
+            let toMask = Self.transform(from: layer, to: host)
+                .concatenating(CGAffineTransform(translationX: -host.bounds.minX, y: -host.bounds.minY))
+            // Opaque everywhere but the holes, which never overlap: squares of one grid.
+            let path = CGMutablePath()
+            path.addRect(bounds.insetBy(dx: -bounds.width, dy: -bounds.height), transform: toMask)
+            for hole in holes { path.addRect(hole, transform: toMask) }
+            mask.fillRule = .evenOdd
+            mask.frame = host.bounds
+            mask.path = path
+            host.mask = mask
+        }
+    }
+
+    /// `cell` (page points) with its edges on the nearest whole pixels of the screen. A patch and the page's hole for it
+    /// meet there: on a pixel half in each, both would show half their ink, and a stroke across the edge would show a
+    /// faint light line.
+    private func onPixels(_ cell: CGRect) -> CGRect {
+        guard let window else { return cell }
+        let scale = max(traitCollection.displayScale, 1)
+        let shown = layer.convert(cell, to: window.layer)
+        func snap(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale }
+        let minX = snap(shown.minX), minY = snap(shown.minY)
+        let snapped = CGRect(x: minX, y: minY, width: snap(shown.maxX) - minX, height: snap(shown.maxY) - minY)
+        return window.layer.convert(snapped, to: layer)
+    }
+
+    /// The zoom changed: each shown patch is cut to its square again, and the page's holes too.
+    private func erasePatchesDidChangeZoom() {
+        guard !erasePatches.isEmpty else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for patch in erasePatches.values where patch.shown { mask(patch.view, to: [onPixels(patch.cell)]) }
+        maskErasePatches()
+        CATransaction.commit()
+    }
+
+    /// The tiles of the page under no hole: those on screen. The live pen's handovers judge only these, so a stroke
+    /// that lands in a square a patch still stands in for keeps its layer until the patch goes.
+    private func tilesOutsideErasePatches(_ tiles: [Tile]) -> [Tile] {
+        let holes = erasePatchCells
+        guard !holes.isEmpty else { return tiles }
+        return tiles.filter { tile in !holes.contains { Self.overlaps($0, tile.frame) } }
+    }
+
+    /// A blank patch at the bottom of the canvas, below the page's tiles, the live pen and everything else: where it
+    /// shows, the page is hidden. It shows nothing until it is drawn, but PencilKit still draws it.
+    private func takeErasePatchView() -> PKCanvasView {
+        let view = spareErasePatchViews.popLast() ?? makeErasePatchView()
+        view.layer.mask = CAShapeLayer()
+        view.isHidden = false
+        canvas.insertSubview(view, at: 0)
+        let page = bounds.size
+        if page.width > 0, page.height > 0 {
+            Self.fit(view, pageSize: page, inkScale: inkScale, parentScale: inkScale,
+                     center: CGPoint(x: page.width * inkScale / 2, y: page.height * inkScale / 2))
+        }
+        return view
+    }
+
+    private func retireErasePatch(_ key: ErasePatchKey) {
+        guard let patch = erasePatches.removeValue(forKey: key) else { return }
+        patch.making = nil
+        patch.rendering = nil
+        let view = patch.view
+        view.removeFromSuperview()
+        // A blank drawing holds no strokes, so PencilKit records nothing.
+        view.drawing = PKDrawing()
+        if spareErasePatchViews.count < Self.spareErasePatches { spareErasePatchViews.append(view) }
+        if erasePatches.isEmpty { erasePatchGrid = nil }
+    }
+
+    private func makeErasePatchView() -> PKCanvasView {
+        let view = PKCanvasView(frame: canvas.bounds)
+        view.overrideUserInterfaceStyle = .light
+        view.backgroundColor = .clear
+        view.isOpaque = false
+        view.isUserInteractionEnabled = false
+        // Only a picture of ink the page itself holds; assistive technologies read the page's canvas.
+        view.accessibilityElementsHidden = true
+        view.isScrollEnabled = false
+        view.drawingGestureRecognizer.isEnabled = false
+        view.maximumSupportedContentVersion = .latest
+        view.delegate = self
+        view.autoresizingMask = []
+        return view
+    }
+
     // MARK: Whether the page shows a stroke (EP113)
 
     /// Points along the path this far apart, in page points, are checked for a live stroke's ink.
@@ -1667,6 +2062,10 @@ private final class HandoverWatch: NSObject {
 extension PageInkView: PKCanvasViewDelegate {
     /// PencilKit has drawn a live layer's drawing: the newest one waiting, if any, goes next.
     func canvasViewDidFinishRendering(_ canvasView: PKCanvasView) {
+        if let patch = erasePatches.values.first(where: { $0.view === canvasView }) {
+            erasePatchDidRender(patch)
+            return
+        }
         if let lift = lifts.first(where: { $0.view === canvasView }) {
             // Not from inside PencilKit's report: what waits gives the page a drawing.
             let generation = lift.given

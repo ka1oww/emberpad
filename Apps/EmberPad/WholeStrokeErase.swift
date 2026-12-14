@@ -150,6 +150,19 @@ final class WholeStrokeEraseStroke {
     /// it took off, with their seeds then. And the check that gives the page what is unsent once it has.
     var given: (at: CFTimeInterval, tiles: [ObjectIdentifier: UInt64])?
     var sendCheck: DispatchWorkItem?
+    /// EP216: the render bounds of each stroke taken off since the page's patches were last told, in page points.
+    private(set) var removedBounds: [CGRect] = []
+    /// EP216: whether something unsent has no patch standing in for it, so the page must be given it.
+    var unpatched = false
+    /// EP216: when the session was last given the erase while the page kept its drawing, and the update that waits.
+    var mirroredAt: CFTimeInterval = -.infinity
+    var mirror: DispatchWorkItem?
+
+    /// The strokes taken off since this was last asked: their render bounds.
+    func takeRemoved() -> [CGRect] {
+        defer { removedBounds = [] }
+        return removedBounds
+    }
 
     /// What is unsent goes to the page now: returns where it was, and forgets it.
     func takeUnsent() -> CGRect {
@@ -166,6 +179,8 @@ final class WholeStrokeEraseStroke {
 
     var hasRead: Bool { entries != nil }
     var strokes: [PKStroke] { entries?.map(\.stroke) ?? [] }
+    /// The strokes still on the page, each with its render bounds.
+    var kept: [(stroke: PKStroke, bounds: CGRect)] { entries?.map { ($0.stroke, $0.bounds) } ?? [] }
 
     /// Starts from the page as it is now: `drawing`, which the first erase also keeps for undo.
     func read(_ drawing: PKDrawing) {
@@ -196,6 +211,7 @@ final class WholeStrokeEraseStroke {
                 let ink = entry.ink ?? WholeStrokeErase.Ink(entry.stroke)
                 if ink.isTouched(from: start, to: point, radius: radius) {
                     unsentBounds = unsentBounds.union(entry.bounds)
+                    removedBounds.append(entry.bounds)
                     entries.remove(at: index)
                     removed = true
                 } else {

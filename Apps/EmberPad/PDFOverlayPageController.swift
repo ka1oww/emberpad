@@ -72,6 +72,9 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     private(set) var wholeStrokeErase: WholeStrokeEraseStroke?
     /// How many drawings whole-stroke erases have given the pages (EP193). Internal for tests.
     private(set) var wholeStrokeEraseDrawingCount = 0
+    /// EP216: an erase that has ended while the page could not be given its drawing (PencilKit held a stroke): its
+    /// patches stand until the page is given it.
+    private var unlandedErase: WholeStrokeEraseStroke?
     /// The page ink space of the eraser stroke in progress, fixed at pen-down.
     private weak var eraserStrokeSpace: UIView?
     /// EP120: a confirmed Clear Page waiting for PencilKit to commit a stroke it still holds. Internal for tests.
@@ -930,6 +933,10 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         if eraserHover.isEnabled != erasing { eraserHover.isEnabled = erasing }
         if wholeStrokeEraserClaim.isEnabled != ownEraser { wholeStrokeEraserClaim.isEnabled = ownEraser }
         if !erasing { hideEraserCircle() }
+        // EP216: the focused page has the patches an erase shows itself with ready before the Pencil comes down.
+        if ownEraser, let page = activeCanvas?.superview as? PageInkView {
+            DispatchQueue.main.async { page.prepareErasePatches() }
+        }
     }
 
     /// Turns on, or off, the recognisers by which `canvas` takes the Pencil, as `updateCanvasInput` does for the
@@ -2038,6 +2045,7 @@ extension PDFOverlayPageController {
     private func setDrawing(_ drawing: PKDrawing, page: Int) {
         inkSelection.pageDidChange(page)
         if let canvas = canvases[page] {
+            if unlandedErase?.page == page { unlandedErase = nil }
             (canvas.superview as? PageInkView)?.pageDrawingReplaced(by: drawing)
             isReplacingStroke = true
             canvas.drawing = drawing
@@ -2085,6 +2093,7 @@ extension PDFOverlayPageController {
     private func applyWholeStrokeErase(_ erase: WholeStrokeEraseStroke) {
         guard wholeStrokeErase === erase, let canvas = erase.canvas, canvases[erase.page] === canvas,
               inkFlights.isEmpty, !isReplacingStroke else { return }
+        landUnlandedErase()
         if !erase.hasRead {
             if hasPendingInk { landInkEdits() }
             erase.read(canvas.drawing)
@@ -2105,7 +2114,14 @@ extension PDFOverlayPageController {
             }
             return
         }
-        if erase.sweepWaiting() { erase.unsent = true }
+        if erase.sweepWaiting() {
+            erase.unsent = true
+            // EP216: patches over the page show what went at once, and the page keeps its drawing until the lift.
+            let removed = erase.takeRemoved()
+            if (canvas.superview as? PageInkView)?.patchErase(removed: removed, kept: erase.kept) != true {
+                erase.unpatched = true
+            }
+        }
         sendWholeStrokeErase(erase)
     }
 
@@ -2119,8 +2135,15 @@ extension PDFOverlayPageController {
     /// to draw at a time: what the sweep takes until the tiles under the last one's strokes have been redrawn waits,
     /// and goes in one drawing then (checked each frame), or after `wholeStrokeEraseRenderPatience` at most. `now`
     /// (the lift, the end of the erase) gives it at once.
-    private func sendWholeStrokeErase(_ erase: WholeStrokeEraseStroke, now: Bool = false) {
+    ///
+    /// EP216: while patches stand in for everything the erase has taken, the page is not given it until the lift: one
+    /// full pass a sweep. Only what no patch could show goes this way before then.
+    private func sendWholeStrokeErase(_ erase: WholeStrokeEraseStroke, now: Bool = false, drawing: PKDrawing? = nil) {
         guard erase.unsent else { return }
+        if !now, !erase.unpatched {
+            mirrorWholeStrokeErase(erase)
+            return
+        }
         let pageView = erase.canvas?.superview as? PageInkView
         if !now, let given = erase.given, CACurrentMediaTime() - given.at < Self.wholeStrokeEraseRenderPatience,
            pageView?.hasRedrawn(given.tiles) == false {
@@ -2139,9 +2162,37 @@ extension PDFOverlayPageController {
         }
         erase.sendCheck?.cancel()
         erase.sendCheck = nil
+        erase.mirror?.cancel()
+        erase.mirror = nil
+        erase.unpatched = false
         let reach = erase.takeUnsent()
         erase.given = (CACurrentMediaTime(), pageView?.tileSeeds(over: reach) ?? [:])
-        setWholeStrokeErasedDrawing(PKDrawing(strokes: erase.strokes), page: erase.page)
+        let tiles = pageView?.pageTiles()
+        setWholeStrokeErasedDrawing(drawing ?? PKDrawing(strokes: erase.strokes), page: erase.page)
+        if let pageView, let tiles { pageView.erasePatchesLanded(since: tiles, kept: erase.kept) }
+    }
+
+    /// EP216: the longest the session (the student view, the save) waits for what an erase has taken while the page
+    /// keeps its drawing, in seconds.
+    static let wholeStrokeEraseMirrorInterval: CFTimeInterval = 0.25
+
+    /// EP216: gives the session what the erase has taken while patches show it on the page, at most every
+    /// `wholeStrokeEraseMirrorInterval`, so the student view follows the sweep as it did. The page itself is given it
+    /// at the lift.
+    private func mirrorWholeStrokeErase(_ erase: WholeStrokeEraseStroke) {
+        guard erase.mirror == nil else { return }
+        let work = DispatchWorkItem { [weak self, weak erase] in
+            MainActor.assumeIsolated {
+                guard let self, let erase else { return }
+                erase.mirror = nil
+                guard self.wholeStrokeErase === erase, erase.unsent else { return }
+                erase.mirroredAt = CACurrentMediaTime()
+                self.session.update(PKDrawing(strokes: erase.strokes), page: erase.page)
+            }
+        }
+        erase.mirror = work
+        let wait = max(0, erase.mirroredAt + Self.wholeStrokeEraseMirrorInterval - CACurrentMediaTime())
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: work)
     }
 
     private func setWholeStrokeErasedDrawing(_ drawing: PKDrawing, page: Int) {
@@ -2181,6 +2232,42 @@ extension PDFOverlayPageController {
         attempt()
     }
 
+    /// EP216: gives the page the drawing of an erase that ended while PencilKit held a stroke, once it holds none; or
+    /// lets its patches go if the page has left.
+    private func landUnlandedErase() {
+        guard let erase = unlandedErase else { return }
+        guard let canvas = erase.canvas, canvases[erase.page] === canvas else {
+            unlandedErase = nil
+            (erase.canvas?.superview as? PageInkView)?.dropErasePatches()
+            return
+        }
+        guard inkFlights.isEmpty, !isReplacingStroke else { return }
+        unlandedErase = nil
+        let kept = Set(erase.strokes.map(InkStrokeID.init))
+        let removed = Set((erase.before?.strokes ?? []).map(InkStrokeID.init)).subtracting(kept)
+        let drawing = PKDrawing(strokes: canvas.drawing.strokes.filter { !removed.contains(InkStrokeID($0)) })
+        sendWholeStrokeErase(erase, now: true, drawing: drawing)
+    }
+
+    private func scheduleUnlandedErase() {
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.unlandedErase != nil else { return }
+                self.landUnlandedErase()
+                if self.unlandedErase != nil { self.scheduleUnlandedErase() }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.wholeStrokeEraseRetry, execute: work)
+    }
+
+    /// EP216: a scribble's cut took the page's patches away mid-erase: what the erase has taken goes to the page the
+    /// one-drawing-at-a-time way instead.
+    func wholeStrokeEraseLostItsPatches(page: Int) {
+        guard let erase = wholeStrokeErase, erase.page == page, erase.unsent else { return }
+        erase.unpatched = true
+        applyWholeStrokeErase(erase)
+    }
+
     /// Ends the whole-stroke erase in progress, if any, registering what it erased as one undo step named "Erase".
     /// A path still waiting for PencilKit is dropped: the tool changed, the page left or the editor is closing.
     func finishWholeStrokeErase() {
@@ -2189,8 +2276,14 @@ extension PDFOverlayPageController {
         if erase.unsent {
             if let canvas = erase.canvas, canvases[erase.page] === canvas, inkFlights.isEmpty, !isReplacingStroke {
                 sendWholeStrokeErase(erase, now: true)
+            } else if let canvas = erase.canvas, canvases[erase.page] === canvas {
+                // EP216: PencilKit holds a stroke: the patches keep showing the erase until the page can be given it.
+                unlandedErase = erase
+                session.update(PKDrawing(strokes: erase.strokes), page: erase.page)
+                scheduleUnlandedErase()
             } else {
                 _ = erase.takeUnsent()
+                (erase.canvas?.superview as? PageInkView)?.dropErasePatches()
                 session.update(PKDrawing(strokes: erase.strokes), page: erase.page)
             }
         }
@@ -2198,6 +2291,8 @@ extension PDFOverlayPageController {
         erase.retry?.cancel()
         erase.sendCheck?.cancel()
         erase.sendCheck = nil
+        erase.mirror?.cancel()
+        erase.mirror = nil
         guard let before = erase.before, let canvas = erase.canvas, erase.strokes.count < before.strokes.count,
               let undoManager = inkSelection.undoManagerOverride ?? canvas.undoManager else { return }
         let after = PKDrawing(strokes: erase.strokes)
@@ -2901,6 +2996,7 @@ extension PDFOverlayPageController {
         if previewed == nil {
             let strokes = erased.map { base[$0] }
             pageInkView(page)?.hideScribbledInk(strokes, scribble: liveID, liveStrokes: liveStrokes(drawing: strokes, page: page))
+            wholeStrokeEraseLostItsPatches(page: page)
         }
         guard !erased.isEmpty else { return false }
         // The stroke is the scribble's, whatever a hold at its end would have made of it.
