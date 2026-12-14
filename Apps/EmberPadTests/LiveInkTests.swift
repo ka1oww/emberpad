@@ -13,6 +13,55 @@ final class LiveInkTests: XCTestCase {
 
     // MARK: Provisional-stroke model
 
+    // MARK: Late Pencil estimates (EP219)
+
+    private func estimatedStroke(sensitivity: Double) -> LivePenStrokes {
+        var settings = PenFeelSettings()
+        settings.pressureSensitivity = sensitivity
+        var pen = LivePenStrokes()
+        let samples = (0..<4).map {
+            LiveInkSample(location: CGPoint(x: 10 + CGFloat($0) * 5, y: 20), time: Double($0) / 240, force: 0.1,
+                          azimuth: 0.5, altitude: 1.2, estimationUpdateIndex: $0 < 3 ? $0 : nil)
+        }
+        pen.begin(page: 0, color: .black, toolWidth: 2.5, settings: settings, samples: samples, now: 0)
+        return pen
+    }
+
+    func testLateUpdateReplacesTheMatchingSamplesForceAndLeavesOthersAlone() throws {
+        var pen = estimatedStroke(sensitivity: 0.6)
+        let before = try XCTUnwrap(pen.writing).samples
+        let revision = try XCTUnwrap(pen.writing).revision
+        let changed = pen.update(estimated: [LiveInkSample(location: .zero, force: 0.8, azimuth: 0.7, altitude: 0.9,
+                                                           estimationUpdateIndex: 1)])
+        XCTAssertTrue(changed)
+        let after = try XCTUnwrap(pen.writing).samples
+        XCTAssertEqual(after[1].force, 0.8)
+        XCTAssertEqual(after[1].azimuth, 0.7)
+        XCTAssertEqual(after[1].altitude, 0.9)
+        XCTAssertEqual(after[1].location, before[1].location, "only force and angle are patched")
+        XCTAssertEqual(after[1].time, before[1].time)
+        for i in [0, 2, 3] { XCTAssertEqual(after[i], before[i], "sample \(i) is not the one updated") }
+        XCTAssertGreaterThan(try XCTUnwrap(pen.writing).revision, revision, "the stroke is redrawn")
+    }
+
+    func testLateUpdateWithNoMatchingIndexChangesNothing() throws {
+        var pen = estimatedStroke(sensitivity: 0.6)
+        let before = try XCTUnwrap(pen.writing)
+        XCTAssertFalse(pen.update(estimated: [LiveInkSample(location: .zero, force: 0.9, estimationUpdateIndex: 99)]))
+        XCTAssertFalse(pen.update(estimated: [LiveInkSample(location: .zero, force: 0.9)]))
+        XCTAssertEqual(try XCTUnwrap(pen.writing).samples, before.samples)
+        XCTAssertEqual(try XCTUnwrap(pen.writing).revision, before.revision)
+    }
+
+    func testLateUpdateIsIgnoredWithPressureSensitivityAtZero() throws {
+        var pen = estimatedStroke(sensitivity: 0)
+        let before = try XCTUnwrap(pen.writing)
+        XCTAssertFalse(pen.update(estimated: [LiveInkSample(location: .zero, force: 0.8, azimuth: 0.7, altitude: 0.9,
+                                                            estimationUpdateIndex: 0)]))
+        XCTAssertEqual(try XCTUnwrap(pen.writing).samples, before.samples, "the stroke looks exactly as it did")
+        XCTAssertEqual(try XCTUnwrap(pen.writing).revision, before.revision)
+    }
+
     func testStrokeGrowsFromCoalescedSamplesAndDropsPredictionsOnLift() throws {
         var live = LiveInkStrokes()
         live.begin(pageIndex: 0, style: pen, baseRevision: 3, points: [CGPoint(x: 10, y: 10)], now: 0)
