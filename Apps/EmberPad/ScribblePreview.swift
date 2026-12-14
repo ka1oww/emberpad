@@ -334,7 +334,7 @@ extension PDFOverlayPageController {
         let revision = scribbleRevisions[page, default: 0]
         if let ink = scribbleInkCache, ink.revision == revision, scribbleInkCachePage == page { return ink }
         // EP217: with the strokes still waiting on the capture canvas, which a scribble just after them erases too.
-        let ink = ScribbleInk(inkDrawing(of: canvas).strokes, revision: revision)
+        let ink = ScribbleInk(inkStrokes(of: canvas), revision: revision)
         ink.prepare()
         scribbleInkCache = ink
         scribbleInkCachePage = page

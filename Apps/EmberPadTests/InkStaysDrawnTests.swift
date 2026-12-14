@@ -38,7 +38,9 @@ final class InkStaysDrawnTests: XCTestCase {
     /// Twenty strokes written without a pause, so they wait to land together; the Pencil comes down again on the very
     /// pass the swap lands and draws a long stroke for 1.3 seconds. On every pass of the run loop, just before Core
     /// Animation commits it, each of the twenty is drawn somewhere: by its own layer, or by the page, once the page
-    /// has reported drawing or has redrawn every tile under it since the swap.
+    /// has reported drawing or has redrawn every tile under it since the swap. Since EP217 a blank page's canvas has no
+    /// tiles until the first landing, so a tile made since the landing counts as drawing a stroke when the page's
+    /// pixels show the stroke's ink at its middle; a tile that was there at the landing counts when its seed changed.
     private func writeALineThenALongStrokeAsItLands(baseStrokes: Int) throws {
         let page = try page(baseStrokes: baseStrokes)
         let inkView = try XCTUnwrap(page.canvas.superview as? PageInkView)
@@ -65,6 +67,9 @@ final class InkStaysDrawnTests: XCTestCase {
         let bounds = Dictionary(uniqueKeysWithValues: line.compactMap { stroke in
             stroke.shaped.map { (stroke.id, $0.renderBounds.insetBy(dx: -1, dy: -1)) }
         })
+        let middles = Dictionary(uniqueKeysWithValues: line.compactMap { stroke in
+            stroke.shaped.map { (stroke.id, $0.path[$0.path.count / 2].location.applying($0.transform)) }
+        })
         let seedsAtLanding = Self.tiles(of: inkView).seeds
         var problems: [String] = []
         var watching = true
@@ -78,7 +83,12 @@ final class InkStaysDrawnTests: XCTestCase {
                     let layer = inkView.livePenLayer(id: id)?.view
                     guard layer == nil || layer?.isHidden == true, !reported else { continue }
                     let under = tiles.filter { $0.frame.intersects(box) }
-                    let redrawn = under.filter { tile in seedsAtLanding[ObjectIdentifier(tile.layer)].map { $0 != tile.seed } ?? false }
+                    let redrawn = under.filter { tile in
+                        guard let seed = seedsAtLanding[ObjectIdentifier(tile.layer)] else {
+                            return middles[id].map { Self.inkAlpha(of: inkView, at: $0) > PageInkView.inkAlphaThreshold } ?? false
+                        }
+                        return seed != tile.seed
+                    }
                     if under.isEmpty || redrawn.count < under.count {
                         problems.append(String(format: "stroke %llu drawn nowhere %.0f ms after landing (%d of %d tiles redrawn)",
                                                id, (CACurrentMediaTime() - landedAt) * 1000, redrawn.count, under.count))

@@ -735,7 +735,12 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         // EP94: the drawing is read once for the whole change. Every read of `canvas.drawing` copies each stroke on
         // the page, and the checks below used to make seven to ten of them per stroke. EP217: the page's ink is its
         // canvas's strokes, then those waiting on its capture canvas.
-        let drawing = changed === canvasView ? inkDrawing(of: canvasView) : captureCommitted(on: canvasView, page: page)
+        // The strokes are read from each canvas's own drawing, never from one made of both: PencilKit keeps a stroke's
+        // bounds worked out only on the strokes it holds, and a stroke copied into a new drawing works them out again
+        // when the scribble preview next reads them, for every stroke on the page, while the Pencil is down.
+        let strokes = changed === canvasView ? inkStrokes(of: canvasView) : captureCommitted(on: canvasView, page: page)
+        let drawing = changed === canvasView && strokes.count == canvasView.drawing.strokes.count
+            ? canvasView.drawing : PKDrawing(strokes: strokes)
         if let erase = highlighterErase, erase.canvas === canvasView {
             // Only highlighter strokes are on the canvas; the page keeps its set-aside ink.
             erase.changed = true
@@ -749,7 +754,6 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
             }
             return
         }
-        let strokes = drawing.strokes
         inkSelection.pageDidChange(page)
         let undoManager = inkSelection.undoManagerOverride ?? canvasView.undoManager
         let replaying = undoManager?.isUndoing == true || undoManager?.isRedoing == true
@@ -841,7 +845,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
             // The pen ink set aside while the highlighter-only eraser is down is still the page's (EP71).
             if let erase = self.highlighterErase, erase.canvas === canvas { return }
             // Read back from PencilKit, one stroke's creation date can differ by a little (`sameCreation`).
-            let onPage = self.inkDrawing(of: canvas).strokes.map(\.path.creationDate)
+            let onPage = self.inkStrokes(of: canvas).map(\.path.creationDate)
             let isOnPage: (Date) -> Bool = { date in
                 onPage.contains { abs($0.timeIntervalSince(date)) <= LivePenStrokes.sameCreation }
             }
@@ -1125,15 +1129,23 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         return PKDrawing(strokes: canvas.drawing.strokes + waiting.strokes)
     }
 
+    /// The page's strokes as PencilKit holds them now (`inkDrawing`), read from each canvas's own drawing: a stroke
+    /// keeps the bounds PencilKit has worked out for it, which a copy in a drawing made of both works out again.
+    func inkStrokes(of canvas: PKCanvasView) -> [PKStroke] {
+        let onPage = canvas.drawing.strokes
+        guard let waiting = (canvas.superview as? PageInkView)?.capture?.drawing.strokes, !waiting.isEmpty else { return onPage }
+        return onPage + waiting
+    }
+
     /// The page's ink as its capture canvas commits a stroke (EP217). On a slow run loop PencilKit can commit a stroke
     /// after the page has already taken it from the live pen (`recoverDiscarded`). On the page canvas, setting the
     /// drawing at that landing made PencilKit drop the stroke; the capture canvas is not set then, so the commit still
     /// arrives there. It is taken off the capture again, so the stroke is never on the page twice. The live pen dates
     /// the strokes it lands itself, so the commit is known by when its stroke began.
-    private func captureCommitted(on canvas: PKCanvasView, page: Int) -> PKDrawing {
+    private func captureCommitted(on canvas: PKCanvasView, page: Int) -> [PKStroke] {
         let onPage = canvas.drawing.strokes
         guard let capture = (canvas.superview as? PageInkView)?.capture,
-              var began = recoveredFromCapture[page], !began.isEmpty else { return inkDrawing(of: canvas) }
+              var began = recoveredFromCapture[page], !began.isEmpty else { return inkStrokes(of: canvas) }
         let waiting = capture.drawing.strokes
         let kept = waiting.filter { stroke in
             guard let late = began.firstIndex(where: {
@@ -1149,7 +1161,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
             isReplacingStroke = false
             dropCaptureSteps(capture)
         }
-        return PKDrawing(strokes: onPage + kept)
+        return onPage + kept
     }
 
     /// The canvas that takes the Pencil on `canvas`'s page with the tool chosen now: its capture canvas for a tool
