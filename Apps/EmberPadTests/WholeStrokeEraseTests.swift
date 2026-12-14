@@ -467,6 +467,46 @@ final class WholeStrokeEraseTests: XCTestCase {
                        "the page is given the erase once PencilKit holds no stroke")
     }
 
+    /// EP216: an undo that comes before an erase ending under a stroke in flight has landed leaves the undone drawing.
+    func testAnUndoBeforeAnUnlandedEraseLandsIsNotOverwritten() throws {
+        let tools = makeTools()
+        let (session, _) = try makeA3Session()
+        let controller = try host(session, tools: tools)
+        let canvas = try XCTUnwrap(controller.canvases[0])
+        let window = try XCTUnwrap(canvas.window)
+        let pageView = try XCTUnwrap(canvas.superview as? PageInkView)
+        let space = canvas.pageSpace
+        let ink = Self.fullPage(space.bounds.size)
+        canvas.drawing = PKDrawing(strokes: ink)
+        controller.canvasViewDrawingDidChange(canvas)
+        PencilStroke.turn(1)
+        tools.select(.eraser)
+        PencilStroke.turn(0.3)
+        let before = canvas.drawing.dataRepresentation()
+        let shown = space.convert(window.bounds, from: window).intersection(space.bounds).insetBy(dx: 60, dy: 80)
+        var stroke = PencilStroke(window: window, view: canvas, recognizers: [controller.eraserTouch])
+        stroke.down(at: space.convert(CGPoint(x: shown.minX, y: shown.midY), to: nil))
+        for step in 0...10 {
+            let point = CGPoint(x: shown.minX + shown.width * CGFloat(step) / 10, y: shown.midY)
+            controller.eraserTouchEvent(.moved([LiveInkSample(location: space.convert(point, to: controller.pdfView))], predicted: []))
+            PencilStroke.turn(1.0 / 60)
+        }
+        let id = ObjectIdentifier(canvas)
+        controller.inkFlights.began(canvas: id, at: Date())
+        stroke.lift()
+        let deadline = Date().addingTimeInterval(2)
+        while controller.wholeStrokeErase != nil, Date() < deadline { PencilStroke.turn(0.02) }
+        XCTAssertGreaterThan(pageView.erasePatchCount, 0)
+        canvas.undoManager?.undo()
+        XCTAssertEqual(pageView.erasePatchCount, 0)
+
+        controller.inkFlights.ended(canvas: id, cancelled: false)
+        controller.inkFlights.remove(canvas: id)
+        PencilStroke.turn(1)
+        XCTAssertEqual(canvas.drawing.dataRepresentation(), before, "the page keeps the undone drawing")
+        XCTAssertEqual(session.drawing(on: 0).dataRepresentation(), before)
+    }
+
     /// "Erase highlighter only" with the sized whole-stroke eraser: the highlight under the circle goes, the pen ink
     /// under it stays, and the canvas holds the whole page.
     func testHighlighterOnlyKeepsThePenInk() throws {

@@ -2038,6 +2038,7 @@ extension PDFOverlayPageController {
     private func setDrawing(_ drawing: PKDrawing, page: Int) {
         inkSelection.pageDidChange(page)
         if let canvas = canvases[page] {
+            if unlandedErase?.page == page { unlandedErase = nil }
             (canvas.superview as? PageInkView)?.pageDrawingReplaced(by: drawing)
             isReplacingStroke = true
             canvas.drawing = drawing
@@ -2235,6 +2236,11 @@ extension PDFOverlayPageController {
         }
         guard inkFlights.isEmpty, !isReplacingStroke else { return }
         unlandedErase = nil
+        let held = Set(canvas.drawing.strokes.map(InkStrokeID.init))
+        guard erase.strokes.allSatisfy({ held.contains(InkStrokeID($0)) }) else {
+            (canvas.superview as? PageInkView)?.dropErasePatches()
+            return
+        }
         sendWholeStrokeErase(erase, now: true)
     }
 
