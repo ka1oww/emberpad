@@ -202,8 +202,7 @@ enum ReadyToTeach {
             return Check(item: .camera, level: .warning, detail:
                 "No iPhone camera is connected. \(without) To record it, plug the iPhone into your Mac with its USB-C cable.")
         }
-        return Check(item: .camera, level: .ready, detail: camera.centerStage
-            ? "\(name) is connected. Center Stage keeps you framed." : "\(name) is connected.")
+        return Check(item: .camera, level: .ready, detail: "\(name) is connected.")
     }
 
     static func batteryCheck(_ battery: Battery) -> Check {

@@ -159,7 +159,7 @@ public struct PresentCameraReadiness: Equatable, Codable, Sendable {
     /// The camera a lesson would record (the iPhone when one is connected); nil while none is connected.
     public var name: String?
     public var access: Access
-    /// Center Stage will keep the tutor framed (the camera supports it).
+    /// Whether Center Stage will be on. The Companion turns it off for a lesson, so this is false.
     public var centerStage: Bool
 
     public init(name: String?, access: Access, centerStage: Bool) {

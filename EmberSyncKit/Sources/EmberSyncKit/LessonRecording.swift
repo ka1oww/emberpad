@@ -411,7 +411,7 @@ public struct LessonRecord: Codable, Equatable, Sendable {
     public struct Camera: Codable, Equatable, Sendable {
         /// The camera as macOS names it, such as "Zhehang's iPhone Camera".
         public var name: String
-        /// Center Stage was on, keeping the tutor framed as he walks.
+        /// Whether Center Stage was on. The Companion turns it off, so a lesson records false.
         public var centerStage: Bool
         public var codec: String
         public var width: Int

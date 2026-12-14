@@ -678,7 +678,7 @@ final class CompanionLessonModel: ObservableObject {
         let access = cameras.access
         guard let found = await answer(within: options.cameraTimeout, { await cameras.candidates() }) else { return readiness?.camera }
         let chosen = LessonCamera.choose(from: found)
-        return PresentCameraReadiness(name: chosen?.name, access: access, centerStage: chosen?.supportsCenterStage ?? false)
+        return PresentCameraReadiness(name: chosen?.name, access: access, centerStage: false)
     }
 
     /// While the iPad presents, and no lesson records or starts, `readiness` is refreshed every `readinessInterval`.
