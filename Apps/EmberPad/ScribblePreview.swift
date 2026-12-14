@@ -291,6 +291,7 @@ extension PDFOverlayPageController {
         let strokes = preview.ink.map { ink in preview.erased.map { ink.strokes[$0] } } ?? []
         pageInkView(preview.page)?.hideScribbledInk(strokes, scribble: preview.liveID,
                                                     liveStrokes: liveStrokes(drawing: strokes, page: preview.page))
+        if !strokes.isEmpty { wholeStrokeEraseLostItsPatches(page: preview.page) }
         guard scribbleOutline.superlayer != nil || scribbleOutline.path != nil else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)

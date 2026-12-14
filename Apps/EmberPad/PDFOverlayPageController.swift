@@ -72,6 +72,9 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     private(set) var wholeStrokeErase: WholeStrokeEraseStroke?
     /// How many drawings whole-stroke erases have given the pages (EP193). Internal for tests.
     private(set) var wholeStrokeEraseDrawingCount = 0
+    /// EP216: an erase that has ended while the page could not be given its drawing (PencilKit held a stroke): its
+    /// patches stand until the page is given it.
+    private var unlandedErase: WholeStrokeEraseStroke?
     /// The page ink space of the eraser stroke in progress, fixed at pen-down.
     private weak var eraserStrokeSpace: UIView?
     /// EP120: a confirmed Clear Page waiting for PencilKit to commit a stroke it still holds. Internal for tests.
@@ -2082,6 +2085,7 @@ extension PDFOverlayPageController {
     private func applyWholeStrokeErase(_ erase: WholeStrokeEraseStroke) {
         guard wholeStrokeErase === erase, let canvas = erase.canvas, canvases[erase.page] === canvas,
               inkFlights.isEmpty, !isReplacingStroke else { return }
+        landUnlandedErase()
         if !erase.hasRead {
             if hasPendingInk { landInkEdits() }
             erase.read(canvas.drawing)
@@ -2220,6 +2224,39 @@ extension PDFOverlayPageController {
         attempt()
     }
 
+    /// EP216: gives the page the drawing of an erase that ended while PencilKit held a stroke, once it holds none; or
+    /// lets its patches go if the page has left.
+    private func landUnlandedErase() {
+        guard let erase = unlandedErase else { return }
+        guard let canvas = erase.canvas, canvases[erase.page] === canvas else {
+            unlandedErase = nil
+            (erase.canvas?.superview as? PageInkView)?.dropErasePatches()
+            return
+        }
+        guard inkFlights.isEmpty, !isReplacingStroke else { return }
+        unlandedErase = nil
+        sendWholeStrokeErase(erase, now: true)
+    }
+
+    private func scheduleUnlandedErase() {
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.unlandedErase != nil else { return }
+                self.landUnlandedErase()
+                if self.unlandedErase != nil { self.scheduleUnlandedErase() }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.wholeStrokeEraseRetry, execute: work)
+    }
+
+    /// EP216: a scribble's cut took the page's patches away mid-erase: what the erase has taken goes to the page the
+    /// one-drawing-at-a-time way instead.
+    func wholeStrokeEraseLostItsPatches(page: Int) {
+        guard let erase = wholeStrokeErase, erase.page == page, erase.unsent else { return }
+        erase.unpatched = true
+        applyWholeStrokeErase(erase)
+    }
+
     /// Ends the whole-stroke erase in progress, if any, registering what it erased as one undo step named "Erase".
     /// A path still waiting for PencilKit is dropped: the tool changed, the page left or the editor is closing.
     func finishWholeStrokeErase() {
@@ -2228,9 +2265,13 @@ extension PDFOverlayPageController {
         if erase.unsent {
             if let canvas = erase.canvas, canvases[erase.page] === canvas, inkFlights.isEmpty, !isReplacingStroke {
                 sendWholeStrokeErase(erase, now: true)
+            } else if let canvas = erase.canvas, canvases[erase.page] === canvas {
+                // EP216: PencilKit holds a stroke: the patches keep showing the erase until the page can be given it.
+                unlandedErase = erase
+                session.update(PKDrawing(strokes: erase.strokes), page: erase.page)
+                scheduleUnlandedErase()
             } else {
                 _ = erase.takeUnsent()
-                // EP216: the page is not given the erase here, so its patches go now.
                 (erase.canvas?.superview as? PageInkView)?.dropErasePatches()
                 session.update(PKDrawing(strokes: erase.strokes), page: erase.page)
             }
@@ -2944,6 +2985,7 @@ extension PDFOverlayPageController {
         if previewed == nil {
             let strokes = erased.map { base[$0] }
             pageInkView(page)?.hideScribbledInk(strokes, scribble: liveID, liveStrokes: liveStrokes(drawing: strokes, page: page))
+            wholeStrokeEraseLostItsPatches(page: page)
         }
         guard !erased.isEmpty else { return false }
         // The stroke is the scribble's, whatever a hold at its end would have made of it.

@@ -424,6 +424,49 @@ final class WholeStrokeEraseTests: XCTestCase {
         XCTAssertEqual(session.drawing(on: 0).dataRepresentation(), before)
     }
 
+    /// EP216: an erase that ends while PencilKit still holds a stroke keeps its patches up, and the page is given the
+    /// erase once PencilKit has committed it: the erased strokes never show again.
+    func testAnEraseEndingUnderAStrokeInFlightStillGivesThePageItsDrawing() throws {
+        let tools = makeTools()
+        let (session, _) = try makeA3Session()
+        let controller = try host(session, tools: tools)
+        let canvas = try XCTUnwrap(controller.canvases[0])
+        let window = try XCTUnwrap(canvas.window)
+        let pageView = try XCTUnwrap(canvas.superview as? PageInkView)
+        let space = canvas.pageSpace
+        let ink = Self.fullPage(space.bounds.size)
+        canvas.drawing = PKDrawing(strokes: ink)
+        controller.canvasViewDrawingDidChange(canvas)
+        PencilStroke.turn(1)
+        tools.select(.eraser)
+        PencilStroke.turn(0.3)
+        let shown = space.convert(window.bounds, from: window).intersection(space.bounds).insetBy(dx: 60, dy: 80)
+        var stroke = PencilStroke(window: window, view: canvas, recognizers: [controller.eraserTouch])
+        stroke.down(at: space.convert(CGPoint(x: shown.minX, y: shown.midY), to: nil))
+        for step in 0...10 {
+            let point = CGPoint(x: shown.minX + shown.width * CGFloat(step) / 10, y: shown.midY)
+            controller.eraserTouchEvent(.moved([LiveInkSample(location: space.convert(point, to: controller.pdfView))], predicted: []))
+            PencilStroke.turn(1.0 / 60)
+        }
+        let kept = try XCTUnwrap(controller.wholeStrokeErase).strokes
+        XCTAssertLessThan(kept.count, ink.count)
+        let id = ObjectIdentifier(canvas)
+        controller.inkFlights.began(canvas: id, at: Date())
+        stroke.lift()
+        let deadline = Date().addingTimeInterval(2)
+        while controller.wholeStrokeErase != nil, Date() < deadline { PencilStroke.turn(0.02) }
+        XCTAssertNil(controller.wholeStrokeErase)
+        XCTAssertGreaterThan(pageView.erasePatchCount, 0, "the patches keep showing the erase")
+        XCTAssertEqual(canvas.drawing.strokes.count, ink.count, "the page is not changed under the stroke in flight")
+
+        controller.inkFlights.ended(canvas: id, cancelled: false)
+        controller.inkFlights.remove(canvas: id)
+        let landing = Date().addingTimeInterval(3)
+        while canvas.drawing.strokes.count != kept.count, Date() < landing { PencilStroke.turn(0.02) }
+        XCTAssertEqual(canvas.drawing.strokes.map(InkStrokeID.init), kept.map(InkStrokeID.init),
+                       "the page is given the erase once PencilKit holds no stroke")
+    }
+
     /// "Erase highlighter only" with the sized whole-stroke eraser: the highlight under the circle goes, the pen ink
     /// under it stays, and the canvas holds the whole page.
     func testHighlighterOnlyKeepsThePenInk() throws {
