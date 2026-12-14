@@ -507,6 +507,53 @@ final class WholeStrokeEraseTests: XCTestCase {
         XCTAssertEqual(session.drawing(on: 0).dataRepresentation(), before)
     }
 
+    /// EP216: a pen stroke PencilKit commits while an erase waits to land stays on the page and in the session, and
+    /// the erased strokes do not come back.
+    func testAStrokeCommittedWhileAnEraseWaitsToLandIsKept() throws {
+        let tools = makeTools()
+        let (session, _) = try makeA3Session()
+        let controller = try host(session, tools: tools)
+        let canvas = try XCTUnwrap(controller.canvases[0])
+        let window = try XCTUnwrap(canvas.window)
+        let space = canvas.pageSpace
+        let ink = Self.fullPage(space.bounds.size)
+        canvas.drawing = PKDrawing(strokes: ink)
+        controller.canvasViewDrawingDidChange(canvas)
+        PencilStroke.turn(1)
+        tools.select(.eraser)
+        PencilStroke.turn(0.3)
+        let shown = space.convert(window.bounds, from: window).intersection(space.bounds).insetBy(dx: 60, dy: 80)
+        var stroke = PencilStroke(window: window, view: canvas, recognizers: [controller.eraserTouch])
+        stroke.down(at: space.convert(CGPoint(x: shown.minX, y: shown.midY), to: nil))
+        for step in 0...10 {
+            let point = CGPoint(x: shown.minX + shown.width * CGFloat(step) / 10, y: shown.midY)
+            controller.eraserTouchEvent(.moved([LiveInkSample(location: space.convert(point, to: controller.pdfView))], predicted: []))
+            PencilStroke.turn(1.0 / 60)
+        }
+        let kept = try XCTUnwrap(controller.wholeStrokeErase).strokes.map(InkStrokeID.init)
+        XCTAssertLessThan(kept.count, ink.count)
+        let id = ObjectIdentifier(canvas)
+        controller.inkFlights.began(canvas: id, at: Date())
+        stroke.lift()
+        let deadline = Date().addingTimeInterval(2)
+        while controller.wholeStrokeErase != nil, Date() < deadline { PencilStroke.turn(0.02) }
+
+        let points = (0...6).map { k in
+            PKStrokePoint(location: CGPoint(x: 5 + 3 * CGFloat(k), y: 5), timeOffset: Double(k) * 0.01,
+                          size: CGSize(width: 2.4, height: 2.4), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+        }
+        let written = PKStroke(ink: PKInk(.fountainPen, color: .black),
+                               path: PKStrokePath(controlPoints: points, creationDate: Date(timeIntervalSince1970: 1_900_000_000)))
+        canvas.drawing = PKDrawing(strokes: canvas.drawing.strokes + [written])
+        controller.inkFlights.ended(canvas: id, cancelled: false)
+        controller.inkFlights.remove(canvas: id)
+        PencilStroke.turn(1)
+        let expected = (kept + [InkStrokeID(written)]).sorted { $0.creationDate < $1.creationDate }
+        let page = canvas.drawing.strokes.map(InkStrokeID.init).sorted { $0.creationDate < $1.creationDate }
+        XCTAssertEqual(page, expected, "the page holds the new stroke and none of the erased ones")
+        XCTAssertEqual(session.drawing(on: 0).strokes.map(InkStrokeID.init).sorted { $0.creationDate < $1.creationDate }, expected)
+    }
+
     /// "Erase highlighter only" with the sized whole-stroke eraser: the highlight under the circle goes, the pen ink
     /// under it stays, and the canvas holds the whole page.
     func testHighlighterOnlyKeepsThePenInk() throws {

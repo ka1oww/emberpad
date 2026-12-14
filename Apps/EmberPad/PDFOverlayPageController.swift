@@ -2131,7 +2131,7 @@ extension PDFOverlayPageController {
     ///
     /// EP216: while patches stand in for everything the erase has taken, the page is not given it until the lift: one
     /// full pass a sweep. Only what no patch could show goes this way before then.
-    private func sendWholeStrokeErase(_ erase: WholeStrokeEraseStroke, now: Bool = false) {
+    private func sendWholeStrokeErase(_ erase: WholeStrokeEraseStroke, now: Bool = false, drawing: PKDrawing? = nil) {
         guard erase.unsent else { return }
         if !now, !erase.unpatched {
             mirrorWholeStrokeErase(erase)
@@ -2161,7 +2161,7 @@ extension PDFOverlayPageController {
         let reach = erase.takeUnsent()
         erase.given = (CACurrentMediaTime(), pageView?.tileSeeds(over: reach) ?? [:])
         let tiles = pageView?.pageTiles()
-        setWholeStrokeErasedDrawing(PKDrawing(strokes: erase.strokes), page: erase.page)
+        setWholeStrokeErasedDrawing(drawing ?? PKDrawing(strokes: erase.strokes), page: erase.page)
         if let pageView, let tiles { pageView.erasePatchesLanded(since: tiles, kept: erase.kept) }
     }
 
@@ -2236,12 +2236,10 @@ extension PDFOverlayPageController {
         }
         guard inkFlights.isEmpty, !isReplacingStroke else { return }
         unlandedErase = nil
-        let held = Set(canvas.drawing.strokes.map(InkStrokeID.init))
-        guard erase.strokes.allSatisfy({ held.contains(InkStrokeID($0)) }) else {
-            (canvas.superview as? PageInkView)?.dropErasePatches()
-            return
-        }
-        sendWholeStrokeErase(erase, now: true)
+        let kept = Set(erase.strokes.map(InkStrokeID.init))
+        let removed = Set((erase.before?.strokes ?? []).map(InkStrokeID.init)).subtracting(kept)
+        let drawing = PKDrawing(strokes: canvas.drawing.strokes.filter { !removed.contains(InkStrokeID($0)) })
+        sendWholeStrokeErase(erase, now: true, drawing: drawing)
     }
 
     private func scheduleUnlandedErase() {
