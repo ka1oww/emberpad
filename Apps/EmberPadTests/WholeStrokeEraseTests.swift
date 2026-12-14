@@ -453,7 +453,7 @@ final class WholeStrokeEraseTests: XCTestCase {
         let id = ObjectIdentifier(canvas)
         controller.inkFlights.began(canvas: id, at: Date())
         stroke.lift()
-        let deadline = Date().addingTimeInterval(2)
+        let deadline = Date().addingTimeInterval(PDFOverlayPageController.wholeStrokeEraseMaxWait + 2)
         while controller.wholeStrokeErase != nil, Date() < deadline { PencilStroke.turn(0.02) }
         XCTAssertNil(controller.wholeStrokeErase)
         XCTAssertGreaterThan(pageView.erasePatchCount, 0, "the patches keep showing the erase")
@@ -494,7 +494,7 @@ final class WholeStrokeEraseTests: XCTestCase {
         let id = ObjectIdentifier(canvas)
         controller.inkFlights.began(canvas: id, at: Date())
         stroke.lift()
-        let deadline = Date().addingTimeInterval(2)
+        let deadline = Date().addingTimeInterval(PDFOverlayPageController.wholeStrokeEraseMaxWait + 2)
         while controller.wholeStrokeErase != nil, Date() < deadline { PencilStroke.turn(0.02) }
         XCTAssertGreaterThan(pageView.erasePatchCount, 0)
         canvas.undoManager?.undo()
@@ -535,7 +535,7 @@ final class WholeStrokeEraseTests: XCTestCase {
         let id = ObjectIdentifier(canvas)
         controller.inkFlights.began(canvas: id, at: Date())
         stroke.lift()
-        let deadline = Date().addingTimeInterval(2)
+        let deadline = Date().addingTimeInterval(PDFOverlayPageController.wholeStrokeEraseMaxWait + 2)
         while controller.wholeStrokeErase != nil, Date() < deadline { PencilStroke.turn(0.02) }
 
         let points = (0...6).map { k in
