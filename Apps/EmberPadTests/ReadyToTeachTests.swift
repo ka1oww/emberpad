@@ -106,10 +106,10 @@ final class ReadyToTeachTests: XCTestCase {
 
     // MARK: Camera (EP213)
 
-    func testAConnectedIPhoneIsReadyWithCenterStage() {
+    func testAConnectedIPhoneIsReadyWithoutAnyCenterStageClaim() {
         let result = checks(lesson: PresentLessonStatus(state: .idle, readiness: readiness()))
         XCTAssertEqual(result[.camera], .init(item: .camera, level: .ready,
-                                              detail: "Synthetic iPhone Camera is connected. Center Stage keeps you framed."))
+                                              detail: "Synthetic iPhone Camera is connected."))
         let plain = checks(lesson: PresentLessonStatus(state: .idle, readiness: readiness(camera: .init(name: "USB Camera", access: .allowed,
                                                                                                          centerStage: false))))
         XCTAssertEqual(plain[.camera]?.detail, "USB Camera is connected.")

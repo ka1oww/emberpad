@@ -7,7 +7,7 @@ import Foundation
 // EP213: the tutor on camera. The Companion records an iPhone, wired to the Mac by USB-C and seen as a Continuity
 // Camera, as `camera.mp4` beside `lesson.mp4` in the lesson's folder, on the same host clock, 1080p at 30 frames a
 // second, video only: the BOYA stays the lesson's only sound, and the phone's microphone is never opened. Center Stage
-// keeps the tutor framed as he walks. The camera is optional: finding it, asking for it and opening it all happen off
+// is turned off, so the picture stays as the camera frames it. The camera is optional: finding it, asking for it and opening it all happen off
 // the lesson's start, and a camera that is missing, not allowed or unplugged leaves the lesson recording the
 // presentation and the BOYA exactly as without one. An unplugged camera's file simply ends at its last frame.
 // EP214: while a lesson records with no camera, the camera is looked for again every 30 s, so one that froze without
@@ -172,7 +172,7 @@ final class CaptureVideoSource: NSObject, LessonVideoSource, AVCaptureVideoDataO
         }
     }
 
-    /// On `sessionQueue`: opens the camera, sets 1080p at 30 frames a second with Center Stage where it can, and starts
+    /// On `sessionQueue`: opens the camera, sets 1080p at 30 frames a second with Center Stage turned off where it can, and starts
     /// capture.
     private func open(_ settings: LessonCameraSettings) throws {
         guard let device = AVCaptureDevice(uniqueID: candidate.id) else { throw LessonCameraFailure.deviceGone(candidate.name) }
@@ -223,8 +223,8 @@ final class CaptureVideoSource: NSObject, LessonVideoSource, AVCaptureVideoDataO
         }
     }
 
-    /// Sets the device's format and frame rate, and turns Center Stage on when the format has it. Returns whether
-    /// Center Stage is on. A camera that refuses is recorded as it comes.
+    /// Sets the device's format and frame rate, and turns Center Stage off when the format has it. Returns whether
+    /// Center Stage is on (false once it is off). A camera that refuses is recorded as it comes.
     private static func configure(_ device: AVCaptureDevice, _ settings: LessonCameraSettings) -> Bool {
         do {
             try device.lockForConfiguration()
@@ -239,9 +239,10 @@ final class CaptureVideoSource: NSObject, LessonVideoSource, AVCaptureVideoDataO
             device.activeVideoMaxFrameDuration = settings.frameDuration
         }
         guard device.activeFormat.isCenterStageSupported else { return false }
-        // The app keeps Center Stage on for the lesson (it frames the tutor as he walks).
+        // The app keeps Center Stage off for the lesson: under app control, so the phone's or the Mac's own setting
+        // cannot switch it back on.
         AVCaptureDevice.centerStageControlMode = .app
-        AVCaptureDevice.isCenterStageEnabled = true
+        AVCaptureDevice.isCenterStageEnabled = false
         return AVCaptureDevice.isCenterStageEnabled
     }
 
@@ -477,7 +478,8 @@ final class SyntheticVideoSource: LessonVideoSource, @unchecked Sendable {
     }
 
     var name: String { candidate.name }
-    var centerStage: Bool { candidate.supportsCenterStage }
+    /// Center Stage is always off for a lesson.
+    var centerStage: Bool { false }
 
     func start(settings: LessonCameraSettings, onFrame: @escaping @Sendable (CMSampleBuffer) -> Void,
                onEvent: @escaping @Sendable (LessonVideoEvent) -> Void) throws {

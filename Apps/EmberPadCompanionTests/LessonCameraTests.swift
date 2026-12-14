@@ -65,7 +65,7 @@ final class LessonCameraTests: XCTestCase {
         XCTAssertEqual(record.files.map(\.name), ["lesson.mp4"])
         let camera = try XCTUnwrap(record.camera)
         XCTAssertEqual(camera.name, FakeCameras.iPhone.name)
-        XCTAssertTrue(camera.centerStage)
+        XCTAssertFalse(camera.centerStage, "Center Stage is off for a lesson")
         XCTAssertEqual([camera.codec, "\(camera.width)x\(camera.height)", "\(camera.frameRate)"], ["h264", "640x360", "30"])
         XCTAssertEqual(camera.files.map(\.name), ["camera.mp4"])
         let file = camera.files[0]
@@ -405,7 +405,7 @@ final class LessonCameraTests: XCTestCase {
                                                         audioBitRate: options.settings.audioBitRate)
 
         await lesson.refreshReadiness()
-        XCTAssertEqual(lesson.readiness?.camera, PresentCameraReadiness(name: FakeCameras.iPhone.name, access: .allowed, centerStage: true))
+        XCTAssertEqual(lesson.readiness?.camera, PresentCameraReadiness(name: FakeCameras.iPhone.name, access: .allowed, centerStage: false))
         XCTAssertEqual(lesson.readiness?.bytesPerHour, PresentLessonReadiness.bytesPerHour(
             videoBitRate: options.settings.videoBitRate, audioBitRate: options.settings.audioBitRate,
             cameraBitRate: options.camera.bitRate))
