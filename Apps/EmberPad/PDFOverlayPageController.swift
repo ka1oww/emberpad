@@ -147,6 +147,13 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     private(set) var emptyInkStepsOwed = 0
     /// Pages whose undo or redo may have brought back PencilKit's clear copy of a stroke, to make visible.
     private var clearInkPages: Set<Int> = []
+    /// EP217: pages whose capture canvas has strokes committed on it, to land on the page canvas at the pause.
+    private var capturedInkPages: Set<Int> = []
+    /// EP217: by page, when each stroke the page took from the live pen began (`recoverDiscarded`), while PencilKit
+    /// may still commit it late on the capture canvas: that commit is then taken off again (`captureCommitted`).
+    private var recoveredFromCapture: [Int: [Date]] = [:]
+    /// The most such strokes remembered on a page.
+    private static let mostRecoveredFromCapture = 16
     /// Pages with a waiting pen stroke whose landing shape (`PendingInkEdit.landingPenStroke`) was worked out after
     /// the page was last saved: saved again (`saveLandingPenStrokes`) so the save shows it from the lift (EP156).
     private var pagesAwaitingPenStrokes: Set<Int> = []
@@ -659,6 +666,20 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         pageView.pageStrokeIsDown = { [weak self, weak canvas] in
             canvas.map { self?.strokesDown.contains(ObjectIdentifier($0)) ?? false } ?? false
         }
+        // EP217: the pen, the highlighter and the Shape tool write on the page's capture canvas.
+        pageView.captureWillTakeInput = { [weak self, weak canvas] capture in
+            guard let self, let canvas else { return }
+            Self.styleCanvas(capture)
+            capture.tool = canvas.tool
+            capture.delegate = self
+            capture.drawingGestureRecognizer.isEnabled = false
+            Self.turnOffPencilKitSelection(on: capture)
+            if self.canvases.values.contains(where: { $0 === canvas }) {
+                self.setInput(on: canvas, focused: canvas === self.armedCanvas || canvas === self.activeCanvas && !self.readOnly)
+            }
+        }
+        pageView.captureWillEmpty = { [weak self] capture in self?.dropCaptureSteps(capture) }
+        pageView.prepareCapture()
         canvases[index] = canvas
         let overlay = PageOverlayView(inkView: pageView)
         pageViews[index] = overlay
@@ -681,6 +702,12 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         if canvases[index] === canvas { landInkEdits() }
         inkFlights.remove(canvas: ObjectIdentifier(canvas))
         strokesDown.remove(ObjectIdentifier(canvas))
+        if let pageView = canvas.superview as? PageInkView {
+            for capture in [pageView.capture].compactMap({ $0 }) + pageView.leavingCaptures {
+                strokesDown.remove(ObjectIdentifier(capture))
+                dropCaptureSteps(capture)
+            }
+        }
         if highlighterErase?.canvas === canvas { finishHighlighterErase() }
         if wholeStrokeErase?.canvas === canvas { finishWholeStrokeErase() }
         inkSelection.canvasWillLeave(canvas)
@@ -689,16 +716,19 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         if canvases[index] === canvas {
             canvases.removeValue(forKey: index)
             pageViews.removeValue(forKey: index)
+            recoveredFromCapture[index] = nil
         }
         self.pdfView.visibleCanvases = Array(canvases.values)
     }
 
-    func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
-        guard let page = canvases.first(where: { $0.value === canvasView })?.key else { return }
-        (canvasView.superview as? PageInkView)?.pageDrawingDidChange()
+    func canvasViewDrawingDidChange(_ changed: PKCanvasView) {
+        // EP217: a commit on a capture canvas is one on its page; its page canvas's tiles are not redrawn for it.
+        guard case let (page, canvasView)? = pageCanvas(of: changed) else { return }
+        if changed === canvasView { (canvasView.superview as? PageInkView)?.pageDrawingDidChange() }
         scribbleRevisions[page, default: 0] += 1
         checkLivePenLeftPage(page)
         guard !isReplacingStroke else { return }
+        if changed !== canvasView { capturedInkPages.insert(page) }
         // EP94: a change to the drawing lands only on a later display frame than this.
         inkTiming.lastCommit = CACurrentMediaTime()
         savingDrawingChange = true
@@ -707,8 +737,14 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
             saveLandingPenStrokes()
         }
         // EP94: the drawing is read once for the whole change. Every read of `canvas.drawing` copies each stroke on
-        // the page, and the checks below used to make seven to ten of them per stroke.
-        let drawing = canvasView.drawing
+        // the page, and the checks below used to make seven to ten of them per stroke. EP217: the page's ink is its
+        // canvas's strokes, then those waiting on its capture canvas.
+        // The strokes are read from each canvas's own drawing, never from one made of both: PencilKit keeps a stroke's
+        // bounds worked out only on the strokes it holds, and a stroke copied into a new drawing works them out again
+        // when the scribble preview next reads them, for every stroke on the page, while the Pencil is down.
+        let strokes = changed === canvasView ? inkStrokes(of: canvasView) : captureCommitted(on: canvasView, page: page)
+        let drawing = changed === canvasView && strokes.count == canvasView.drawing.strokes.count
+            ? canvasView.drawing : PKDrawing(strokes: strokes)
         if let erase = highlighterErase, erase.canvas === canvasView {
             // Only highlighter strokes are on the canvas; the page keeps its set-aside ink.
             erase.changed = true
@@ -722,7 +758,6 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
             }
             return
         }
-        let strokes = drawing.strokes
         inkSelection.pageDidChange(page)
         let undoManager = inkSelection.undoManagerOverride ?? canvasView.undoManager
         let replaying = undoManager?.isUndoing == true || undoManager?.isRedoing == true
@@ -790,10 +825,13 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     /// The page drew its ink: the live pen's committed strokes there that the page now shows itself leave.
     /// EP113: only those. The report can come for an earlier drawing PencilKit was still drawing, before the strokes'
     /// own tiles are redrawn; the others leave once the page shows them (the handover, or `expire`).
+    /// EP217: the page canvas now redraws once per landing, and can report before its tiles show the strokes; the
+    /// capture canvas's next report, for the next stroke, is then the moment the page is seen to show them.
     func canvasViewDidFinishRendering(_ canvasView: PKCanvasView) {
-        let pageView = canvasView.superview as? PageInkView
-        pageView?.pageDidFinishRendering()
-        guard let page = canvases.first(where: { $0.value === canvasView })?.key,
+        let owner = pageCanvas(of: canvasView)
+        let pageView = (owner?.canvas ?? canvasView).superview as? PageInkView
+        if owner?.canvas ?? canvasView === canvasView { pageView?.pageDidFinishRendering() }
+        guard let page = owner?.page,
               livePen.strokes.contains(where: { $0.page == page && $0.committedAt != nil }) else { return }
         livePen.rendered(page: page) { pageView?.hasDrawn(liveStroke: $0.id) ?? true }
         showLivePen(page: page)
@@ -811,7 +849,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
             // The pen ink set aside while the highlighter-only eraser is down is still the page's (EP71).
             if let erase = self.highlighterErase, erase.canvas === canvas { return }
             // Read back from PencilKit, one stroke's creation date can differ by a little (`sameCreation`).
-            let onPage = canvas.drawing.strokes.map(\.path.creationDate)
+            let onPage = self.inkStrokes(of: canvas).map(\.path.creationDate)
             let isOnPage: (Date) -> Bool = { date in
                 onPage.contains { abs($0.timeIntervalSince(date)) <= LivePenStrokes.sameCreation }
             }
@@ -899,7 +937,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         clearScribblePreview()
         inkSelection.dismiss()
         hideEraserCircle()
-        for canvas in canvases.values { canvas.tool = tool }
+        for canvas in canvases.values { setTool(tool, on: canvas) }
         updateCanvasInput()
     }
 
@@ -946,7 +984,14 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         let pointing = tools.current == .laser && !readOnly
         let ownEraser = tools.current == .eraser && tools.settings.eraserMode == .wholeStroke && !readOnly
         let drawing = focused && !lasso && !pointing && !ownEraser
-        if canvas.drawingGestureRecognizer.isEnabled != drawing { canvas.drawingGestureRecognizer.isEnabled = drawing }
+        // EP217: a tool that inks writes on the capture canvas; the erasers act on the page canvas itself.
+        let capture = (canvas.superview as? PageInkView)?.capture
+        let capturing = drawing && capture != nil && canvas.tool is PKInkingTool
+        if let capture, capture.drawingGestureRecognizer.isEnabled != capturing {
+            capture.drawingGestureRecognizer.isEnabled = capturing
+        }
+        let onPage = drawing && !capturing
+        if canvas.drawingGestureRecognizer.isEnabled != onPage { canvas.drawingGestureRecognizer.isEnabled = onPage }
         if let lassoRecognizer = InkSelectionController.lassoRecognizer(on: canvas), lassoRecognizer.isEnabled != (focused && lasso) {
             lassoRecognizer.isEnabled = focused && lasso
         }
@@ -977,11 +1022,12 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     func canvasViewDidBeginUsingTool(_ canvasView: PKCanvasView) {
         if canvasView.tool is PKInkingTool { strokesDown.insert(ObjectIdentifier(canvasView)) }
         if let erase = highlighterErase, erase.canvas === canvasView { erase.toolBegan = true }
-        // EP94: an inking stroke PencilKit will commit; nothing may change this page's drawing until it has.
-        if canvasView.tool is PKInkingTool, let page = canvases.first(where: { $0.value === canvasView })?.key {
+        // EP94: an inking stroke PencilKit will commit; nothing may change this page's drawing until it has. EP217: a
+        // stroke on a capture canvas is in flight on its page.
+        if canvasView.tool is PKInkingTool, case let (page, canvas)? = pageCanvas(of: canvasView) {
             // The live pen's stroke for the same touch, if it began first, so a loss of this one is known to be it.
             let liveID = tools.current == .pen ? livePen.bindNewest(page: page, now: livePenClock()) : nil
-            inkFlights.began(canvas: ObjectIdentifier(canvasView), at: Date(), liveID: liveID)
+            inkFlights.began(canvas: ObjectIdentifier(canvas), at: Date(), liveID: liveID, onCapture: canvas !== canvasView)
         }
     }
 
@@ -995,7 +1041,8 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     /// so a stall right after the lift cannot use it up before PencilKit's commit lands (EP89).
     func canvasViewDidEndUsingTool(_ canvasView: PKCanvasView) {
         strokesDown.remove(ObjectIdentifier(canvasView))
-        inkFlights.ended(canvas: ObjectIdentifier(canvasView), cancelled: pencilTouch?.phase == .cancelled)
+        let canvas = pageCanvas(of: canvasView)?.canvas ?? canvasView
+        inkFlights.ended(canvas: ObjectIdentifier(canvas), cancelled: pencilTouch?.phase == .cancelled)
         inkTiming.lastLift = CACurrentMediaTime()
         // A stroke PencilKit never commits is found by checking again while nothing else happens.
         if !inkFlights.isEmpty { armInkFlightCheck() }
@@ -1054,7 +1101,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
             publishPage()
         }
         // The tool first: setting it can turn PencilKit's drawing recogniser back on, which the input rules then settle.
-        canvas.tool = tools.pencilTool
+        setTool(tools.pencilTool, on: canvas)
         updateCanvasInput()
         // First responder keeps undo on the touched page. Read-only leaves it unset, so no keyboard or system undo
         // gesture reaches the ink, as does lying under the copy the canvas shows (EP177).
@@ -1068,6 +1115,87 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
                 canvas.becomeFirstResponder()
             }
         }
+    }
+
+    // MARK: The Pencil's capture canvas (EP217)
+
+    /// The page a canvas PencilKit reports on belongs to, with that page's canvas: the canvas itself, or the page
+    /// canvas a capture canvas (`PageInkView.capture`) lies in, taking input or leaving.
+    func pageCanvas(of canvasView: PKCanvasView) -> (page: Int, canvas: PKCanvasView)? {
+        if let page = canvases.first(where: { $0.value === canvasView })?.key { return (page, canvasView) }
+        guard let canvas = canvasView.superview as? PKCanvasView, (canvas.superview as? PageInkView)?.isCapture(canvasView) == true,
+              let page = canvases.first(where: { $0.value === canvas })?.key else { return nil }
+        return (page, canvas)
+    }
+
+    /// The page's ink as PencilKit holds it now: the page canvas's strokes, then those waiting on its capture canvas.
+    /// Every stroke index a waiting edit keeps counts in this.
+    func inkDrawing(of canvas: PKCanvasView) -> PKDrawing {
+        guard let waiting = (canvas.superview as? PageInkView)?.capture?.drawing, !waiting.strokes.isEmpty else {
+            return canvas.drawing
+        }
+        return PKDrawing(strokes: canvas.drawing.strokes + waiting.strokes)
+    }
+
+    /// The page's strokes as PencilKit holds them now (`inkDrawing`), read from each canvas's own drawing: a stroke
+    /// keeps the bounds PencilKit has worked out for it, which a copy in a drawing made of both works out again.
+    func inkStrokes(of canvas: PKCanvasView) -> [PKStroke] {
+        let onPage = canvas.drawing.strokes
+        guard let waiting = (canvas.superview as? PageInkView)?.capture?.drawing.strokes, !waiting.isEmpty else { return onPage }
+        return onPage + waiting
+    }
+
+    /// The page's ink as its capture canvas commits a stroke (EP217). On a slow run loop PencilKit can commit a stroke
+    /// after the page has already taken it from the live pen (`recoverDiscarded`). On the page canvas, setting the
+    /// drawing at that landing made PencilKit drop the stroke; the capture canvas is not set then, so the commit still
+    /// arrives there. It is taken off the capture again, so the stroke is never on the page twice. The live pen dates
+    /// the strokes it lands itself, so the commit is known by when its stroke began.
+    private func captureCommitted(on canvas: PKCanvasView, page: Int) -> [PKStroke] {
+        let onPage = canvas.drawing.strokes
+        guard let capture = (canvas.superview as? PageInkView)?.capture,
+              var began = recoveredFromCapture[page], !began.isEmpty else { return inkStrokes(of: canvas) }
+        let waiting = capture.drawing.strokes
+        let kept = waiting.filter { stroke in
+            guard let late = began.firstIndex(where: {
+                abs($0.timeIntervalSince(stroke.path.creationDate)) <= InkFlights.matchTolerance
+            }) else { return true }
+            began.remove(at: late)
+            return false
+        }
+        recoveredFromCapture[page] = began.isEmpty ? nil : began
+        if kept.count < waiting.count {
+            isReplacingStroke = true
+            capture.drawing = PKDrawing(strokes: kept)
+            isReplacingStroke = false
+            dropCaptureSteps(capture)
+        }
+        return onPage + kept
+    }
+
+    /// The canvas that takes the Pencil on `canvas`'s page with the tool chosen now: its capture canvas for a tool
+    /// that inks, else the page canvas. Internal for tests, which hand it their Pencil strokes.
+    func pencilInput(of canvas: PKCanvasView) -> PKCanvasView {
+        guard canvas.tool is PKInkingTool, let capture = (canvas.superview as? PageInkView)?.capture else { return canvas }
+        return capture
+    }
+
+    /// Whether `canvas`'s page takes the Pencil now, on either of its canvases.
+    func takesPencil(_ canvas: PKCanvasView) -> Bool {
+        canvas.drawingGestureRecognizer.isEnabled
+            || (canvas.superview as? PageInkView)?.capture?.drawingGestureRecognizer.isEnabled == true
+    }
+
+    /// Gives `canvas` and its capture canvas `tool`.
+    private func setTool(_ tool: any PKTool, on canvas: PKCanvasView) {
+        canvas.tool = tool
+        (canvas.superview as? PageInkView)?.capture?.tool = tool
+    }
+
+    /// Clears the undo steps PencilKit made for the strokes on `capture`, kept apart from the page's history
+    /// (`CaptureCanvasView`): its strokes have landed on the page canvas with steps of EmberPad's own, or are about to
+    /// (`land`), or it is leaving with its page.
+    func dropCaptureSteps(_ capture: CaptureCanvasView) {
+        capture.pencilKitSteps.removeAllActions()
     }
 
     /// Read-only mode (EP63), as GoodNotes': the pages keep scrolling, zooming and following page jumps, but nothing
@@ -1281,7 +1409,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     /// page and style; nil for anything that will not ink. Internal for tests, which have no touches.
     func liveInkTarget(at point: CGPoint, on canvas: PKCanvasView) -> UIView? {
         liveStroke = nil
-        guard publishing, isActive, canvas === activeCanvas, canvas.drawingGestureRecognizer.isEnabled,
+        guard publishing, isActive, canvas === activeCanvas, takesPencil(canvas),
               canvas.pageSpace.bounds.contains(point),
               let page = canvases.first(where: { $0.value === canvas })?.key,
               let style = LiveInkStyle(tool: canvas.tool) else { return nil }
@@ -1814,10 +1942,11 @@ extension PDFOverlayPageController {
         guard !readOnly, tools.current == .pen || tools.current == .highlighter,
               let page = canvases.first(where: { $0.value === canvas })?.key,
               let count = inkSelection.liftedLoopUnderPress(page: page, at: point) else { return false }
-        if canvas.drawingGestureRecognizer.isEnabled {
+        let input = pencilInput(of: canvas)
+        if input.drawingGestureRecognizer.isEnabled {
             // Toggling the recogniser cancels the stroke in flight, which PencilKit then discards.
-            canvas.drawingGestureRecognizer.isEnabled = false
-            canvas.drawingGestureRecognizer.isEnabled = true
+            input.drawingGestureRecognizer.isEnabled = false
+            input.drawingGestureRecognizer.isEnabled = true
         }
         liveStroke = nil
         student.cancelLiveStroke()
@@ -2334,7 +2463,9 @@ extension PDFOverlayPageController {
     }
 
     /// Whether any ink change is queued.
-    var hasPendingInk: Bool { !pendingInkEdits.isEmpty || !recoveredInk.isEmpty || !clearInkPages.isEmpty }
+    var hasPendingInk: Bool {
+        !pendingInkEdits.isEmpty || !recoveredInk.isEmpty || !clearInkPages.isEmpty || !capturedInkPages.isEmpty
+    }
 
     /// Queues `kind` for the stroke PencilKit just committed at `index` on `page`, whose live pen copy, if PencilKit
     /// began it for a touch the pen drew, is `liveID`. It lands at the next safe moment (`scheduleInkLanding`).
@@ -2422,7 +2553,7 @@ extension PDFOverlayPageController {
         for page in pages.sorted() {
             // A canvas off the screen lands its edits as saved; one under a highlighter erase saves its own merge.
             guard let canvas = canvases[page], highlighterErase?.canvas !== canvas else { continue }
-            let drawing = canvas.drawing
+            let drawing = inkDrawing(of: canvas)
             session.update(savedDrawing(drawing, strokes: drawing.strokes, page: page), page: page)
         }
     }
@@ -2434,7 +2565,7 @@ extension PDFOverlayPageController {
             guard let liveID = flight.liveID,
                   let page = canvases.first(where: { ObjectIdentifier($0.value) == flight.canvas })?.key,
                   livePen.owe(id: liveID) else { continue }
-            recoveredInk.append(RecoveredInk(page: page, liveID: liveID, began: flight.began))
+            recoveredInk.append(RecoveredInk(page: page, liveID: liveID, began: flight.began, onCapture: flight.onCapture))
         }
         if !recoveredInk.isEmpty { scheduleInkLanding() }
     }
@@ -2503,14 +2634,16 @@ extension PDFOverlayPageController {
         let edits = pendingInkEdits
         let recovered = recoveredInk
         let restore = clearInkPages
+        let captured = capturedInkPages
         pendingInkEdits = []
         recoveredInk = []
         clearInkPages = []
+        capturedInkPages = []
         // Each page landing now is saved as it lands.
         pagesAwaitingPenStrokes = []
         Self.inkWorkers.remove(self)
         let now = livePenClock()
-        let pages = Set(edits.map(\.page)).union(recovered.map(\.page)).union(restore)
+        let pages = Set(edits.map(\.page)).union(recovered.map(\.page)).union(restore).union(captured)
         for page in pages.sorted() {
             let pageView = canvases[page]?.superview as? PageInkView
             // EP103: the page's tiles before the swap, so the live strokes it lands are handed over as it redraws them.
@@ -2621,9 +2754,20 @@ extension PDFOverlayPageController {
             if !recovered.isEmpty { session.update(PKDrawing(strokes: saved + recovered.map(PenFeel.visible)), page: page) }
             return
         }
-        let drawing = canvas.drawing
+        let pageView = canvas.superview as? PageInkView
+        // EP217: the strokes waiting on the capture canvas follow the page canvas's, and all of them land now.
+        let capture = pageView?.capture
+        let captured = capture?.drawing.strokes ?? []
+        let pageDrawing = canvas.drawing
+        let pageStrokes = pageDrawing.strokes
+        let drawing = captured.isEmpty ? pageDrawing : PKDrawing(strokes: pageStrokes + captured)
         let strokes = drawing.strokes
         let putBack = recoveredStrokes(lost, missingFrom: strokes, landing: edits.count)
+        let lostOnCapture = missing(lost.filter(\.onCapture), from: strokes, landing: edits.count).map(\.began)
+        if !lostOnCapture.isEmpty {
+            recoveredFromCapture[page] = (recoveredFromCapture[page] ?? []).suffix(Self.mostRecoveredFromCapture - 1)
+                + lostOnCapture.suffix(Self.mostRecoveredFromCapture)
+        }
         let recovered = putBack + takenBackStrokes(edits.filter(\.dropped), missingFrom: strokes)
         let edits = edits.filter { !$0.dropped }
         let undoManager = inkSelection.undoManagerOverride ?? canvas.undoManager
@@ -2636,25 +2780,33 @@ extension PDFOverlayPageController {
         }
         if !matched { byIndex = [:] }
         var start = byIndex.keys.min() ?? strokes.count
-        guard !byIndex.isEmpty || !recovered.isEmpty else {
+        if !captured.isEmpty { start = min(start, pageStrokes.count) }
+        guard !byIndex.isEmpty || !recovered.isEmpty || !captured.isEmpty else {
             return showClearInk(on: canvas, page: page, strokes: strokes)
         }
         // Undo pops only a closed group, or the one PencilKit's commit opened this turn; never inside another's.
         guard undoManager?.isUndoing != true, undoManager?.isRedoing != true, (undoManager?.groupingLevel ?? 0) <= 1 else {
-            return showClearInk(on: canvas, page: page, strokes: strokes)
+            // EP217: captured strokes still each get a step, but never as part of an undo or redo.
+            let busy = undoManager?.isUndoing == true || undoManager?.isRedoing == true
+            return showClearInk(on: canvas, page: page, strokes: strokes, captured: captured, ownSteps: busy ? nil : undoManager)
         }
+        // EP217: PencilKit's steps for the captured strokes, kept apart from the page's history, are cleared without
+        // being undone, so the capture canvas is never redrawn; each stroke gets a step of EmberPad's own below.
+        if let capture, !captured.isEmpty { dropCaptureSteps(capture) }
         // The strokes' undo steps are replaced one for one. With none to pop (none was registered for them), the
         // edits apply straight to the drawing and register none either. A recovered stroke always has its own step.
-        let mayPop = start < strokes.count && undoManager?.canUndo == true
+        let mayPop = start < pageStrokes.count && undoManager?.canUndo == true
+        let replacesSteps = mayPop || !captured.isEmpty
         var owed: [Int] = []
         // EP146: PencilKit owes a step that changes nothing for each stroke it threw away that goes back on the page
         // now. Those it has made already are among the steps popped or just below them, and are dropped, however many.
+        // EP217: not for a stroke thrown away on the capture canvas, whose steps go with the canvas's own.
         let emptyStepsOwedBefore = emptyInkStepsOwed
-        emptyInkStepsOwed += putBack.count
+        emptyInkStepsOwed += recoveredStrokes(lost.filter { !$0.onCapture }, missingFrom: strokes, landing: edits.count).count
         if let undoManager, mayPop {
-            guard let popped = pop(undoManager, on: canvas, page: page, drawing: drawing, from: strokes, to: start) else {
+            guard let popped = pop(undoManager, on: canvas, page: page, drawing: pageDrawing, from: pageStrokes, to: start) else {
                 emptyInkStepsOwed = emptyStepsOwedBefore
-                return showClearInk(on: canvas, page: page, strokes: strokes)
+                return showClearInk(on: canvas, page: page, strokes: strokes, captured: captured, ownSteps: undoManager)
             }
             start = popped.end
             owed = popped.owed
@@ -2662,11 +2814,11 @@ extension PDFOverlayPageController {
         if let undoManager, mayPop || !recovered.isEmpty { dropEmptySteps(undoManager, on: canvas, page: page) }
         let replay = InkEditReplay.replay(strokes, from: start, edits: byIndex, recovered: recovered)
         let registered = replay.steps.count - recovered.count
-        if let undoManager, mayPop || !recovered.isEmpty {
+        if let undoManager, replacesSteps || !recovered.isEmpty {
             // Several strokes landing in one turn are still one undo step each; grouping by event would merge them.
             let byEvent = undoManager.groupsByEvent
             if replay.steps.count > 1, undoManager.groupingLevel == 0 { undoManager.groupsByEvent = false }
-            for (number, step) in replay.steps.enumerated() where mayPop || number >= registered {
+            for (number, step) in replay.steps.enumerated() where replacesSteps || number >= registered {
                 undoManager.beginUndoGrouping()
                 switch step.change {
                 case .append(let added):
@@ -2686,15 +2838,23 @@ extension PDFOverlayPageController {
         isReplacingStroke = true
         canvas.drawing = after
         isReplacingStroke = false
-        if mayPop, let pageView = canvas.superview as? PageInkView {
-            // EP113: the strokes the pops took off and this set again, but those a live layer still draws.
+        // EP217: the captured strokes as they landed.
+        let capturedDates = captured.map(\.path.creationDate)
+        let fromCapture: (PKStroke) -> Bool = { stroke in
+            capturedDates.contains { abs($0.timeIntervalSince(stroke.path.creationDate)) <= LivePenStrokes.sameCreation }
+        }
+        if mayPop, let pageView {
+            // EP113: the strokes the pops took off and this set again, but those a live layer still draws. EP217: nor
+            // those from the capture canvas, never on the page before, which that canvas shows until the page does.
             let live = edits.compactMap { edit in
                 edit.liveID.flatMap { livePen.stroke(id: $0) } != nil ? edit.stroke.path.creationDate : nil
             }
             pageView.guardLanding(after.strokes.dropFirst(start).filter { stroke in
                 !live.contains { abs($0.timeIntervalSince(stroke.path.creationDate)) <= LivePenStrokes.sameCreation }
+                    && !fromCapture(stroke)
             })
         }
+        if !captured.isEmpty, let pageView { retireCapture(on: pageView, captured: captured, landed: after.strokes.filter(fromCapture)) }
         inkSelection.pageDidChange(page)
         session.update(after, page: page)
         if replay.lassoNewest {
@@ -2800,11 +2960,16 @@ extension PDFOverlayPageController {
     /// page created when it began), so a stroke is never doubled. PencilKit commits a stroke late only among the
     /// newest: those `landing` now, and a few before them.
     private func recoveredStrokes(_ lost: [RecoveredInk], missingFrom strokes: [PKStroke], landing: Int) -> [PKStroke] {
+        missing(lost, from: strokes, landing: landing).compactMap { livePen.landingStroke(id: $0.liveID) }
+    }
+
+    /// Those of the `lost` strokes PencilKit has not committed after all (`recoveredStrokes`).
+    private func missing(_ lost: [RecoveredInk], from strokes: [PKStroke], landing: Int) -> [RecoveredInk] {
         guard !lost.isEmpty else { return [] }
         let created = strokes.suffix(64 + landing).map(\.path.creationDate)
         return lost.filter { item in
             !created.contains { abs($0.timeIntervalSince(item.began)) <= InkFlights.matchTolerance }
-        }.compactMap { livePen.landingStroke(id: $0.liveID) }
+        }
     }
 
     /// Pops PencilKit's undo steps for `strokes[start...]`, newest first. Each must take strokes off the page and
@@ -2955,13 +3120,44 @@ extension PDFOverlayPageController {
     /// it threw away (`emptyInkStepsOwed`).
     static let mostEmptyStepsDropped = 8
 
-    /// Makes PencilKit's clear copies of pen strokes on `page` visible in place, with no undo step.
-    private func showClearInk(on canvas: PKCanvasView, page: Int, strokes: [PKStroke]) {
-        guard let restored = PenFeel.restoringClearInk(in: PKDrawing(strokes: strokes)) else { return }
+    /// Makes PencilKit's clear copies of pen strokes on `page` visible in place, with no undo step. EP217: the
+    /// strokes `captured` on the capture canvas, the last of `strokes`, go on the page canvas with them; with
+    /// `ownSteps`, whose stack PencilKit's steps for them have already left (`dropCaptureSteps`), each with a step of
+    /// its own there.
+    private func showClearInk(on canvas: PKCanvasView, page: Int, strokes: [PKStroke], captured: [PKStroke] = [],
+                              ownSteps undoManager: UndoManager? = nil) {
+        let drawing = PKDrawing(strokes: strokes)
+        guard let restored = PenFeel.restoringClearInk(in: drawing) ?? (captured.isEmpty ? nil : drawing) else { return }
+        if let undoManager {
+            let byEvent = undoManager.groupsByEvent
+            if captured.count > 1, undoManager.groupingLevel == 0 { undoManager.groupsByEvent = false }
+            for stroke in captured {
+                undoManager.beginUndoGrouping()
+                registerInkAppend(on: undoManager, page: page, strokes: [PenFeel.visible(stroke)])
+                undoManager.setActionName(PendingInkEdit.inkActionName)
+                undoManager.endUndoGrouping()
+            }
+            undoManager.groupsByEvent = byEvent
+            if !captured.isEmpty { ownInkStepNames.insert(PendingInkEdit.inkActionName) }
+        }
         isReplacingStroke = true
         canvas.drawing = restored
         isReplacingStroke = false
+        if !captured.isEmpty, let pageView = canvas.superview as? PageInkView {
+            retireCapture(on: pageView, captured: captured, landed: Array(restored.strokes.suffix(captured.count)))
+        }
+        if !captured.isEmpty { inkSelection.pageDidChange(page) }
         session.update(restored, page: page)
+    }
+
+    /// EP217: the `captured` strokes have landed on the page canvas, as `landed`. The capture canvas leaves as the
+    /// page shows those of them it drew itself (a highlight, a shape: PencilKit's copy of a pen stroke is clear), and an
+    /// empty one takes the Pencil.
+    private func retireCapture(on pageView: PageInkView, captured: [PKStroke], landed: [PKStroke]) {
+        let shownDates = captured.filter { !PenFeel.isClearInk($0) && $0.ink.color.cgColor.alpha > 0.01 }.map(\.path.creationDate)
+        pageView.retireCapture(showing: landed.filter { stroke in
+            shownDates.contains { abs($0.timeIntervalSince(stroke.path.creationDate)) <= LivePenStrokes.sameCreation }
+        })
     }
 }
 

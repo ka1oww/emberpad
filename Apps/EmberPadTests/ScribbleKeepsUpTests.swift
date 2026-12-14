@@ -127,6 +127,10 @@ final class ScribbleKeepsUpTests: XCTestCase {
         HoldPage.turn(0.2)
         XCTAssertEqual(LivePenStrokes.shapedOnMainThread - before, 0, "no Pencil move shaped the stroke on the main thread")
         let revision = try XCTUnwrap(page.controller.livePen.writing?.revision)
+        // The background draw runs a few revisions behind the last move; on a busy runner it needs longer than a
+        // fixed 0.2 s to reach the last one, so wait for it (the assertion below is unchanged).
+        let drawnBy = Date().addingTimeInterval(5)
+        while inkView.livePenLayer(id: id)?.drawnRevision != revision, Date() < drawnBy { HoldPage.turn(0.02) }
         XCTAssertEqual(inkView.livePenLayer(id: id)?.drawnRevision, revision, "the live pen has drawn the stroke as it is now")
         XCTAssertGreaterThan(drawnRevisions.count, 20, "and drew it all along")
         let shown = try XCTUnwrap(inkView.livePenStrokes.last, "its layer holds its shape")

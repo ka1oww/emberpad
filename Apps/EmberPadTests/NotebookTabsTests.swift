@@ -320,7 +320,7 @@ final class NotebookTabsTests: XCTestCase {
             return CGPoint(x: origin.x + 14 + 14 * cos(angle), y: origin.y - 18 * sin(angle))
         }
         let space = canvas.pageSpace
-        let recognizers: [UIGestureRecognizer] = [canvas.drawingGestureRecognizer, controller.liveInk]
+        let recognizers: [UIGestureRecognizer] = [canvas.pencilCanvas.drawingGestureRecognizer, controller.liveInk]
             + (PDFOverlayPageController.holdRecognizer(on: canvas).map { [$0] } ?? [])
         let touch = PencilTouchStub(window: canvas.window!, view: canvas, at: space.convert(arc[0], to: nil))
         for recognizer in recognizers { _ = recognizer.delegate?.gestureRecognizer?(recognizer, shouldReceive: touch) }

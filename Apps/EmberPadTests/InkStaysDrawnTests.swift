@@ -38,7 +38,9 @@ final class InkStaysDrawnTests: XCTestCase {
     /// Twenty strokes written without a pause, so they wait to land together; the Pencil comes down again on the very
     /// pass the swap lands and draws a long stroke for 1.3 seconds. On every pass of the run loop, just before Core
     /// Animation commits it, each of the twenty is drawn somewhere: by its own layer, or by the page, once the page
-    /// has reported drawing or has redrawn every tile under it since the swap.
+    /// has reported drawing or has redrawn every tile under it since the swap. Since EP217 a blank page's canvas has no
+    /// tiles until the first landing, so a tile made since the landing counts as drawing a stroke when the page's
+    /// pixels show the stroke's ink at its middle; a tile that was there at the landing counts when its seed changed.
     private func writeALineThenALongStrokeAsItLands(baseStrokes: Int) throws {
         let page = try page(baseStrokes: baseStrokes)
         let inkView = try XCTUnwrap(page.canvas.superview as? PageInkView)
@@ -65,6 +67,9 @@ final class InkStaysDrawnTests: XCTestCase {
         let bounds = Dictionary(uniqueKeysWithValues: line.compactMap { stroke in
             stroke.shaped.map { (stroke.id, $0.renderBounds.insetBy(dx: -1, dy: -1)) }
         })
+        let middles = Dictionary(uniqueKeysWithValues: line.compactMap { stroke in
+            stroke.shaped.map { (stroke.id, $0.path[$0.path.count / 2].location.applying($0.transform)) }
+        })
         let seedsAtLanding = Self.tiles(of: inkView).seeds
         var problems: [String] = []
         var watching = true
@@ -78,7 +83,12 @@ final class InkStaysDrawnTests: XCTestCase {
                     let layer = inkView.livePenLayer(id: id)?.view
                     guard layer == nil || layer?.isHidden == true, !reported else { continue }
                     let under = tiles.filter { $0.frame.intersects(box) }
-                    let redrawn = under.filter { tile in seedsAtLanding[ObjectIdentifier(tile.layer)].map { $0 != tile.seed } ?? false }
+                    let redrawn = under.filter { tile in
+                        guard let seed = seedsAtLanding[ObjectIdentifier(tile.layer)] else {
+                            return middles[id].map { Self.inkAlpha(of: inkView, at: $0) > PageInkView.inkAlphaThreshold } ?? false
+                        }
+                        return seed != tile.seed
+                    }
                     if under.isEmpty || redrawn.count < under.count {
                         problems.append(String(format: "stroke %llu drawn nowhere %.0f ms after landing (%d of %d tiles redrawn)",
                                                id, (CACurrentMediaTime() - landedAt) * 1000, redrawn.count, under.count))
@@ -219,8 +229,8 @@ final class InkStaysDrawnTests: XCTestCase {
         pencil.wobble(to: CGPoint(x: 580, y: 330), steps: 40)
         pencil.lift()
         controller.inkTiming.lastLift = CACurrentMediaTime() + 60
-        Self.wait(until: { page.canvas.drawing.strokes.count == 1 && controller.inkFlights.isEmpty }, timeout: 3)
-        XCTAssertEqual(page.canvas.drawing.strokes.count, 1, "PencilKit committed the stroke")
+        Self.wait(until: { controller.inkDrawing(of: page.canvas).strokes.count == 1 && controller.inkFlights.isEmpty }, timeout: 3)
+        XCTAssertEqual(controller.inkDrawing(of: page.canvas).strokes.count, 1, "PencilKit committed the stroke")
         controller.inkTiming.lastLift = CACurrentMediaTime() + 60
         HoldPage.turn(0.3)
         // Only the handover and the masks are under test: PencilKit's reports and the live pen's expiry would retire
@@ -285,8 +295,8 @@ final class InkStaysDrawnTests: XCTestCase {
         pencil.wobble(to: CGPoint(x: 580, y: 330), steps: 40)
         pencil.lift()
         controller.inkTiming.lastLift = CACurrentMediaTime() + 60
-        Self.wait(until: { page.canvas.drawing.strokes.count == 1 && controller.inkFlights.isEmpty }, timeout: 3)
-        XCTAssertEqual(page.canvas.drawing.strokes.count, 1, "PencilKit committed the stroke")
+        Self.wait(until: { controller.inkDrawing(of: page.canvas).strokes.count == 1 && controller.inkFlights.isEmpty }, timeout: 3)
+        XCTAssertEqual(controller.inkDrawing(of: page.canvas).strokes.count, 1, "PencilKit committed the stroke")
         controller.inkTiming.lastLift = CACurrentMediaTime() + 60
         HoldPage.turn(0.3)
         // The stroke stays handed over, and watched: PencilKit's reports and the live pen's expiry would retire it.
@@ -343,8 +353,8 @@ final class InkStaysDrawnTests: XCTestCase {
         pencil.wobble(to: CGPoint(x: 300, y: 420), steps: 20)
         pencil.lift()
         controller.inkTiming.lastLift = CACurrentMediaTime() + 60
-        Self.wait(until: { page.canvas.drawing.strokes.count == 2 && controller.inkFlights.isEmpty }, timeout: 3)
-        XCTAssertEqual(page.canvas.drawing.strokes.count, 2, "PencilKit committed both strokes")
+        Self.wait(until: { controller.inkDrawing(of: page.canvas).strokes.count == 2 && controller.inkFlights.isEmpty }, timeout: 3)
+        XCTAssertEqual(controller.inkDrawing(of: page.canvas).strokes.count, 2, "PencilKit committed both strokes")
         controller.inkTiming.lastLift = CACurrentMediaTime() + 60
         HoldPage.turn(0.3)
         let newest = try XCTUnwrap(controller.livePen.strokes.last, "the newest stroke is the live pen's")
@@ -627,7 +637,7 @@ final class InkStaysDrawnTests: XCTestCase {
     /// and drawn its clear copies; their swaps are held back, as in a burst of writing, until the test lands them.
     private func writeHeldBack(_ count: Int, on page: HoldPage, from first: Int = 0) throws {
         let controller = page.controller
-        let before = page.canvas.drawing.strokes.count
+        let before = controller.inkDrawing(of: page.canvas).strokes.count
         for i in first..<(first + count) {
             var pencil = page.pencil()
             let x = 80 + CGFloat(i) * 90
@@ -637,8 +647,8 @@ final class InkStaysDrawnTests: XCTestCase {
             controller.inkTiming.lastLift = CACurrentMediaTime() + 60
             HoldPage.turn(0.05)
         }
-        Self.wait(until: { page.canvas.drawing.strokes.count == before + count && controller.inkFlights.isEmpty }, timeout: 3)
-        XCTAssertEqual(page.canvas.drawing.strokes.count, before + count, "PencilKit committed the strokes")
+        Self.wait(until: { controller.inkDrawing(of: page.canvas).strokes.count == before + count && controller.inkFlights.isEmpty }, timeout: 3)
+        XCTAssertEqual(controller.inkDrawing(of: page.canvas).strokes.count, before + count, "PencilKit committed the strokes")
         controller.inkTiming.lastLift = CACurrentMediaTime() + 60
         HoldPage.turn(0.3)
         XCTAssertTrue(controller.hasPendingInk, "their swaps wait")

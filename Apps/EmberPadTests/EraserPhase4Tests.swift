@@ -140,7 +140,7 @@ final class EraserPhase4Tests: XCTestCase {
         controller.beginHighlighterErase(on: canvas, undoManager: undo)
         XCTAssertEqual(Self.ys(canvas.drawing), [200, 300], "the eraser can reach only highlighter strokes")
         XCTAssertTrue(canvas.drawing.strokes.allSatisfy { $0.ink.inkType == .marker })
-        let layer = try XCTUnwrap(canvas.subviews.compactMap { $0 as? PKCanvasView }.first, "pen ink stays on screen above")
+        let layer = try XCTUnwrap(canvas.inkLayers.first, "pen ink stays on screen above")
         XCTAssertEqual(Self.ys(layer.drawing), [100])
         XCTAssertFalse(layer.isUserInteractionEnabled)
         XCTAssertFalse(undo.isUndoRegistrationEnabled, "PencilKit's own step is held off while the eraser is down")
@@ -154,7 +154,7 @@ final class EraserPhase4Tests: XCTestCase {
         await settle()
         XCTAssertEqual(Self.ys(canvas.drawing), [100, 300])
         XCTAssertEqual(Self.ys(session.drawing(on: 0)), [100, 300])
-        XCTAssertTrue(canvas.subviews.compactMap { $0 as? PKCanvasView }.isEmpty, "the set-aside layer is gone")
+        XCTAssertTrue(canvas.inkLayers.isEmpty, "the set-aside layer is gone")
         XCTAssertTrue(undo.isUndoRegistrationEnabled)
         XCTAssertEqual(undo.undoActionName, "Erase")
 
@@ -200,7 +200,7 @@ final class EraserPhase4Tests: XCTestCase {
         canvas.drawing = PKDrawing(strokes: [Self.stroke(.marker, y: 30)])
         controller.canvasViewDrawingDidChange(canvas)
         controller.beginHighlighterErase(on: canvas, undoManager: undo)
-        XCTAssertTrue(canvas.subviews.compactMap { $0 as? PKCanvasView }.isEmpty, "nothing to set aside")
+        XCTAssertTrue(canvas.inkLayers.isEmpty, "nothing to set aside")
         XCTAssertTrue(undo.isUndoRegistrationEnabled)
     }
 
@@ -214,7 +214,7 @@ final class EraserPhase4Tests: XCTestCase {
         controller.beginHighlighterErase(on: canvas, undoManager: nil)
         controller.tools.select(.pen)
         XCTAssertEqual(Self.ys(canvas.drawing), [20, 30])
-        XCTAssertTrue(canvas.subviews.compactMap { $0 as? PKCanvasView }.isEmpty)
+        XCTAssertTrue(canvas.inkLayers.isEmpty)
     }
 
     // MARK: - Clear Page

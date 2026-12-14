@@ -228,11 +228,11 @@ final class MemoryStaysBoundedTests: XCTestCase {
     private static func recognizers(for touch: PencilTouchStub, on canvas: PKCanvasView) -> [UIGestureRecognizer] {
         let appBundle = Bundle(for: PDFOverlayPageController.self)
         var chain: [UIView] = []
-        var view: UIView? = canvas
+        var view: UIView? = canvas.pencilCanvas
         while let current = view { chain.append(current); view = current.superview }
         let pencil = NSNumber(value: UITouch.TouchType.pencil.rawValue)
         var found: [UIGestureRecognizer] = []
-        let drawing = canvas.drawingGestureRecognizer
+        let drawing = canvas.pencilCanvas.drawingGestureRecognizer
         if drawing.isEnabled {
             _ = drawing.delegate?.gestureRecognizer?(drawing, shouldReceive: touch)
             found.append(drawing)

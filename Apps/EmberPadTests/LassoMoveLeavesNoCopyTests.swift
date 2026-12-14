@@ -114,7 +114,7 @@ final class LassoMoveLeavesNoCopyTests: XCTestCase {
     }
 
     private static func liftsWithInk(on canvas: PKCanvasView) -> [PKCanvasView] {
-        canvas.subviews.compactMap { $0 as? PKCanvasView }.filter { !$0.drawing.strokes.isEmpty }
+        canvas.inkLayers.filter { !$0.drawing.strokes.isEmpty }
     }
 
     /// A lift layer is hidden by a mask with no path, so PencilKit still draws it.

@@ -601,7 +601,7 @@ final class WholeStrokeEraseTests: XCTestCase {
         PencilStroke.turn(0.1)
         XCTAssertTrue(canvas.drawing.strokes.isEmpty)
         XCTAssertEqual(tools.current, .highlighter)
-        XCTAssertTrue(canvas.drawingGestureRecognizer.isEnabled, "PencilKit takes the Pencil again")
+        XCTAssertTrue(canvas.takesPencil, "PencilKit takes the Pencil again")
         XCTAssertFalse(controller.wholeStrokeEraserClaim.isEnabled)
     }
 
@@ -611,10 +611,10 @@ final class WholeStrokeEraseTests: XCTestCase {
         let controller = try host(try makeSession(), tools: tools)
         let canvas = try XCTUnwrap(controller.canvases[0])
         tools.select(.eraser)
-        XCTAssertFalse(canvas.drawingGestureRecognizer.isEnabled)
+        XCTAssertFalse(canvas.takesPencil)
         XCTAssertTrue(controller.wholeStrokeEraserClaim.isEnabled)
         tools.setEraserMode(.partial)
-        XCTAssertTrue(canvas.drawingGestureRecognizer.isEnabled)
+        XCTAssertTrue(canvas.takesPencil)
         XCTAssertFalse(controller.wholeStrokeEraserClaim.isEnabled)
         XCTAssertEqual(try XCTUnwrap(canvas.tool as? PKEraserTool).eraserType, .fixedWidthBitmap)
         controller.setReadOnly(true)

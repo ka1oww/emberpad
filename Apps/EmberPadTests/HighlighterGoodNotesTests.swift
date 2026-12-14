@@ -44,7 +44,7 @@ final class HighlighterGoodNotesTests: XCTestCase {
 
             let space = canvas.pageSpace
             var stroke = PencilStroke(window: window, view: canvas,
-                                      recognizers: [canvas.drawingGestureRecognizer, controller.eraserTouch],
+                                      recognizers: [canvas.pencilCanvas.drawingGestureRecognizer, controller.eraserTouch],
                                       asksDelegates: true)
             stroke.down(at: space.convert(CGPoint(x: 306, y: 100), to: nil))
             stroke.move(to: space.convert(CGPoint(x: 306, y: 300), to: nil))
@@ -68,9 +68,9 @@ final class HighlighterGoodNotesTests: XCTestCase {
             // EP113: the set-aside layer leaves as the page's own tiles show the pen ink it held, within the handover's
             // patience; removed at once, that ink vanished until PencilKit redrew the page.
             let leaveBy = Date().addingTimeInterval(PageInkView.handoverPatience + 0.5)
-            while !canvas.subviews.compactMap({ $0 as? PKCanvasView }).allSatisfy({ (canvas.superview as? PageInkView)?.isLivePenLayer($0) == true }),
+            while !canvas.inkLayers.allSatisfy({ (canvas.superview as? PageInkView)?.isLivePenLayer($0) == true }),
                   Date() < leaveBy { PencilStroke.turn(0.02) }
-            XCTAssertTrue(canvas.subviews.compactMap { $0 as? PKCanvasView }.allSatisfy { (canvas.superview as? PageInkView)?.isLivePenLayer($0) == true },
+            XCTAssertTrue(canvas.inkLayers.allSatisfy { (canvas.superview as? PageInkView)?.isLivePenLayer($0) == true },
                           "\(mode): the set-aside layer is gone")
             XCTAssertEqual(canvas.undoManager?.undoActionName, "Erase", "\(mode): one undo step")
             canvas.undoManager?.undo()
@@ -107,7 +107,7 @@ final class HighlighterGoodNotesTests: XCTestCase {
 
         let space = canvas.pageSpace
         var stroke = PencilStroke(window: window, view: canvas,
-                                  recognizers: [canvas.drawingGestureRecognizer, controller.eraserTouch], asksDelegates: true)
+                                  recognizers: [canvas.pencilCanvas.drawingGestureRecognizer, controller.eraserTouch], asksDelegates: true)
         stroke.down(at: space.convert(CGPoint(x: 306, y: 100), to: nil))
         stroke.move(to: space.convert(CGPoint(x: 306, y: 300), to: nil))
         stroke.lift()
@@ -169,7 +169,7 @@ final class HighlighterGoodNotesTests: XCTestCase {
 
         let space = canvas.pageSpace
         var stroke = PencilStroke(window: window, view: canvas,
-                                  recognizers: [canvas.drawingGestureRecognizer, controller.eraserTouch], asksDelegates: true)
+                                  recognizers: [canvas.pencilCanvas.drawingGestureRecognizer, controller.eraserTouch], asksDelegates: true)
         stroke.down(at: space.convert(CGPoint(x: 306, y: 400), to: nil))
         stroke.move(to: space.convert(CGPoint(x: 306, y: 600), to: nil))
         stroke.lift()

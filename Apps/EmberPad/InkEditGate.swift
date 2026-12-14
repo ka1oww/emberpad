@@ -20,6 +20,8 @@ struct InkFlights {
         let began: Date
         /// The live pen's stroke drawn from the same Pencil touch, if the pen drew one.
         var liveID: UInt64?
+        /// Written on the page's capture canvas (EP217), not on the page canvas itself.
+        var onCapture = false
         var ended = false
         /// The touch was cancelled, so PencilKit will most likely never commit it.
         var cancelled = false
@@ -48,8 +50,8 @@ struct InkFlights {
 
     var isEmpty: Bool { flights.isEmpty }
 
-    mutating func began(canvas: ObjectIdentifier, at date: Date, liveID: UInt64? = nil) {
-        flights.append(Flight(canvas: canvas, began: date, liveID: liveID))
+    mutating func began(canvas: ObjectIdentifier, at date: Date, liveID: UInt64? = nil, onCapture: Bool = false) {
+        flights.append(Flight(canvas: canvas, began: date, liveID: liveID, onCapture: onCapture))
     }
 
     /// The live pen began `liveID` for a touch PencilKit had already begun: the newest flight on `canvas` still
@@ -253,6 +255,8 @@ struct RecoveredInk: Equatable {
     let liveID: UInt64
     /// When PencilKit began its stroke: if the page holds a stroke created then after all, nothing is added.
     let began: Date
+    /// PencilKit threw it away on the page's capture canvas (EP217), where the step it owes it goes with the canvas's.
+    var onCapture = false
 }
 
 /// Lands a page's waiting ink edits (EP94). Pure value logic, unit tested without PencilKit.

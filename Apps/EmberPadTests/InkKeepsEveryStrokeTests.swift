@@ -57,6 +57,21 @@ final class InkKeepsEveryStrokeTests: XCTestCase {
         }
     }
 
+    /// EP217: the pen writes on the page's capture canvas, so a burst of strokes written before a pause changes the
+    /// page canvas's drawing once, at the pause, and PencilKit redraws the whole page once for all of them (before,
+    /// two or three times for each). Every stroke is still kept, visible, as its own undo step.
+    func testABurstOfStrokesChangesThePageDrawingOnceAtThePause() throws {
+        let page = try writingPage(baseStrokes: 150)
+        let pageView = try XCTUnwrap(page.canvas.superview as? PageInkView)
+        let before = pageView.pageDrawingChanges
+        page.write(count: 5, gaps: [0.05])
+        XCTAssertEqual(pageView.pageDrawingChanges, before, "nothing changes the page drawing while the pen writes")
+        page.settle()
+        XCTAssertEqual(pageView.pageDrawingChanges, before + 1, "the burst lands on the page in one change")
+        XCTAssertEqual(pageView.capture?.drawing.strokes.count, 0, "an empty capture canvas takes the next stroke")
+        page.assertEveryStrokeKept(5, "a burst of 5")
+    }
+
     /// Writing that never pauses long enough for the pen's swaps: they still land once `InkLandingTiming.mostWaiting`
     /// wait, at the first safe frame, so the block that lands them stays short (each waiting stroke costs an undo of
     /// PencilKit's own step). Safe means PencilKit holds no stroke and the Pencil is up: on a loaded runner PencilKit
@@ -77,15 +92,17 @@ final class InkKeepsEveryStrokeTests: XCTestCase {
         page.assertEveryStrokeKept(80, "80 strokes with no pause")
     }
 
-    /// A stroke PencilKit throws away however it happens (here the drawing is set while it is being written) is put
-    /// back from the live pen's copy, in the pen's ink and as its own undo step, and never doubled.
+    /// A stroke PencilKit throws away however it happens (here the drawing it is written on is set while it is being
+    /// written: since EP217 the capture canvas's) is put back from the live pen's copy, in the pen's ink and as its
+    /// own undo step, and never doubled.
     func testAStrokePencilKitThrowsAwayIsPutBackFromTheLivePen() throws {
         let page = try writingPage(baseStrokes: 0)
         page.write(count: 2, gaps: [0.05])
         page.settle()
         XCTAssertEqual(page.written, 2)
         page.stroke(3) { step in
-            if step == 5 { page.canvas.drawing = PKDrawing(strokes: page.canvas.drawing.strokes) }
+            let input = page.canvas.pencilCanvas
+            if step == 5 { input.drawing = PKDrawing(strokes: input.drawing.strokes) }
         }
         WritingPage.turn(1)
         XCTAssertEqual(page.canvas.drawing.strokes.count, 2, "PencilKit threw the stroke away")
@@ -855,7 +872,7 @@ private final class WritingPage {
         }
         let space = canvas.pageSpace
         let window = canvas.window!
-        let recognizers = [canvas.drawingGestureRecognizer, controller.liveInk, hold]
+        let recognizers = [canvas.pencilCanvas.drawingGestureRecognizer, controller.liveInk, hold]
         let touch = PencilTouchStub(window: window, view: canvas, at: space.convert(arc[0], to: nil))
         for recognizer in recognizers { _ = recognizer.delegate?.gestureRecognizer?(recognizer, shouldReceive: touch) }
         recognizers.forEach { $0.touchesBegan([touch], with: PencilEventStub(touch)) }

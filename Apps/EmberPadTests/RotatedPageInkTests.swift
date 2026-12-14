@@ -231,7 +231,7 @@ final class RotatedPageInkTests: XCTestCase {
         PageHitTestPDFView.touchesWillBeDelivered(PencilEventStub(touch))
         let target = try XCTUnwrap(controller.canvases[0])
         let hold = try XCTUnwrap(PDFOverlayPageController.holdRecognizer(on: target))
-        let recognizers = [target.drawingGestureRecognizer, controller.liveInk, hold]
+        let recognizers = [target.pencilCanvas.drawingGestureRecognizer, controller.liveInk, hold]
         for recognizer in recognizers { _ = recognizer.delegate?.gestureRecognizer?(recognizer, shouldReceive: touch) }
         recognizers.forEach { $0.touchesBegan([touch], with: PencilEventStub(touch)) }
         for point in points.dropFirst() {

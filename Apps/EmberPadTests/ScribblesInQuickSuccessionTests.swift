@@ -120,11 +120,11 @@ final class ScribblesInQuickSuccessionTests: XCTestCase {
             holdThePauseOpen()
         }
         let committed = Date().addingTimeInterval(3)
-        while page.canvas.drawing.strokes.count < letters.count, Date() < committed {
+        while page.controller.inkStrokes(of: page.canvas).count < letters.count, Date() < committed {
             holdThePauseOpen()
             HoldPage.turn(0.01)
         }
-        XCTAssertEqual(page.canvas.drawing.strokes.count, letters.count, "PencilKit committed every letter")
+        XCTAssertEqual(page.controller.inkStrokes(of: page.canvas).count, letters.count, "PencilKit committed every letter (on the capture canvas while the pause is held open)")
         XCTAssertTrue(page.controller.hasPendingInk, "the letters' swaps are still waiting")
         for id in letters {
             let layer = try XCTUnwrap(inkView.livePenLayer(id: id), "letter \(id) is drawn by its live layer")

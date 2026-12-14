@@ -40,17 +40,17 @@ final class FingerScrollFocusTests: XCTestCase {
         // As UIKit does: hit-test the new touch (whose kind it does not yet say), then hand the event to the window.
         _ = controller.pdfView.hitTest(point, with: DirectTouchEventStub(finger))
         XCTAssertTrue(current.isFirstResponder, "hit testing a touch does not move the focus")
-        XCTAssertTrue(target.drawingGestureRecognizer.isEnabled, "in case it is the Pencil, the page under it is ready")
+        XCTAssertTrue(target.takesPencil, "in case it is the Pencil, the page under it is ready")
         PageHitTestPDFView.touchesWillBeDelivered(DirectTouchEventStub(finger))
         await settle()
         XCTAssertTrue(current.isFirstResponder, "a finger starting a scroll does not take the focus")
         XCTAssertFalse(target.isFirstResponder)
         XCTAssertEqual(focused(controller), [focusedPage])
-        XCTAssertFalse(target.drawingGestureRecognizer.isEnabled, "nor does it leave the page it landed on ready")
+        XCTAssertFalse(target.takesPencil, "nor does it leave the page it landed on ready")
 
         let pencil = PencilTouchStub(window: window, view: controller.pdfView, at: controller.pdfView.convert(point, to: nil))
         _ = controller.pdfView.hitTest(point, with: PencilEventStub(pencil))
-        XCTAssertTrue(target.drawingGestureRecognizer.isEnabled)
+        XCTAssertTrue(target.takesPencil)
         PageHitTestPDFView.touchesWillBeDelivered(PencilEventStub(pencil))
         XCTAssertTrue(target.isFirstResponder, "the Pencil's first stroke on another page finds it focused")
         XCTAssertEqual(focused(controller), [other])
@@ -162,7 +162,7 @@ final class FingerScrollFocusTests: XCTestCase {
         await settle()
         let canvas = try XCTUnwrap(controller.canvases[2])
         XCTAssertTrue(canvas.isFirstResponder)
-        XCTAssertTrue(canvas.drawingGestureRecognizer.isEnabled)
+        XCTAssertTrue(canvas.takesPencil)
     }
 
     // MARK: Helpers
@@ -175,7 +175,7 @@ final class FingerScrollFocusTests: XCTestCase {
 
     /// The pages whose canvas takes the Pencil: the focused one, and any readied for a touch.
     private func focused(_ controller: PDFOverlayPageController) -> [Int] {
-        controller.canvases.filter { $0.value.drawingGestureRecognizer.isEnabled }.map(\.key).sorted()
+        controller.canvases.filter { $0.value.takesPencil }.map(\.key).sorted()
     }
 
     /// The pages whose middle is on the screen.

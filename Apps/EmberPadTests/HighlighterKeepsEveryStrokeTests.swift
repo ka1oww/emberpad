@@ -67,7 +67,7 @@ final class HighlighterKeepsEveryStrokeTests: XCTestCase {
     private func highlight(on canvas: PKCanvasView, controller: PDFOverlayPageController, hold: UIGestureRecognizer,
                            y: CGFloat) {
         let space = canvas.pageSpace
-        let recognizers = [canvas.drawingGestureRecognizer, controller.liveInk, hold]
+        let recognizers = [canvas.pencilCanvas.drawingGestureRecognizer, controller.liveInk, hold]
         let points = (0...85).map { CGPoint(x: 60 + CGFloat($0) * 2.8, y: y + CGFloat($0) * 0.04) }
         let touch = PencilTouchStub(window: canvas.window!, view: canvas, at: space.convert(points[0], to: nil))
         for recognizer in recognizers { _ = recognizer.delegate?.gestureRecognizer?(recognizer, shouldReceive: touch) }
