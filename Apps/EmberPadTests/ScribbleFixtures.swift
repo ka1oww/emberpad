@@ -391,3 +391,217 @@ extension ScribbleFixtures {
         ]
     }
 }
+
+// MARK: - Graphs (EP224)
+
+extension ScribbleFixtures {
+    /// Page points per centimetre on an A4 page: page ink space is PDF points, 595 across 21 cm.
+    static let cm: CGFloat = 595.0 / 21.0
+
+    /// The curves a teacher draws over hand-drawn axes, which must stay as ink.
+    enum Wave: String, CaseIterable {
+        case sine, cosine, damped, zigzag, sawtooth
+    }
+
+    /// The corners of `wave`, `width` wide and `amplitude` high either side of `y0`, with `periods` periods from `x0`:
+    /// 24 corners a period for the smooth curves, the triangle's corners for a zigzag, a rise and a drop for a sawtooth.
+    static func corners(of wave: Wave, x0: CGFloat, y0: CGFloat, width: CGFloat, amplitude: CGFloat, periods: CGFloat) -> [CGPoint] {
+        switch wave {
+        case .sine, .cosine, .damped:
+            let n = Int(periods * 24)
+            return (0...n).map { i in
+                let t = CGFloat(i) / CGFloat(n)
+                let phase = 2 * .pi * periods * t
+                let y: CGFloat
+                switch wave {
+                case .sine: y = sin(phase)
+                case .cosine: y = cos(phase)
+                default: y = exp(-2.2 * t) * sin(phase)
+                }
+                return CGPoint(x: x0 + width * t, y: y0 - amplitude * y)
+            }
+        case .zigzag:
+            let n = Int(periods * 4)
+            return (0...n).map { i in
+                let t = CGFloat(i) / CGFloat(n)
+                let y: CGFloat = [0, 1, 0, -1][i % 4]
+                return CGPoint(x: x0 + width * t, y: y0 - amplitude * y)
+            }
+        case .sawtooth:
+            var corners = [CGPoint(x: x0, y: y0 + amplitude)]
+            let count = Int(periods)
+            for k in 1...count {
+                let x = x0 + width * CGFloat(k) / CGFloat(count)
+                corners.append(CGPoint(x: x, y: y0 - amplitude))
+                if k < count { corners.append(CGPoint(x: x + 0.5, y: y0 + amplitude)) }
+            }
+            return corners
+        }
+    }
+
+    /// A straight ruled stroke from `a` to `b`.
+    static func line(_ a: CGPoint, _ b: CGPoint) -> [CGPoint] { resample(dense([a, b]), spacing: 2) }
+
+    /// Hand-drawn axes for a graph `width` wide and `amplitude` high either side of the x-axis at `y0`: the x-axis from
+    /// half a centimetre before the curve to a centimetre past it, the y-axis through `x0`. With `ticks`, a tick at
+    /// every quarter period with a small label under every other one, ticks and labels at plus and minus the
+    /// amplitude, and an x at the end of the axis. With `curve`, a curve already drawn over them.
+    static func axes(x0: CGFloat, y0: CGFloat, width: CGFloat, amplitude: CGFloat, periods: CGFloat, ticks: Bool,
+                     curve: [CGPoint]? = nil) -> [[CGPoint]] {
+        var page = [line(CGPoint(x: x0 - 0.5 * cm, y: y0), CGPoint(x: x0 + width + 1 * cm, y: y0)),
+                    line(CGPoint(x: x0, y: y0 + amplitude + 0.8 * cm), CGPoint(x: x0, y: y0 - amplitude - 1 * cm))]
+        if ticks {
+            let quarters = Int(periods * 4)
+            for q in 1...quarters {
+                let x = x0 + width * CGFloat(q) / CGFloat(quarters)
+                page.append(line(CGPoint(x: x, y: y0 - 4), CGPoint(x: x, y: y0 + 4)))
+                // "π", "2π" and so on: a letter at half size stands in.
+                if q % 2 == 0 { page += handwriting("a", at: CGPoint(x: x - 4, y: y0 + 8), scale: 0.5) }
+            }
+            for y in [y0 - amplitude, y0 + amplitude] {
+                page.append(line(CGPoint(x: x0 - 4, y: y), CGPoint(x: x0 + 4, y: y)))
+                page += handwriting("a", at: CGPoint(x: x0 - 16, y: y - 5), scale: 0.5)
+            }
+            page += handwriting("x", at: CGPoint(x: x0 + width + 1.2 * cm, y: y0 - 5), scale: 0.6)
+        }
+        if let curve { page.append(curve) }
+        return page
+    }
+
+    /// Where a graph's ink is drawn.
+    enum GraphPaper: String, CaseIterable {
+        case blank = "blank paper"
+        case axes
+        case labelled = "axes, ticks and labels"
+        case curve = "axes and a curve already drawn"
+    }
+
+    /// `wave` drawn over `paper` 8 to 20 cm wide, plus or minus 1 to 4 cm high, over 2 to 4 periods, slowly and fast:
+    /// 96 graphs, each of which erases nothing.
+    static func graphs(_ wave: Wave, over paper: GraphPaper) -> [Case] {
+        let x0: CGFloat = 50, y0: CGFloat = 420
+        let waveIndex = UInt64(Wave.allCases.firstIndex(of: wave)!)
+        var cases: [Case] = []
+        var n: UInt64 = 0
+        for widthCm in [CGFloat(8), 12, 16, 20] {
+            for amplitudeCm in [CGFloat(1), 2, 3, 4] {
+                for periods in [CGFloat(2), 3, 4] {
+                    let width = widthCm * cm, amplitude = amplitudeCm * cm
+                    let drawn = corners(of: wave, x0: x0, y0: y0, width: width, amplitude: amplitude, periods: periods)
+                    let other: Wave = wave == .sine ? .cosine : .sine
+                    let old = resample(dense(corners(of: other, x0: x0, y0: y0, width: width, amplitude: amplitude, periods: periods)), spacing: 2)
+                    let page: [[CGPoint]]
+                    switch paper {
+                    case .blank: page = []
+                    case .axes: page = axes(x0: x0, y0: y0, width: width, amplitude: amplitude, periods: periods, ticks: false)
+                    case .labelled: page = axes(x0: x0, y0: y0, width: width, amplitude: amplitude, periods: periods, ticks: true)
+                    case .curve: page = axes(x0: x0, y0: y0, width: width, amplitude: amplitude, periods: periods, ticks: true, curve: old)
+                    }
+                    for speed in [CGFloat(500), 1200] {
+                        let seed = 2 + waveIndex * 96 + n
+                        n += 1
+                        cases.append(Case(name: "\(wave.rawValue) \(Int(widthCm)) cm by ±\(Int(amplitudeCm)) cm, \(Int(periods)) periods, \(Int(speed)) pt/s, over \(paper.rawValue)",
+                                          page: page, stroke: pencil(drawn, speed: speed, rounding: 3, tremor: 0.4, seed: seed), erases: []))
+                    }
+                }
+            }
+        }
+        return cases
+    }
+
+    /// Scribbles over a letter or a short word written on a drawn line: the line along its foot, through its middle,
+    /// along its top or just below it, or upright through it. The scribble crosses the line, but the line is not what
+    /// it scribbles over. Each erases the letters (index 1 on), as before EP224, and the line (index 0) is left or goes
+    /// with them as it did then.
+    static var scribblesOverLettersOnALine: [Case] {
+        var cases: [Case] = []
+        var seed: UInt64 = 5000
+        for word in ["x", "z", "a", "s", "t", "on", "sin", "tan", "dog", "m"] {
+            for scale in [CGFloat(0.7), 1, 1.4, 1.9] {
+                for (place, dy) in [("along its foot", CGFloat(20)), ("through its middle", 10), ("just below it", 24), ("along its top", 0)] {
+                    for upright in [false, true] where !upright || place == "along its foot" {
+                        let written = handwriting(word, at: CGPoint(x: 200, y: 300), scale: scale)
+                        let wordBox = box(written)
+                        let line = upright
+                            ? pencil([CGPoint(x: wordBox.midX, y: 200), CGPoint(x: wordBox.midX, y: 420)], speed: 600, rounding: 0, tremor: 0.3, seed: seed)
+                            : pencil([CGPoint(x: 100, y: 300 + dy * scale), CGPoint(x: 420, y: 300 + dy * scale)], speed: 600, rounding: 0, tremor: 0.3, seed: seed)
+                        let x0 = wordBox.minX - 3 * scale, x1 = wordBox.maxX + 3 * scale
+                        let top = wordBox.minY - 3 * scale, bottom = wordBox.maxY + 3 * scale
+                        seed += 13
+                        var random = SplitMix(seed: seed)
+                        let shapes: [(String, [CGPoint])] = [
+                            ("zigzag", zigzag(from: x0, to: x1, top: top, bottom: bottom, peaks: 2 + Int(random.unit() * 5),
+                                              lean: random.unit() * 6 * scale, uneven: random.unit() * 3 * scale)),
+                            ("scrub", scrub(from: x0, to: x1, y: top + 2 * scale, passes: 3 + Int(random.unit() * 4),
+                                            drop: (bottom - top - 4 * scale) / 5, uneven: random.unit() * 4 * scale)),
+                            ("loops", loops(from: x0 + 2 * scale, to: x1 - 2 * scale, y: (top + bottom) / 2, radius: (bottom - top) / 2,
+                                            count: 3 + Int(random.unit() * 3))),
+                            ("messy scrub", messy(over: CGRect(x: x0, y: top, width: x1 - x0, height: bottom - top), passes: 4 + Int(random.unit() * 4), seed: seed)),
+                        ]
+                        for (shape, corners) in shapes {
+                            for speed in [CGFloat(400), 1100] {
+                                cases.append(Case(name: "\(shape) over \"\(word)\" at \(scale)x with a line \(upright ? "upright through it" : place), \(Int(speed)) pt/s",
+                                                  page: [line] + written,
+                                                  stroke: pencil(corners, speed: speed * scale, rounding: Int(2 * scale + 1), tremor: 0.5, seed: seed + UInt64(speed)),
+                                                  erases: Array(1...written.count)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return cases
+    }
+
+    /// Scribbles over a word with long ink beside it: a ruled line under it, an upright line beside it as an axis is,
+    /// or lines of writing above and below. Each erases the word, whatever happens to the long line.
+    static var scribblesBesideLongInk: [Case] {
+        var cases: [Case] = []
+        var seed: UInt64 = 909000
+        for word in ["dome", "sum", "gilt", "z", "on", "wet"] {
+            for scale in [CGFloat(0.75), 1.0, 1.4, 1.9] {
+                for layout in ["alone", "a line below", "a line beside", "two lines"] {
+                    for joined in [false, true] {
+                        let y: CGFloat = 400
+                        let written = handwriting(word, at: CGPoint(x: 230, y: y), scale: scale, joined: joined)
+                        let wordBox = box(written)
+                        var other: [[CGPoint]] = []
+                        switch layout {
+                        case "a line below":
+                            other = [pencil([CGPoint(x: wordBox.minX - 60, y: wordBox.maxY + 9 * scale), CGPoint(x: wordBox.maxX + 60, y: wordBox.maxY + 9 * scale)],
+                                            speed: 600, rounding: 0, tremor: 0.3, seed: seed)]
+                        case "a line beside":
+                            other = [pencil([CGPoint(x: wordBox.maxX + 14 * scale, y: wordBox.minY - 50), CGPoint(x: wordBox.maxX + 14 * scale, y: wordBox.maxY + 50)],
+                                            speed: 600, rounding: 0, tremor: 0.3, seed: seed)]
+                        case "two lines":
+                            other = handwriting("nose", at: CGPoint(x: 230, y: y - 34 * scale), scale: scale, joined: joined)
+                                + handwriting("time", at: CGPoint(x: 230, y: y + 34 * scale), scale: scale, joined: joined)
+                        default: break
+                        }
+                        let x0 = wordBox.minX - 3 * scale, x1 = wordBox.maxX + 3 * scale
+                        let top = wordBox.minY - 3 * scale, bottom = wordBox.maxY + 3 * scale, mid = (top + bottom) / 2
+                        seed += 17
+                        var random = SplitMix(seed: seed)
+                        let shapes: [(String, [CGPoint])] = [
+                            ("zigzag", zigzag(from: x0, to: x1, top: top, bottom: bottom, peaks: 2 + Int(random.unit() * 6),
+                                              lean: random.unit() * 10 * scale, uneven: random.unit() * 4 * scale)),
+                            ("loops", loops(from: x0 + 3 * scale, to: x1 - 3 * scale, y: mid, radius: (bottom - top) / 2, count: 3 + Int(random.unit() * 3))),
+                            ("scrub", scrub(from: x0, to: x1, y: mid - 5 * scale, passes: 3 + Int(random.unit() * 4), drop: (2 + random.unit() * 2) * scale,
+                                            uneven: random.unit() * 5 * scale)),
+                            ("messy scrub", messy(over: CGRect(x: x0, y: top, width: x1 - x0, height: bottom - top), passes: 4 + Int(random.unit() * 4), seed: seed)),
+                        ]
+                        for (shape, corners) in shapes {
+                            for speed in [CGFloat(400), 1100] {
+                                cases.append(Case(name: "\(shape) over \(joined ? "joined" : "print") \"\(word)\" with \(layout) at \(scale)x, \(Int(speed)) pt/s",
+                                                  page: written + other,
+                                                  stroke: pencil(corners, speed: speed * scale, rounding: Int(2 * scale + 1), tremor: 0.5, seed: seed + UInt64(speed)),
+                                                  erases: Array(written.indices)))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return cases
+    }
+}

@@ -69,9 +69,14 @@ final class ScribbleInk: @unchecked Sendable {
 
     /// The strokes (by index) a scribble through `scribble` erases: `ScribbleErase.erasedIndices(scribble:near:)`.
     func erased(by scribble: [CGPoint]) -> [Int] {
+        judged(scribble).erased
+    }
+
+    /// What a stroke through `scribble` does to these strokes: `ScribbleErase.judge(scribble:near:)`.
+    func judged(_ scribble: [CGPoint]) -> ScribbleErase.Verdict {
         if Thread.isMainThread { lock.withLock { mainThreadJudgements += 1 } }
         let boxes = paddedBoxes()
-        return ScribbleErase.erasedIndices(scribble: scribble) { reach in
+        return ScribbleErase.judge(scribble: scribble) { reach in
             boxes.indices.compactMap { index in
                 boxes[index].intersects(reach) ? ScribbleErase.Ink(index: index, points: points(at: index)) : nil
             }
@@ -109,11 +114,14 @@ final class ScribblePreview {
     struct Judgement {
         let erased: [Int]
         let points: Int
+        /// The stroke would have erased ink but was taken for a drawing across long ink, a graph over its axes (EP224).
+        var drawing = false
     }
 
     static func judge(_ samples: [CGPoint], ink: ScribbleInk) -> Judgement {
         let points = ScribbleErase.resampled(samples)
-        return Judgement(erased: ink.erased(by: points), points: points.count)
+        let verdict = ink.judged(points)
+        return Judgement(erased: verdict.erased, points: points.count, drawing: verdict.drawing)
     }
 
     /// Judges the samples so far against `ink`. Returns whether the erased set changed.
@@ -127,10 +135,19 @@ final class ScribblePreview {
     /// whether the erased set changed.
     @discardableResult
     func apply(_ judgement: Judgement, ink: ScribbleInk) -> Bool {
+        apply(judgement, ink: ink, atLift: false)
+    }
+
+    /// At the lift, a whole stroke taken for a drawing across long ink (a graph over its axes, EP224) keeps nothing it
+    /// outlined part way: the graph stays as drawn, whatever a part of it looked like on the way.
+    @discardableResult
+    private func apply(_ judgement: Judgement, ink: ScribbleInk, atLift: Bool) -> Bool {
         guard !isFinished else { return false }
         var next = judgement.erased
         if !next.isEmpty {
             erasingSince = judgement.points
+        } else if atLift && judgement.drawing {
+            next = []
         } else if !erased.isEmpty, ink === self.ink, let since = erasingSince,
                   CGFloat(judgement.points - since) * ScribbleErase.sampleSpacing <= Self.holdTravel {
             // Judged on the same page as the strokes it outlines, so the set still names the same strokes.
@@ -154,7 +171,7 @@ final class ScribblePreview {
     /// Judges the whole stroke against `ink` one last time and fixes the result.
     @discardableResult
     func finish(ink: ScribbleInk) -> [Int] {
-        update(ink: ink)
+        if !isFinished { apply(Self.judge(samples, ink: ink), ink: ink, atLift: true) }
         isFinished = true
         return erased
     }

@@ -22,8 +22,13 @@ import Foundation
 ///   drawn. Handwriting goes over ink only at a touch (a joined letter, a t's bar, a descender from the line above),
 ///   which is too little, or too near the end of the other stroke, to erase it.
 ///
+/// A graph drawn over its own axes is not a scribble (EP224): a sine, cosine or zigzag drawn across an x-axis turns
+/// back at every peak and crosses the axis with every half period, so it has the shape and goes through ink, and it
+/// erased the axes, ticks, labels and any curve already drawn. When a scribble would erase long ink (an axis, a long
+/// bar), it must scribble over that ink, not just cross it (`drawsAcrossLongInk`).
+///
 /// Pure geometry in page ink space, unit-tested without touches or views. The live preview (`ScribblePreview`) and
-/// the erase on lift both read `erasedIndices(scribble:near:)`, so what the preview outlines is what is erased.
+/// the erase on lift both read `judge(scribble:near:)`, so what the preview outlines is what is erased.
 enum ScribbleErase {
     /// Distance between the points sampled along a stroke, in points.
     static let sampleSpacing: CGFloat = 2
@@ -86,8 +91,21 @@ enum ScribbleErase {
     /// The strokes (by index) the scribble through `scribble` erases from `strokes`, or none when it is no scribble
     /// or goes through no ink.
     static func erasedIndices(scribble: [CGPoint], in strokes: [[CGPoint]]) -> [Int] {
+        judge(scribble: scribble, in: strokes).erased
+    }
+
+    /// What a stroke through `scribble` does to `strokes`: the strokes it erases, and whether it would have erased
+    /// some but was taken for a drawing across long ink instead (EP224).
+    struct Verdict: Equatable {
+        let erased: [Int]
+        let drawing: Bool
+
+        static let nothing = Verdict(erased: [], drawing: false)
+    }
+
+    static func judge(scribble: [CGPoint], in strokes: [[CGPoint]]) -> Verdict {
         let boxes = strokes.map { bounds(of: $0) }
-        return erasedIndices(scribble: scribble) { reach in
+        return judge(scribble: scribble) { reach in
             strokes.indices.compactMap { index in
                 guard let box = boxes[index], padded(box).intersects(reach) else { return nil }
                 return Ink(index: index, points: strokes[index])
@@ -98,12 +116,16 @@ enum ScribbleErase {
     /// The same test with the page's strokes supplied on demand: `near` returns the strokes whose ink may reach into
     /// the rectangle it is given (the scribble's reach), so a page full of ink is never read in full.
     static func erasedIndices(scribble: [CGPoint], near: (CGRect) -> [Ink]) -> [Int] {
-        guard let passes = passes(of: scribble), let scribbleBox = bounds(of: scribble) else { return [] }
+        judge(scribble: scribble, near: near).erased
+    }
+
+    static func judge(scribble: [CGPoint], near: (CGRect) -> [Ink]) -> Verdict {
+        guard let passes = passes(of: scribble), let scribbleBox = bounds(of: scribble) else { return .nothing }
         let longest = max(scribbleBox.width, scribbleBox.height)
         let pad = max(margin, reachPadding * longest)
         let reach = scribbleBox.insetBy(dx: -pad, dy: -pad)
         let candidates = near(reach)
-        guard !candidates.isEmpty else { return [] }
+        guard !candidates.isEmpty else { return .nothing }
         // Every pass and every scribbled area lies in this box: a stroke outside it is neither crossed nor covered.
         let inner = padded(scribbleBox)
         let areas = zip(passes, passes.dropFirst()).map { convexHull($0 + $1) }
@@ -142,15 +164,157 @@ enum ScribbleErase {
         }
         // Through ink at least three times, or twice through two strokes: a letter written over a short stroke (a t's
         // bar) goes through it with its down and up stroke.
-        guard crossingsThroughInk.count >= crossingPasses || crossingsThroughInk.count >= 2 && through.count >= 2 else { return [] }
+        guard crossingsThroughInk.count >= crossingPasses || crossingsThroughInk.count >= 2 && through.count >= 2 else { return .nothing }
         for ink in rest where max(ink.box.width, ink.box.height) <= attachedSize * longest {
             if through.contains(where: { crosses(ink.points, ink.box, $0.points, $0.box) }) { erased.append(ink.index) }
         }
         let erasedSet = Set(erased)
-        let erasedPoints = candidates.filter { erasedSet.contains($0.index) }.flatMap(\.points)
-        guard let inkBox = bounds(of: erasedPoints) else { return [] }
+        let erasedInk = candidates.filter { erasedSet.contains($0.index) }.map(\.points)
+        guard let inkBox = bounds(of: erasedInk.flatMap { $0 }) else { return .nothing }
         let span = max(inkBox.width / max(scribbleBox.width, 1), inkBox.height / max(scribbleBox.height, 1))
-        return span >= minimumCoverSpan ? erased.sorted() : []
+        guard span >= minimumCoverSpan else { return .nothing }
+        // Only long ink it would erase counts. A scrub over a letter written on a drawn line crosses the line too, and
+        // the letter, a few straight strokes, is met once by each pass, as an axis is by a sine. Nor does long ink
+        // that is itself a scribble's shape: an earlier scribble left on the page, scribbled over again with the
+        // writing around it, as in the captain's recording (EP108).
+        func isLongInk(_ points: [CGPoint]) -> Bool {
+            guard let box = bounds(of: points), max(box.width, box.height) >= max(longest, longInk) else { return false }
+            return ScribbleErase.passes(of: resampled(points)) == nil
+        }
+        if erasedInk.contains(where: isLongInk),
+           drawsAcrossLongInk(scribble, passes: passes, ink: erasedInk) {
+            return Verdict(erased: [], drawing: true)
+        }
+        return Verdict(erased: erased.sorted(), drawing: false)
+    }
+
+    // MARK: - Drawing across long ink (EP224)
+
+    /// Ink at least this long (its box's longer side, in points: 2.5 cm on an A4 page), and at least as long as the
+    /// scribble, and not itself a scribble's shape, is long ink: an axis, a long bar, an arc. A scribble that would
+    /// erase it must scribble over it. A sine already drawn has a scribble's shape, but it is drawn over an axis.
+    static let longInk: CGFloat = 71
+    /// Over long ink, the scribble's crossings with the ink it erases spread over at least this much of its swing
+    /// (from the tenth to the ninetieth percentile, along the axis it swings on) ...
+    static let crossingSpread: CGFloat = 0.35
+    /// ... or at least this fraction of its points lie over that ink: within `overInkReach` of its swing (at least
+    /// `minimumThroughReach`) of a point of it.
+    static let overInk: CGFloat = 0.55
+    static let overInkReach: CGFloat = 0.15
+    /// And at least this fraction of the passes that cross the ink meet one stroke twice, at least `meetsTwiceGap` of
+    /// the swing (at least `minimumThroughReach`) apart along it.
+    static let meetsTwice: CGFloat = 0.1
+    static let meetsTwiceGap: CGFloat = 0.1
+
+    /// Whether `scribble`, whose `passes` go through `ink`, only crosses the ink as a drawing does rather than
+    /// scribbling over it. A sine drawn across an x-axis crosses it once a pass, each time at the middle of its swing,
+    /// and never meets one stroke twice in a pass. A scribble over writing meets the letters at many heights, and its
+    /// passes go through a letter, or along a joined word, more than once.
+    static func drawsAcrossLongInk(_ scribble: [CGPoint], passes: [[CGPoint]], ink: [[CGPoint]]) -> Bool {
+        guard crossingBand(scribble, passes: passes, ink: ink) >= crossingSpread
+                || overInkFraction(scribble, passes: passes, ink: ink) >= overInk else { return true }
+        let meeting = passesMeetingAStrokeTwice(scribble, passes: passes, ink: ink)
+        return CGFloat(meeting.twice) < meetsTwice * CGFloat(max(meeting.crossing, 1))
+    }
+
+    /// The direction the passes run in, the first pass's way.
+    private static func passDirection(_ passes: [[CGPoint]]) -> CGVector {
+        var sx: CGFloat = 0, sy: CGFloat = 0
+        var first: CGVector?
+        for pass in passes {
+            var v = CGVector(dx: pass[pass.count - 1].x - pass[0].x, dy: pass[pass.count - 1].y - pass[0].y)
+            if let first, v.dx * first.dx + v.dy * first.dy < 0 { v = CGVector(dx: -v.dx, dy: -v.dy) }
+            if first == nil { first = v }
+            sx += v.dx; sy += v.dy
+        }
+        let length = max(hypot(sx, sy), 0.0001)
+        return CGVector(dx: sx / length, dy: sy / length)
+    }
+
+    /// Of the scribble's two principal axes, the one nearer the way its passes run: the axis it swings on.
+    private static func swingAxis(_ scribble: [CGPoint], passes: [[CGPoint]]) -> CGVector {
+        let direction = passDirection(passes)
+        guard let (a, b) = principalAxes(of: scribble) else { return direction }
+        return abs(a.dx * direction.dx + a.dy * direction.dy) >= abs(b.dx * direction.dx + b.dy * direction.dy) ? a : b
+    }
+
+    /// How far the crossings of the passes with `ink` spread along the swing, as a fraction of the scribble's extent.
+    private static func crossingBand(_ scribble: [CGPoint], passes: [[CGPoint]], ink: [[CGPoint]]) -> CGFloat {
+        let axis = swingAxis(scribble, passes: passes)
+        let along = scribble.map { dot($0, axis) }
+        guard let low = along.min(), let high = along.max() else { return 0 }
+        let extent = max(high - low, 1)
+        let boxes = ink.map { bounds(of: $0)?.insetBy(dx: -1, dy: -1) ?? .null }
+        var positions: [CGFloat] = []
+        for pass in passes {
+            for (a, b) in zip(pass, pass.dropFirst()) {
+                let segment = CGRect(x: min(a.x, b.x) - 0.5, y: min(a.y, b.y) - 0.5, width: abs(a.x - b.x) + 1, height: abs(a.y - b.y) + 1)
+                for (stroke, box) in zip(ink, boxes) where box.intersects(segment) {
+                    for (c, d) in zip(stroke, stroke.dropFirst())
+                    where segment.intersects(CGRect(x: min(c.x, d.x), y: min(c.y, d.y), width: abs(c.x - d.x) + 0.01, height: abs(c.y - d.y) + 0.01))
+                        && intersects(a, b, c, d) {
+                        positions.append((dot(a, axis) + dot(b, axis)) / 2 - low)
+                    }
+                }
+            }
+        }
+        guard positions.count >= 2 else { return 0 }
+        let sorted = positions.sorted()
+        let last = CGFloat(sorted.count - 1)
+        return (sorted[Int(last * 0.9)] - sorted[Int(last * 0.1)]) / extent
+    }
+
+    /// The fraction of the scribble's points within reach of a point of `ink`.
+    private static func overInkFraction(_ scribble: [CGPoint], passes: [[CGPoint]], ink: [[CGPoint]]) -> CGFloat {
+        let direction = passDirection(passes)
+        let along = scribble.map { dot($0, direction) }
+        let extent = (along.max() ?? 0) - (along.min() ?? 0)
+        let reach = max(minimumThroughReach, overInkReach * extent)
+        func cell(_ p: CGPoint) -> (Int, Int) { (Int((p.x / reach).rounded(.down)), Int((p.y / reach).rounded(.down))) }
+        var cells: [Int64: [CGPoint]] = [:]
+        func key(_ x: Int, _ y: Int) -> Int64 { Int64(x) << 32 | Int64(UInt32(bitPattern: Int32(truncatingIfNeeded: y))) }
+        for point in ink.joined() {
+            let (x, y) = cell(point)
+            cells[key(x, y), default: []].append(point)
+        }
+        var near = 0
+        for point in scribble {
+            let (x, y) = cell(point)
+            search: for dx in -1...1 {
+                for dy in -1...1 {
+                    for other in cells[key(x + dx, y + dy)] ?? [] where hypot(other.x - point.x, other.y - point.y) <= reach {
+                        near += 1
+                        break search
+                    }
+                }
+            }
+        }
+        return CGFloat(near) / CGFloat(max(scribble.count, 1))
+    }
+
+    /// How many passes cross `ink`, and how many of those cross one stroke at two places apart along the swing.
+    private static func passesMeetingAStrokeTwice(_ scribble: [CGPoint], passes: [[CGPoint]], ink: [[CGPoint]]) -> (twice: Int, crossing: Int) {
+        let axis = swingAxis(scribble, passes: passes)
+        let along = scribble.map { dot($0, axis) }
+        let extent = max((along.max() ?? 0) - (along.min() ?? 0), 1)
+        let gap = max(minimumThroughReach, meetsTwiceGap * extent)
+        let boxes = ink.map { bounds(of: $0)?.insetBy(dx: -1, dy: -1) ?? .null }
+        var twice = 0, crossing = 0
+        for pass in passes {
+            var meetings: [Int: (low: CGFloat, high: CGFloat)] = [:]
+            for (a, b) in zip(pass, pass.dropFirst()) where a != b {
+                let segment = CGRect(x: min(a.x, b.x) - 0.5, y: min(a.y, b.y) - 0.5, width: abs(a.x - b.x) + 1, height: abs(a.y - b.y) + 1)
+                let at = (dot(a, axis) + dot(b, axis)) / 2
+                for (index, stroke) in ink.enumerated() where boxes[index].intersects(segment) {
+                    guard zip(stroke, stroke.dropFirst()).contains(where: { $0 != $1 && intersects(a, b, $0, $1) }) else { continue }
+                    let seen = meetings[index] ?? (at, at)
+                    meetings[index] = (min(seen.low, at), max(seen.high, at))
+                }
+            }
+            if !meetings.isEmpty { crossing += 1 }
+            if meetings.values.contains(where: { $0.high - $0.low >= gap }) { twice += 1 }
+        }
+        return (twice, crossing)
     }
 
     private static func count(_ points: [CGPoint], where test: (CGPoint) -> Bool) -> Int {
