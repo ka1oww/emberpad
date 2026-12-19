@@ -477,8 +477,9 @@ extension ScribbleFixtures {
     }
 
     /// `wave` drawn over `paper` 8 to 20 cm wide, plus or minus 1 to 4 cm high, over 2 to 4 periods, slowly and fast:
-    /// 96 graphs, each of which erases nothing.
-    static func graphs(_ wave: Wave, over paper: GraphPaper) -> [Case] {
+    /// 96 graphs, each of which erases nothing. With `only`, just the graphs at those indices (`((width * 4 + amplitude)
+    /// * 3 + periods) * 2 + speed`, counting each from its smallest), built exactly as in the full set.
+    static func graphs(_ wave: Wave, over paper: GraphPaper, only: Set<Int>? = nil) -> [Case] {
         let x0: CGFloat = 50, y0: CGFloat = 420
         let waveIndex = UInt64(Wave.allCases.firstIndex(of: wave)!)
         var cases: [Case] = []
@@ -486,6 +487,7 @@ extension ScribbleFixtures {
         for widthCm in [CGFloat(8), 12, 16, 20] {
             for amplitudeCm in [CGFloat(1), 2, 3, 4] {
                 for periods in [CGFloat(2), 3, 4] {
+                    if let only, !only.contains(Int(n)) && !only.contains(Int(n) + 1) { n += 2; continue }
                     let width = widthCm * cm, amplitude = amplitudeCm * cm
                     let drawn = corners(of: wave, x0: x0, y0: y0, width: width, amplitude: amplitude, periods: periods)
                     let other: Wave = wave == .sine ? .cosine : .sine
@@ -500,6 +502,7 @@ extension ScribbleFixtures {
                     for speed in [CGFloat(500), 1200] {
                         let seed = 2 + waveIndex * 96 + n
                         n += 1
+                        if let only, !only.contains(Int(n) - 1) { continue }
                         cases.append(Case(name: "\(wave.rawValue) \(Int(widthCm)) cm by ±\(Int(amplitudeCm)) cm, \(Int(periods)) periods, \(Int(speed)) pt/s, over \(paper.rawValue)",
                                           page: page, stroke: pencil(drawn, speed: speed, rounding: 3, tremor: 0.4, seed: seed), erases: []))
                     }
