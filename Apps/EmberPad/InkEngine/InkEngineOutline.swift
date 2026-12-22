@@ -118,25 +118,57 @@ enum InkEngineOutline {
             return
         }
         path.move(to: rounded(start.point(start.parameter(first.heading - first.right))))
+        var facing = first.heading - first.right
         for i in sides.indices {
-            let side = sides[i], nib = run[i + 1], from = side.heading - side.right
-            path.addLine(to: rounded(nib.point(nib.parameter(from))))
-            if i + 1 < sides.count {
-                let next = sides[i + 1]
-                addArc(nib, from: from, by: wrapped(next.heading - side.heading) + side.right - next.right, to: path)
-            }
+            let side = sides[i], next = i + 1 < sides.count ? sides[i + 1] : nil
+            let turn = next.map { wrapped($0.heading - side.heading) + side.right - $0.right }
+            addSide(to: run[i + 1], facing: side.heading - side.right, thenTurning: turn, from: &facing, to: path)
         }
         addArc(end, from: last.heading - last.right, by: last.right + last.left, to: path)
+        facing = last.heading + last.left
         for i in sides.indices.reversed() {
-            let side = sides[i], nib = run[i], from = side.heading + side.left
-            path.addLine(to: rounded(nib.point(nib.parameter(from))))
-            if i > 0 {
-                let next = sides[i - 1]
-                addArc(nib, from: from, by: wrapped(next.heading - side.heading) + next.left - side.left, to: path)
-            }
+            let side = sides[i], next = i > 0 ? sides[i - 1] : nil
+            let turn = next.map { wrapped($0.heading - side.heading) + $0.left - side.left }
+            addSide(to: run[i], facing: side.heading + side.left, thenTurning: turn, from: &facing, to: path)
         }
         addArc(start, from: first.heading + first.left, by: 2 * .pi - first.left - first.right, to: path)
         path.closeSubpath()
+    }
+
+    /// Carries the outline along one side, which faces `side`, to `nib`, and round it by `turn` to the next side (nil at an
+    /// end of the stroke). `facing` is the outward direction the outline has reached.
+    ///
+    /// A slight turn is the stroke's own curve, cut into straight pieces: the outline passes through it as one smooth curve,
+    /// so it shows no corners however far a reader zooms in. A sharp one goes round the nib.
+    private static func addSide(to nib: Nib, facing side: CGFloat, thenTurning turn: CGFloat?, from facing: inout CGFloat,
+                                to path: CGMutablePath) {
+        guard let turn, abs(turn) > smoothTurn else {
+            let arriving = side + (turn ?? 0) / 2
+            addCurve(to: nib.point(nib.parameter(arriving)), leaving: facing, arriving: arriving, to: path)
+            facing = arriving
+            return
+        }
+        addCurve(to: nib.point(nib.parameter(side)), leaving: facing, arriving: side, to: path)
+        addArc(nib, from: side, by: turn, to: path)
+        facing = side + turn
+    }
+
+    /// The most a curve turns between two of its samples; a corner turns more.
+    private static let smoothTurn: CGFloat = 0.7
+
+    /// A curve from where the outline is to `end`, square to the outward directions it leaves and arrives with; a straight
+    /// line where that is all it takes, or where the outline doubles back inside the ink.
+    private static func addCurve(to end: CGPoint, leaving: CGFloat, arriving: CGFloat, to path: CGMutablePath) {
+        let start = path.currentPoint, dx = end.x - start.x, dy = end.y - start.y, length = hypot(dx, dy)
+        let out = CGPoint(x: -sin(leaving), y: cos(leaving)), into = CGPoint(x: -sin(arriving), y: cos(arriving))
+        // How far the two ends of the curve bow away from the straight line, and whether both run its way.
+        let bow = max(abs(out.x * dy - out.y * dx), abs(into.x * dy - into.y * dx)) / 4
+        guard bow > 0.004, out.x * dx + out.y * dy > 0.5 * length, into.x * dx + into.y * dy > 0.5 * length else {
+            path.addLine(to: rounded(end))
+            return
+        }
+        path.addCurve(to: rounded(end), control1: rounded(CGPoint(x: start.x + out.x * length / 3, y: start.y + out.y * length / 3)),
+                      control2: rounded(CGPoint(x: end.x - into.x * length / 3, y: end.y - into.y * length / 3)))
     }
 
     /// Carries the outline round `nib` from the outward direction `from`, turning by `turn` (the outline is already there).

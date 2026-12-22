@@ -61,6 +61,26 @@ final class InkEngineFinishedInkTests: XCTestCase {
         try judge("export", found) { sample, scale in try self.exported(sample.drawing, sample.rect, newInk: true, scale: scale) }
     }
 
+    /// A nib whose azimuth steps from pi to minus pi turns the short way, as PencilKit draws it: the long way round pinched
+    /// the line on the left of every loop, too little to fail the look of a whole sample.
+    func testANibTurningPastTheHalfCircleDoesNotPinchTheLine() throws {
+        let points = [3.0, 3.1, -3.1, -3.0, -2.9].enumerated().map { n, azimuth in
+            PKStrokePoint(location: CGPoint(x: 20, y: 10 + CGFloat(n) * 4), timeOffset: Double(n) * 0.01, size: CGSize(width: 4, height: 4),
+                          opacity: 1, force: 1, azimuth: azimuth, altitude: 1)
+        }
+        let stroke = PKStroke(ink: PKInk(.fountainPen, color: .black), path: PKStrokePath(controlPoints: points, creationDate: Date(timeIntervalSince1970: 0)))
+        let samples = InkEngineStroke.samples(stroke)
+        XCTAssertGreaterThan(samples.count, 20)
+        for sample in samples { XCTAssertGreaterThan(abs(cos(sample.azimuth)), 0.95, "the nib spins at \(sample.location)") }
+        XCTAssertEqual(try XCTUnwrap(samples.last).location.y, 26, accuracy: 0.1, "the stroke ends short")
+
+        let rect = CGRect(x: 10, y: 5, width: 20, height: 26)
+        for scale in [2, 4] as [CGFloat] {
+            let look = InkEngineLook.compare(try exported(PKDrawing(strokes: [stroke]), rect, newInk: true, scale: scale), InkEngineLook.pencilKitPixels([stroke], rect: rect, scale: scale))
+            XCTAssertLessThanOrEqual(look.share, 0.01, "at \(scale)x")
+        }
+    }
+
     /// The check for missing ink notices any one stroke gone from a page, down to a dot.
     func testOneMissingStrokeIsNoticed() throws {
         for name in ["pen thick 000000", "highlighter thin FFFF82", "shapes, filled 000000"] {

@@ -180,9 +180,32 @@ struct InkEngineStroke {
 
     /// Points along `stroke`'s curve, close enough together that a tight turn of a thick pen stays round.
     static func samples(_ stroke: PKStroke) -> [InkEngineSample] {
-        let samples = stroke.path.interpolatedPoints(by: .distance(InkEngineTuning.spacing)).map { InkEngineSample($0) }
+        let path = stroke.path
+        let samples = turnsPastHalfCircle(path) ? turningTheShortWay(path)
+            : path.interpolatedPoints(by: .distance(InkEngineTuning.spacing)).map { InkEngineSample($0) }
         // A dot's path can be too short to give a point.
-        return samples.isEmpty ? stroke.path.map { InkEngineSample($0) } : samples
+        return samples.isEmpty ? path.map { InkEngineSample($0) } : samples
+    }
+
+    /// Whether the azimuth steps over the half circle, where it jumps from pi to minus pi, between two of `path`'s points.
+    private static func turnsPastHalfCircle(_ path: PKStrokePath) -> Bool {
+        zip(path, path.dropFirst()).contains { abs($1.azimuth - $0.azimuth) > .pi }
+    }
+
+    /// The samples of a path that does. `interpolatedPoints` gives such a step azimuths from all the way round the other
+    /// side, so the nib would spin on the spot and pinch the line; PencilKit draws it turning the short way.
+    private static func turningTheShortWay(_ path: PKStrokePath) -> [InkEngineSample] {
+        var samples: [InkEngineSample] = [], at: CGFloat = 0
+        let last = CGFloat(path.count - 1)
+        while true {
+            var sample = InkEngineSample(path.interpolatedPoint(at: at))
+            let from = min(Int(at), path.count - 2), start = path[from].azimuth, turn = path[from + 1].azimuth - start
+            if abs(turn) > .pi { sample.azimuth = start + (turn - 2 * .pi * (turn / (2 * .pi)).rounded()) * (at - CGFloat(from)) }
+            samples.append(sample)
+            let next = path.parametricValue(at, offsetBy: .distance(InkEngineTuning.spacing))
+            guard at < last, next > at else { return samples }
+            at = min(next, last)
+        }
     }
 
     static func mask(_ stroke: PKStroke) -> InkEngineMask? {
