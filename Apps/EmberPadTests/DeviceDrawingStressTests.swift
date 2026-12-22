@@ -22,6 +22,7 @@ final class DeviceDrawingStressTests: XCTestCase {
         try XCTSkipUnless(StressGate.hostIsSeparate, "refusing to run inside \(StressGate.hostBundleID): the stress test "
                           + "runs only in its own host app (bundle id ending \(StressGate.hostSuffix)), never in Ember Slate")
         continueAfterFailure = true
+        UserDefaults.standard.set(StressGate.newInk, forKey: NewInkSetting.defaultsKey)
     }
 
     // MARK: - The sampler

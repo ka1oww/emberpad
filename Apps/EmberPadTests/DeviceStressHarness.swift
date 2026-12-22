@@ -33,6 +33,10 @@ enum StressGate {
     /// stands in landscape, where only the page's top part shows (EP122). The script passes it as
     /// `TEST_RUNNER_EMBERPAD_STRESS_ORIENTATION`.
     static let orientationKey = "EMBERPAD_STRESS_ORIENTATION"
+    /// "1" runs the whole test with "New ink (beta)" on (`NewInkSetting`), in the stress app's own settings; otherwise it is
+    /// off. The script passes it as `TEST_RUNNER_EMBERPAD_STRESS_NEW_INK`.
+    static let newInkKey = "EMBERPAD_STRESS_NEW_INK"
+    static var newInk: Bool { ProcessInfo.processInfo.environment[newInkKey] == "1" }
     static var landscape: Bool { ProcessInfo.processInfo.environment[orientationKey] == "landscape" }
 
     /// The stress page's window frame on a screen of `bounds`.

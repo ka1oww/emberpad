@@ -1,0 +1,3 @@
+45bc888f97a531e0205bc9ec3288fec5d71ca4376a00e76fbb25d4c8845f1f19  Shaders/InkEngine.metal
+d555aeb1448ddc6e0d75e998c97274f88e45f5473e27456b33027cfc7bb2e82c  Apps/EmberPad/InkEngine/InkEngine-iphoneos.metallib
+9ae6851cd8e6a109a5530f979d96524d68e6c71a81e2fbf6833cea0be4d4a4fe  Apps/EmberPad/InkEngine/InkEngine-iphonesimulator.metallib

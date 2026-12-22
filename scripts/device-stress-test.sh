@@ -77,6 +77,8 @@ export TEST_RUNNER_EMBERPAD_STRESS=1
 # EMBERPAD_STRESS_ORIENTATION=landscape lays a portrait iPad's page out in a window of its landscape shape, so the
 # page shows only as much of itself as on an iPad standing in landscape (the Simulator cannot be turned from a test).
 [[ -n ${EMBERPAD_STRESS_ORIENTATION:-} ]] && export TEST_RUNNER_EMBERPAD_STRESS_ORIENTATION=$EMBERPAD_STRESS_ORIENTATION
+# EMBERPAD_STRESS_NEW_INK=1 runs everything with "New ink (beta)" on (EP227).
+[[ -n ${EMBERPAD_STRESS_NEW_INK:-} ]] && export TEST_RUNNER_EMBERPAD_STRESS_NEW_INK=$EMBERPAD_STRESS_NEW_INK
 [[ $KIND == simulator ]] && export TEST_RUNNER_EMBERPAD_STRESS_OUTPUT="$OUT"
 
 xcodebuild -project "$ROOT/EmberPad.xcodeproj" -scheme EmberPad -configuration Debug \

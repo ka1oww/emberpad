@@ -40,11 +40,20 @@ enum InkEngineLook {
     /// The scale the look is judged at, pixels a point (EP222 report 4.9).
     static let scale: CGFloat = 2
 
+    /// Bare paper, clear or white, `blankRun` bytes from `i`: most of a page, and worth passing over at once.
+    static let blankRun = 64
+    private static let clear = [UInt8](repeating: 0, count: blankRun), white = [UInt8](repeating: 255, count: blankRun)
+    static func isBlank(_ pixels: [UInt8], at i: Int) -> Bool {
+        guard i + blankRun <= pixels.count else { return false }
+        return pixels.withUnsafeBytes { memcmp($0.baseAddress! + i, clear, blankRun) == 0 || memcmp($0.baseAddress! + i, white, blankRun) == 0 }
+    }
+
     /// The ink's full strength in a picture: its darkest pixel's darkness over white in any channel.
     static func strength(_ pixels: [UInt8]) -> Double {
         var darkest = 0.0
         var i = 0
         while i < pixels.count {
+            if i % blankRun == 0, isBlank(pixels, at: i) { i += blankRun; continue }
             let a = Double(pixels[i + 3]) / 255
             for c in 0..<3 { darkest = max(darkest, a - Double(pixels[i + c]) / 255) }
             i += 4
@@ -62,6 +71,7 @@ enum InkEngineLook {
         var total = 0.0
         var i = 0
         while i < engine.count {
+            if i % blankRun == 0, isBlank(engine, at: i), isBlank(pencilKit, at: i) { i += blankRun; continue }
             let ae = Double(engine[i + 3]) / 255, ap = Double(pencilKit[i + 3]) / 255
             var darkE = 0.0, darkP = 0.0, diff = 0.0
             for c in 0..<3 {

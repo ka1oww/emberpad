@@ -1,4 +1,3 @@
-#if DEBUG
 import CoreGraphics
 import Foundation
 import PencilKit
@@ -9,9 +8,10 @@ import UIKit
 import AppKit
 #endif
 
-// EP223, stage 0 of the Metal ink engine (EP222 report, sections 4 and 7): a Debug-only device spike. Nothing in
-// `Apps/EmberPad/InkEngine` is compiled into a Release build, and nothing outside the Device checks screen and the
-// device stress test uses it: PencilKit stays the only real writing surface.
+// EmberPad's own Metal ink engine (EP222 report, sections 4 and 7). EP223 built it as a Debug-only spike of the writing
+// surface: the canvas, the Device checks screen and the stress test beside this file, still Debug-only. EP227, stage 1,
+// draws finished ink with it in Release builds, only while "New ink (beta)" is on (`NewInkSetting`): PDF export
+// (`InkEngineExport`). It only ever reads a drawing: PencilKit stays the writing surface and the file format.
 //
 // The model. A stroke is read from a `PKStroke` (the file format stays PencilKit's) and cut into pieces: a straight
 // segment swept by the stroke's nib, with a radius at each end. The renderer draws each piece as a small quad whose
@@ -35,6 +35,32 @@ enum InkEngineInkKind: UInt32, Sendable {
         case .marker: self = .highlighter
         default: self = .round
         }
+    }
+
+    /// Whether the engine draws `stroke` as PencilKit does. It knows the inks EmberPad writes (the fountain pen, the
+    /// highlighter, and the plain pen of shapes and older pages, which is also how the live pen's monoline is saved),
+    /// moved, resized or turned. Anything else (a pencil or watercolour pasted in, the fountain pen of before iOS 17.5,
+    /// which has a grain, a stretched or mirrored stroke) is PencilKit's to draw.
+    static func draws(_ stroke: PKStroke) -> Bool {
+        let version = stroke.ink.requiredContentVersion
+        switch stroke.ink.inkType {
+        case .fountainPen: guard version == .version3 else { return false }
+        case .marker, .pen: guard version == .version1 else { return false }
+        case .monoline: guard version == .version2 else { return false }
+        default: return false
+        }
+        let t = stroke.transform
+        let size = hypot(t.a, t.b), slack = 0.001 * size
+        return size > 0 && size.isFinite && abs(t.a - t.d) <= slack && abs(t.b + t.c) <= slack && !losesDot(stroke)
+    }
+
+    /// Dots PencilKit itself leaves out, or cuts: a fountain pen's single point once it is moved, resized or turned (it is
+    /// clipped to where it was written), and any other stroke whose points all lie on one spot. The page stays as it looks.
+    private static func losesDot(_ stroke: PKStroke) -> Bool {
+        let path = stroke.path
+        guard path.count > 1 else { return stroke.ink.inkType == .fountainPen && !stroke.transform.isIdentity }
+        guard stroke.ink.inkType != .fountainPen, let first = path.first?.location else { return false }
+        return path.allSatisfy { $0.location == first }
     }
 }
 
@@ -63,23 +89,19 @@ enum InkEngineNib {
 
 /// The engine's cost-against-look settings, kept as settings so the Device checks screen can try them on the iPad.
 enum InkEngineTuning {
-    /// The spacing, in page points, at which a `PKStroke`'s curve is sampled into pieces, as a share of its nib's
-    /// radius, and its least and most. Fine enough that a tight letter stays round at 8x zoom.
-    nonisolated(unsafe) static var spacingPerRadius: CGFloat = 1
-    nonisolated(unsafe) static var minimumSpacing: CGFloat = 1
-    nonisolated(unsafe) static var maximumSpacing: CGFloat = 3
+    /// The spacing, in page points, at which a `PKStroke`'s curve is sampled into pieces. Fine enough that the tightest
+    /// turn of a thick pen stays round at 8x zoom; `tolerance` then drops the samples a straight run does not need.
+    nonisolated(unsafe) static var spacing: CGFloat = 0.5
     /// How far, in page points, a piece may stand off the samples it replaces, in place and in nib radius: where a
     /// stroke runs straight one long piece draws what several short ones would. A fifth of a pixel at 4x zoom.
     nonisolated(unsafe) static var tolerance: CGFloat = 0.025
+    /// How far apart, in page points, the tips of two neighbouring pieces' nibs may stand where the nib turns.
+    static let tipGap: Float = 0.1
     /// How many neighbouring pieces either side a pixel is shared with.
     nonisolated(unsafe) static var penWindow: UInt32 = 1
 
     /// How many pixels an edge fades over.
     nonisolated(unsafe) static var edgePixels: Float = 1.3
-
-    static func spacing(radius: CGFloat) -> CGFloat {
-        min(max(radius * spacingPerRadius, minimumSpacing), maximumSpacing)
-    }
 }
 
 /// One piece of a stroke as the GPU reads it. The layout is the shader's `Piece`.
@@ -120,6 +142,14 @@ struct InkEngineCut: Equatable {
     var pad: Float = 0
 }
 
+/// What a stroke is clipped to: the mask PencilKit's partial eraser leaves on the ink it cuts, and the outline a filled
+/// shape's disc shows through (`ShapeInk.fillStroke`). PencilKit keeps it in the stroke's own space; here it is in page
+/// points, where the stroke lies.
+struct InkEngineMask {
+    var path: CGPath
+    var evenOdd: Bool
+}
+
 /// A stroke in the engine's own form: its pieces, colour, nib kind and bounds, and the eraser's cuts.
 struct InkEngineStroke {
     var kind: InkEngineInkKind
@@ -128,6 +158,7 @@ struct InkEngineStroke {
     var pieces: [InkEnginePiece]
     var bounds: CGRect
     var cuts: [InkEngineCut] = []
+    private(set) var mask: InkEngineMask?
 
     init(kind: InkEngineInkKind, color: SIMD4<Float>, pieces: [InkEnginePiece]) {
         self.kind = kind
@@ -137,16 +168,55 @@ struct InkEngineStroke {
     }
 
     /// The stroke PencilKit would draw for `stroke`: its curve (PencilKit's uniform cubic B-spline) sampled every
-    /// `spacing` points with its sizes and azimuths, through its transform. A mask (PencilKit's own partial erase) is
-    /// not read in stage 0.
+    /// `spacing` points with its sizes and azimuths, through its transform, and clipped to its mask.
     init(_ stroke: PKStroke) {
         let kind = InkEngineInkKind(stroke.ink.inkType)
-        let widest = stroke.path.reduce(CGFloat(0)) { max($0, $1.size.width) }
-        let spacing = InkEngineTuning.spacing(radius: CGFloat(InkEngineNib.radius(size: widest)))
-        let samples = Array(stroke.path.interpolatedPoints(by: .distance(spacing)))
         self.init(kind: kind, color: InkEngineColor.rgba(stroke.ink.color),
-                  pieces: Self.pieces(Self.simplified(samples.map { InkEngineSample($0) }, tolerance: InkEngineTuning.tolerance),
-                                      kind: kind, transform: stroke.transform))
+                  pieces: Self.pieces(Self.simplified(Self.samples(stroke), tolerance: InkEngineTuning.tolerance), kind: kind,
+                                      transform: stroke.transform))
+        mask = Self.mask(stroke)
+        if let mask { bounds = bounds.intersection(mask.path.boundingBoxOfPath) }
+    }
+
+    /// Points along `stroke`'s curve, close enough together that a tight turn of a thick pen stays round.
+    static func samples(_ stroke: PKStroke) -> [InkEngineSample] {
+        let path = stroke.path
+        let samples = turnsPastHalfCircle(path) ? turningTheShortWay(path)
+            : path.interpolatedPoints(by: .distance(InkEngineTuning.spacing)).map { InkEngineSample($0) }
+        // A dot's path can be too short to give a point.
+        return samples.isEmpty ? path.map { InkEngineSample($0) } : samples
+    }
+
+    /// Whether the azimuth steps over the half circle, where it jumps from pi to minus pi, between two of `path`'s points.
+    private static func turnsPastHalfCircle(_ path: PKStrokePath) -> Bool {
+        zip(path, path.dropFirst()).contains { abs($1.azimuth - $0.azimuth) > .pi }
+    }
+
+    /// The samples of a path that does. `interpolatedPoints` gives such a step azimuths from all the way round the other
+    /// side, so the nib would spin on the spot and pinch the line; PencilKit draws it turning the short way.
+    private static func turningTheShortWay(_ path: PKStrokePath) -> [InkEngineSample] {
+        var samples: [InkEngineSample] = [], at: CGFloat = 0
+        let last = CGFloat(path.count - 1)
+        while true {
+            var sample = InkEngineSample(path.interpolatedPoint(at: at))
+            let from = min(Int(at), path.count - 2), start = path[from].azimuth, turn = path[from + 1].azimuth - start
+            if abs(turn) > .pi { sample.azimuth = start + (turn - 2 * .pi * (turn / (2 * .pi)).rounded()) * (at - CGFloat(from)) }
+            samples.append(sample)
+            let next = path.parametricValue(at, offsetBy: .distance(InkEngineTuning.spacing))
+            guard at < last, next > at else { return samples }
+            at = min(next, last)
+        }
+    }
+
+    static func mask(_ stroke: PKStroke) -> InkEngineMask? {
+        guard let mask = stroke.mask else { return nil }
+        var transform = stroke.transform
+        #if canImport(UIKit)
+        let evenOdd = mask.usesEvenOddFillRule
+        #else
+        let evenOdd = mask.windingRule == .evenOdd
+        #endif
+        return InkEngineMask(path: mask.cgPath.copy(using: &transform) ?? mask.cgPath, evenOdd: evenOdd)
     }
 
     /// `samples` without the ones a straight, evenly widening piece between their neighbours already passes through,
@@ -164,7 +234,8 @@ struct InkEngineStroke {
         return kept
     }
 
-    private static func fits(_ samples: [InkEngineSample], _ from: Int, _ to: Int, _ tolerance: CGFloat) -> Bool {
+    /// Whether one straight piece from sample `from` to sample `to` passes through those between them.
+    static func fits(_ samples: [InkEngineSample], _ from: Int, _ to: Int, _ tolerance: CGFloat) -> Bool {
         let a = samples[from], b = samples[to]
         // The nib may turn about 8 degrees over a piece.
         guard abs(cos(a.azimuth - b.azimuth)) > 0.99 else { return false }
@@ -216,12 +287,19 @@ struct InkEngineStroke {
         pieces.reserveCapacity(placedSamples.count - 1)
         for i in 1..<placedSamples.count {
             let (a, ra, axisA) = placedSamples[i - 1]
-            let (b, rb, axisB) = placedSamples[i]
-            // The nib's axis halfway along: an axis has no sign, so the two ends are first made to agree.
-            var axis = simd_dot(axisA, axisB) < 0 ? axisA - axisB : axisA + axisB
-            let length = simd_length(axis)
-            axis = length > 1e-6 ? axis / length : axisA
-            pieces.append(InkEnginePiece(a: a, b: b, ra: ra, rb: rb, axis: axis, aspect: aspect, stroke: 0))
+            let (b, rb, signedB) = placedSamples[i]
+            // An axis has no sign, so the two ends are first made to agree.
+            let axisB = simd_dot(axisA, signedB) < 0 ? -signedB : signedB
+            // A piece's nib keeps one direction, so where the nib turns, the thin tips of two pieces' nibs stand apart and
+            // leave a nick in the outside of a tight curve. There the piece is cut into as many as keep the tips together.
+            let turn = aspect < 1 ? acos(min(max(simd_dot(axisA, axisB), -1), 1)) : 0
+            let parts = max(1, Int((turn * max(ra, rb) / InkEngineTuning.tipGap).rounded(.up)))
+            for part in 0..<parts {
+                let from = Float(part) / Float(parts), to = Float(part + 1) / Float(parts)
+                let axis = axisA + (axisB - axisA) * (from + to) / 2
+                pieces.append(InkEnginePiece(a: a + (b - a) * from, b: a + (b - a) * to, ra: ra + (rb - ra) * from,
+                                             rb: ra + (rb - ra) * to, axis: simd_normalize(axis), aspect: aspect, stroke: 0))
+            }
         }
         return pieces
     }
@@ -473,4 +551,3 @@ struct InkEnginePage {
         return keys
     }
 }
-#endif

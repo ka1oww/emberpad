@@ -68,7 +68,7 @@ enum UITestLaunch {
         try? files.removeItem(at: inbox)
         for key in [ToolState.defaultsKey, LastWorksheet.defaultsKey, ReadingPositions.defaultsKey,
                     NotebookTabStore.defaultsKey, AddPageChoice.defaultsKey, RecordingOutlineSetting.defaultsKey,
-                    RecordingOutlineSetting.placementKey] {
+                    RecordingOutlineSetting.placementKey, NewInkSetting.defaultsKey] {
             UserDefaults.standard.removeObject(forKey: key)
         }
         let importable = documents.appendingPathComponent("\(importTitle).pdf")

@@ -1087,6 +1087,7 @@ extension EditorScreen {
             // EP209: the recording column over every worksheet, for a talk-over recorded on notes or a worksheet.
             RecordingOutlineRow(setting: .shared)
             exportRows
+            NewInkRow()
         } label: {
             HeaderIcon(symbol: "ellipsis")
         }
