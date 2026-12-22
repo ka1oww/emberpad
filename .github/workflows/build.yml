@@ -34,6 +34,8 @@ jobs:
           python3 -I scripts/test_pick_ci_simulator.py
           python3 -I scripts/test_report_hung_test.py
           python3 -I scripts/check_test_shards.py
+          python3 -I scripts/test_check_ink_shaders.py
+          python3 -I scripts/check_ink_shaders.py
 
   # The iPad tests (the EmberPadTests unit target and the EmberPadUITests real-touch target) are split into
   # five parallel shards, balanced by the per-class runtimes in CI at about twelve to fourteen minutes of tests
@@ -86,6 +88,7 @@ jobs:
               -only-testing:EmberPadUITests/ToolbarFingerDragUITests
               -only-testing:EmberPadUITests/ToolbarFreeDragUITests
               -only-testing:EmberPadTests/MemoryStaysBoundedTests
+              -only-testing:EmberPadTests/InkEngineFinishedInkTests
           - shard: 3
             selection: >-
               -skip-testing:EmberPadTests/PageToolsScreenshotTests
@@ -117,6 +120,7 @@ jobs:
               -skip-testing:EmberPadUITests/ToolbarFingerDragUITests
               -skip-testing:EmberPadUITests/ToolbarFreeDragUITests
               -skip-testing:EmberPadTests/MemoryStaysBoundedTests
+              -skip-testing:EmberPadTests/InkEngineFinishedInkTests
               -skip-testing:EmberPadUITests/NotebookTabsUITests
               -skip-testing:EmberPadTests/DeviceDrawingStressTests
               -skip-testing:EmberPadTests/DevicePresentLatencyTests

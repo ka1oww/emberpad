@@ -260,6 +260,48 @@ extension DeviceDrawingStressTests {
         }
         result.record()
     }
+
+    /// EP227: the page exported with the new ink and with PencilKit's, off the main thread as an export is, while the main
+    /// thread keeps its frames: how long each takes, how large each PDF is, and that the new one has all its ink.
+    func test36_InkEngineExport() throws {
+        let page = CGRect(origin: .zero, size: InkEngineSynthetic.a3), drawing = PKDrawing(strokes: InkEngineSynthetic.page(strokes: Self.strokes))
+        let ink = drawing.dataRepresentation()
+        let paper = UIGraphicsPDFRenderer(bounds: page).pdfData { $0.beginPage() }
+        let stage = try InkEngineStage(strokes: [])
+        var result = InkEngineResult(tool: "engine.export", title: "Ink engine, PDF export", began: stage.began)
+        XCTAssertNotNil(FlattenedExport.engineInk(drawing, page: page))
+        var made: [Bool: Data] = [:]
+        for newInk in [false, true, false, true] {
+            let done = expectation(description: "exported")
+            let began = CACurrentMediaTime()
+            Task.detached(priority: .userInitiated) {
+                let data = try? FlattenedExport.render(source: PDFDocument(data: paper)!, drawings: [0: ink], title: "Stress", newInk: newInk)
+                await MainActor.run { made[newInk] = data; done.fulfill() }
+            }
+            wait(for: [done], timeout: 60)
+            let name = newInk ? "newInk" : "pencilKit"
+            // The first of each also warms up what the second finds ready; the second is reported.
+            result.metrics["export_\(name)_ms"] = (CACurrentMediaTime() - began) * 1000
+            result.metrics["export_\(name)_KB"] = Double(made[newInk]?.count ?? 0) / 1000
+        }
+        for (name, title) in [("newInk", "new ink"), ("pencilKit", "today's")] {
+            result.report("export time, \(title)", result.metrics["export_\(name)_ms"], unit: "ms")
+            result.report("PDF size, \(title)", result.metrics["export_\(name)_KB"], unit: "KB")
+        }
+        let pdf = try XCTUnwrap(made[true].flatMap { CGDataProvider(data: $0 as CFData) }.flatMap { CGPDFDocument($0)?.page(at: 1) })
+        let width = Int(page.width * 2), height = Int(page.height * 2)
+        var pixels = [UInt8](repeating: 255, count: width * height * 4)
+        pixels.withUnsafeMutableBytes { raw in
+            let context = CGContext(data: raw.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                    space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            context?.scaleBy(x: 2, y: 2)
+            context?.drawPDFPage(pdf)
+        }
+        result.look("the exported page at 2x", InkEngineLook.compare(pixels, InkEngineLook.pencilKitPixels(Array(drawing.strokes), rect: page, scale: 2)))
+        result.notes.append("New ink (beta) was \(NewInkSetting.isOn() ? "on" : "off") for the whole run")
+        result.record()
+        stage.close()
+    }
 }
 
 // MARK: - The engine's page on screen
