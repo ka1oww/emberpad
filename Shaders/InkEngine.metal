@@ -87,7 +87,10 @@ fragment float4 inkFragment(VOut in [[stage_in]], const device Piece* pieces [[b
                             constant uint2& maskOrigin [[buffer(4), function_constant(MASKED)]]) {
     Piece s = pieces[in.piece];
     StrokeInfo st = strokes[s.stroke];
-    float d = pieceDistance(in.p, s);
+    // The pixel's own place on the page, not the quad's `in.p`, which two pieces round differently: where they meet, each
+    // could then find the other nearer and neither draw the pixel (EP232).
+    float2 p = u.origin + in.pos.xy / u.scale;
+    float d = pieceDistance(p, s);
     if (st.kind == 3u) {
         // The eraser's outline: a ring a pixel and a half wide.
         float ring = abs(d) - 0.75 / u.scale;
@@ -104,13 +107,13 @@ fragment float4 inkFragment(VOut in [[stage_in]], const device Piece* pieces [[b
     uint hi = min(st.firstPiece + st.pieceCount - 1u, in.piece + st.window);
     for (uint j = lo; shared && j <= hi; j++) {
         if (j == in.piece) continue;
-        float dj = pieceDistance(in.p, pieces[j]);
+        float dj = pieceDistance(p, pieces[j]);
         if (dj < d || (dj == d && j < in.piece)) return float4(0);
     }
     // The partial eraser's cuts: exactly its circle, swept.
     for (uint c = 0; c < st.cutCount; c++) {
         Cut cut = cuts[st.cutStart + c];
-        cov *= saturate(0.5 + capsule(in.p, cut.a, cut.b, cut.radius) * u.scale);
+        cov *= saturate(0.5 + capsule(p, cut.a, cut.b, cut.radius) * u.scale);
     }
     return st.color * (cov * shown);
 }
