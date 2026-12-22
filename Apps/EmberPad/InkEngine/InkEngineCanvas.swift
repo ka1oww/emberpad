@@ -439,7 +439,7 @@ final class InkEngineCanvas: UIView {
         if !extra.isEmpty { layers.append(.init(buffers: renderer.buffers(for: extra), strokes: nil)) }
         // The page's paper is the white view behind; outside the page, a grey margin.
         piecesDrawn = renderer.encode(layers, view: view, page: page.size, into: drawable.texture,
-                                      commandBuffer: commandBuffer)
+                                      commandBuffer: commandBuffer) ?? 0
         frameID += 1
         let id = frameID
         let samples = ledger.pending
