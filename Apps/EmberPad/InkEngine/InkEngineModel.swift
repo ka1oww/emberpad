@@ -234,7 +234,8 @@ struct InkEngineStroke {
         return kept
     }
 
-    private static func fits(_ samples: [InkEngineSample], _ from: Int, _ to: Int, _ tolerance: CGFloat) -> Bool {
+    /// Whether one straight piece from sample `from` to sample `to` passes through those between them.
+    static func fits(_ samples: [InkEngineSample], _ from: Int, _ to: Int, _ tolerance: CGFloat) -> Bool {
         let a = samples[from], b = samples[to]
         // The nib may turn about 8 degrees over a piece.
         guard abs(cos(a.azimuth - b.azimuth)) > 0.99 else { return false }

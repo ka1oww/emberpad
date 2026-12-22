@@ -11,9 +11,34 @@ import PencilKit
 enum InkEngineOutline {
     /// `stroke`'s outline in page points, before its mask. Empty when it draws nothing.
     static func path(_ stroke: PKStroke) -> CGPath {
-        let samples = InkEngineStroke.simplified(InkEngineStroke.samples(stroke), tolerance: InkEngineTuning.tolerance)
         let aspect = InkEngineInkKind(stroke.ink.inkType) == .fountain ? CGFloat(InkEngineNib.fountainAspect) : 1
-        return path(samples.map { Nib($0, aspect: aspect, transform: stroke.transform) })
+        return path(thinned(InkEngineStroke.samples(stroke)).map { sample, straight in
+            Nib(sample, aspect: aspect, transform: stroke.transform, straight: straight)
+        })
+    }
+
+    /// `samples` without the ones the outline does not need, as `InkEngineStroke.simplified` drops them, and whether the
+    /// stroke runs straight to each from the one before. A straight run ends where the stroke starts to bend, so a shape's
+    /// side stays straight right up to its rounded corner.
+    private static func thinned(_ samples: [InkEngineSample]) -> [(InkEngineSample, straight: Bool)] {
+        guard let first = samples.first else { return [] }
+        let look = 4, longest = 24
+        func straight(_ from: Int, _ to: Int) -> Bool { to < samples.count && InkEngineStroke.fits(samples, from, to, 0.003) }
+        var kept = [(first, straight: false)], start = 0
+        while start < samples.count - 1 {
+            var end = start + 1
+            let runs = straight(start, start + look)
+            if runs {
+                end = start + look
+                while end - start < longest, straight(start, end + 1) { end += 1 }
+            } else {
+                while end + 1 < samples.count, end - start < longest, !straight(end, end + look),
+                      InkEngineStroke.fits(samples, start, end + 1, InkEngineTuning.tolerance) { end += 1 }
+            }
+            kept.append((samples[end], straight: runs))
+            start = end
+        }
+        return kept
     }
 
     /// The nib at one sample, in page points: an ellipse `long` by `short` (half axes) whose long axis lies along `axis`.
@@ -22,8 +47,11 @@ enum InkEngineOutline {
         var long: CGFloat
         var short: CGFloat
         var axis: CGFloat
+        /// The stroke runs straight here from the nib before.
+        var straight: Bool
 
-        init(_ sample: InkEngineSample, aspect: CGFloat, transform t: CGAffineTransform) {
+        init(_ sample: InkEngineSample, aspect: CGFloat, transform t: CGAffineTransform, straight: Bool = false) {
+            self.straight = straight
             center = sample.location.applying(t)
             long = CGFloat(InkEngineNib.radius(size: sample.size)) * sqrt(abs(t.a * t.d - t.b * t.c))
             short = long * aspect
@@ -60,12 +88,14 @@ enum InkEngineOutline {
         var heading: CGFloat
         var right: CGFloat
         var left: CGFloat
+        var straight: Bool
 
         /// Nil when the shape has no two such sides: one nib lies inside the other, or they turn about one spot.
         init?(_ a: Nib, _ b: Nib) {
             let dx = b.center.x - a.center.x, dy = b.center.y - a.center.y, distance = hypot(dx, dy)
             guard distance > 1e-6 else { return nil }
             heading = atan2(dy, dx)
+            straight = b.straight
             guard let right = Self.side(a, b, heading, distance, -1), let left = Self.side(a, b, heading, distance, 1) else { return nil }
             self.right = right
             self.left = left
@@ -122,14 +152,16 @@ enum InkEngineOutline {
         for i in sides.indices {
             let side = sides[i], next = i + 1 < sides.count ? sides[i + 1] : nil
             let turn = next.map { wrapped($0.heading - side.heading) + side.right - $0.right }
-            addSide(to: run[i + 1], facing: side.heading - side.right, thenTurning: turn, from: &facing, to: path)
+            addSide(to: run[i + 1], facing: side.heading - side.right, straight: side.straight, thenTurning: turn,
+                    straightAfter: next?.straight ?? false, from: &facing, to: path)
         }
         addArc(end, from: last.heading - last.right, by: last.right + last.left, to: path)
         facing = last.heading + last.left
         for i in sides.indices.reversed() {
             let side = sides[i], next = i > 0 ? sides[i - 1] : nil
             let turn = next.map { wrapped($0.heading - side.heading) + $0.left - side.left }
-            addSide(to: run[i], facing: side.heading + side.left, thenTurning: turn, from: &facing, to: path)
+            addSide(to: run[i], facing: side.heading + side.left, straight: side.straight, thenTurning: turn,
+                    straightAfter: next?.straight ?? false, from: &facing, to: path)
         }
         addArc(start, from: first.heading + first.left, by: 2 * .pi - first.left - first.right, to: path)
         path.closeSubpath()
@@ -139,11 +171,12 @@ enum InkEngineOutline {
     /// end of the stroke). `facing` is the outward direction the outline has reached.
     ///
     /// A slight turn is the stroke's own curve, cut into straight pieces: the outline passes through it as one smooth curve,
-    /// so it shows no corners however far a reader zooms in. A sharp one goes round the nib.
-    private static func addSide(to nib: Nib, facing side: CGFloat, thenTurning turn: CGFloat?, from facing: inout CGFloat,
-                                to path: CGMutablePath) {
-        guard let turn, abs(turn) > smoothTurn else {
-            let arriving = side + (turn ?? 0) / 2
+    /// so it shows no corners however far a reader zooms in. Where a straight run meets a curve, only the curve bends. A
+    /// sharp turn, or one between two straight runs, goes round the nib.
+    private static func addSide(to nib: Nib, facing side: CGFloat, straight: Bool, thenTurning turn: CGFloat?, straightAfter: Bool,
+                                from facing: inout CGFloat, to path: CGMutablePath) {
+        guard let turn, abs(turn) > smoothTurn || straight && straightAfter else {
+            let arriving = side + (turn ?? 0) * (straight ? 0 : straightAfter ? 1 : 0.5)
             addCurve(to: nib.point(nib.parameter(arriving)), leaving: facing, arriving: arriving, to: path)
             facing = arriving
             return

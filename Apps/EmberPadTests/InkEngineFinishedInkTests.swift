@@ -81,6 +81,23 @@ final class InkEngineFinishedInkTests: XCTestCase {
         }
     }
 
+    /// A shape's straight side is straight in the PDF right up to its rounded corner. The curve that rounds the corner once
+    /// bent a rectangle's, triangle's, hexagon's and arrow's sides by up to a tenth of a point.
+    func testAShapesStraightSidesStayStraight() throws {
+        let canvas = try InkEngineEraserCanvas()
+        defer { canvas.close() }
+        let strokes = try InkEngineSampleSet(erasing: canvas).shapes(fill: false)
+        var sides = 0
+        for (number, stroke) in strokes.enumerated() {
+            for side in Self.straightSides(stroke) {
+                sides += 1
+                XCTAssertLessThanOrEqual(side.stray, 0.02, "stroke \(number), a side \(side.length) points long")
+            }
+        }
+        // Four of the rectangle, three of the triangle, six of the hexagon, the line, and the arrow's shaft and barbs.
+        XCTAssertGreaterThanOrEqual(sides, 15)
+    }
+
     /// The check for missing ink notices any one stroke gone from a page, down to a dot.
     func testOneMissingStrokeIsNoticed() throws {
         for name in ["pen thick 000000", "highlighter thin FFFF82", "shapes, filled 000000"] {
@@ -306,6 +323,62 @@ final class InkEngineFinishedInkTests: XCTestCase {
         // A highlight's soft edge may fall a little further one way than the other, so added ink must be a little more than a trace.
         let ours = ink(drawn), theirs = ink(pencilKit), trace = side * side * 255 * 3 / 200
         return (zip(ours, theirs).filter { $1 > trace && $0 * 4 < $1 }.count, zip(ours, theirs).filter { $0 > trace * 2 && $1 * 4 < $0 }.count)
+    }
+
+    /// The straight sides `stroke`'s own samples show, over 5 points long, and how far the outline strays there from half the
+    /// pen's width off the middle.
+    private static func straightSides(_ stroke: PKStroke) -> [(length: CGFloat, stray: CGFloat)] {
+        let samples = InkEngineStroke.samples(stroke)
+        var outline: [(CGPoint, CGPoint)] = [], at = CGPoint.zero
+        func carry(_ point: (CGFloat) -> CGPoint) {
+            for step in 1...16 {
+                let next = point(CGFloat(step) / 16)
+                outline.append((at, next))
+                at = next
+            }
+        }
+        InkEngineOutline.path(stroke).applyWithBlock { element in
+            let p = element.pointee.points, from = at
+            switch element.pointee.type {
+            case .moveToPoint: at = p[0]
+            case .addLineToPoint:
+                let to = p[0]
+                carry { t in CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t) }
+            case .addCurveToPoint:
+                let one = p[0], two = p[1], to = p[2]
+                carry { t in
+                    let u = 1 - t, a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t
+                    return CGPoint(x: a * from.x + b * one.x + c * two.x + d * to.x, y: a * from.y + b * one.y + c * two.y + d * to.y)
+                }
+            default: break
+            }
+        }
+        func heading(_ i: Int) -> CGFloat {
+            atan2(samples[i + 1].location.y - samples[i].location.y, samples[i + 1].location.x - samples[i].location.x)
+        }
+        var sides: [(CGFloat, CGFloat)] = [], start = 0
+        while start < samples.count - 1 {
+            var end = start + 1
+            while end + 1 < samples.count, abs(sin(heading(end) - heading(start))) < 0.004 { end += 1 }
+            let a = samples[start].location, b = samples[end].location, length = hypot(b.x - a.x, b.y - a.y)
+            if length > 5 {
+                let x = (b.x - a.x) / length, y = (b.y - a.y) / length
+                let half = InkEngineOutline.Nib(samples[(start + end) / 2], aspect: 1, transform: stroke.transform).long
+                var stray: CGFloat = 0
+                for (p, q) in outline {
+                    let step = hypot(q.x - p.x, q.y - p.y)
+                    guard step > 0, abs((q.x - p.x) * x + (q.y - p.y) * y) > 0.97 * step else { continue }
+                    for r in [p, q] {
+                        let along = (r.x - a.x) * x + (r.y - a.y) * y, off = abs(abs((r.x - a.x) * y - (r.y - a.y) * x) - half)
+                        // Farther off is another side of the shape.
+                        if along > 0.1, along < length - 0.1, off < 0.3 { stray = max(stray, off) }
+                    }
+                }
+                sides.append((length, stray))
+            }
+            start = end
+        }
+        return sides
     }
 
     private func exported(_ drawing: PKDrawing, _ rect: CGRect, newInk: Bool, scale: CGFloat) throws -> [UInt8] {
