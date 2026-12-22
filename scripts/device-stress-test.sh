@@ -79,11 +79,14 @@ export TEST_RUNNER_EMBERPAD_STRESS=1
 [[ -n ${EMBERPAD_STRESS_ORIENTATION:-} ]] && export TEST_RUNNER_EMBERPAD_STRESS_ORIENTATION=$EMBERPAD_STRESS_ORIENTATION
 # EMBERPAD_STRESS_NEW_INK=1 runs everything with "New ink (beta)" on (EP227).
 [[ -n ${EMBERPAD_STRESS_NEW_INK:-} ]] && export TEST_RUNNER_EMBERPAD_STRESS_NEW_INK=$EMBERPAD_STRESS_NEW_INK
+# EMBERPAD_STRESS_CLASS_VIEW=1 keeps the class view showing the page while everything is written (EP228).
+[[ -n ${EMBERPAD_STRESS_CLASS_VIEW:-} ]] && export TEST_RUNNER_EMBERPAD_STRESS_CLASS_VIEW=$EMBERPAD_STRESS_CLASS_VIEW
 [[ $KIND == simulator ]] && export TEST_RUNNER_EMBERPAD_STRESS_OUTPUT="$OUT"
 
 xcodebuild -project "$ROOT/EmberPad.xcodeproj" -scheme EmberPad -configuration Debug \
   -destination "id=$UDID" -destination-timeout 120 -derivedDataPath "$DERIVED" \
   -resultBundlePath "$OUT/StressTest.xcresult" \
+  -collect-test-diagnostics never \
   -only-testing:EmberPadTests/DeviceDrawingStressTests \
   EMBERPAD_BUNDLE_ID=$STRESS_BUNDLE_ID EMBERPAD_DISPLAY_NAME="Ember Stress" ONLY_ACTIVE_ARCH=YES \
   "${SIGNING[@]}" test > "$OUT/xcodebuild.log" 2>&1

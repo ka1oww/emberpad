@@ -230,6 +230,8 @@ final class InkEngineRenderer {
         var origin: CGPoint
         var scale: CGFloat
         var pixels: CGSize
+        /// How many pixels an edge fades over, nil for the engine's own (`InkEngineTuning.edgePixels`).
+        var edgePixels: Float?
 
         /// The page points the target shows.
         var rect: CGRect {
@@ -251,7 +253,7 @@ final class InkEngineRenderer {
         guard layers.allSatisfy(\.buffers.isWhole) else { return nil }
         var uniforms = Uniforms(origin: SIMD2(Float(view.origin.x), Float(view.origin.y)),
                                 viewport: SIMD2(Float(view.pixels.width), Float(view.pixels.height)),
-                                scale: Float(view.scale), aa: InkEngineTuning.edgePixels,
+                                scale: Float(view.scale), aa: view.edgePixels ?? InkEngineTuning.edgePixels,
                                 pageSize: SIMD2(Float(page?.width ?? 0), Float(page?.height ?? 0)),
                                 outside: SIMD4(0.93, 0.93, 0.94, 1))
         guard let gather = gatherTexture(width: texture.width, height: texture.height) else { return nil }

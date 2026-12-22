@@ -164,8 +164,9 @@ final class StudentPageImageCache {
     struct Key: Hashable {
         enum Kind: Hashable {
             case page
-            /// Ink is keyed by its session and revision, so a new stroke or a reopened document makes a new bitmap.
-            case ink(session: UUID, revision: UInt64)
+            /// Ink is keyed by its session and revision, so a new stroke or a reopened document makes a new bitmap, and by
+            /// whether New ink is on (EP228).
+            case ink(session: UUID, revision: UInt64, newInk: Bool = false)
         }
         let documentID: UUID
         let pageIndex: Int
@@ -174,7 +175,7 @@ final class StudentPageImageCache {
     }
 
     let capacity: Int
-    private var images: [Key: CGImage] = [:]
+    private(set) var images: [Key: CGImage] = [:]
     private var recent: [Key] = []
     private(set) var rasterCount = 0
 
@@ -193,6 +194,24 @@ final class StudentPageImageCache {
         recent.append(key)
         while recent.count > capacity { images.removeValue(forKey: recent.removeFirst()) }
         return image
+    }
+
+    /// The newest picture kept of a page's ink, whatever revision or scale it is of (EP228).
+    func latestInk(document: UUID, session: UUID, page: Int) -> (key: Key, revision: UInt64, image: CGImage)? {
+        for key in recent.reversed() where key.documentID == document && key.pageIndex == page {
+            if case .ink(session, let revision, _) = key.kind, let image = images[key] { return (key, revision, image) }
+        }
+        return nil
+    }
+
+    /// Keeps `image` in place of every other picture of the same page's ink, so nothing else has to leave for it (EP228).
+    func replaceInk(with image: CGImage, for key: Key) {
+        guard case .ink(let session, _, _) = key.kind else { return }
+        while let old = latestInk(document: key.documentID, session: session, page: key.pageIndex)?.key {
+            images.removeValue(forKey: old)
+            recent.removeAll { $0 == old }
+        }
+        _ = self.image(for: key) { image }
     }
 
     func removeAll() {

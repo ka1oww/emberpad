@@ -37,6 +37,12 @@ enum StressGate {
     /// off. The script passes it as `TEST_RUNNER_EMBERPAD_STRESS_NEW_INK`.
     static let newInkKey = "EMBERPAD_STRESS_NEW_INK"
     static var newInk: Bool { ProcessInfo.processInfo.environment[newInkKey] == "1" }
+    /// "1" keeps the class view showing the page through every scenario, as in a lesson (EP228): it draws the page's ink
+    /// again after each stroke that lands. The script passes it as `TEST_RUNNER_EMBERPAD_STRESS_CLASS_VIEW`.
+    static let classViewKey = "EMBERPAD_STRESS_CLASS_VIEW"
+    static var classView: Bool { ProcessInfo.processInfo.environment[classViewKey] == "1" }
+    /// The class view's window: a Full HD projector's, at one pixel a point as an external screen has.
+    static let projector = CGSize(width: 1920, height: 1080)
     static var landscape: Bool { ProcessInfo.processInfo.environment[orientationKey] == "landscape" }
 
     /// The stress page's window frame on a screen of `bounds`.
@@ -407,6 +413,8 @@ final class StressPage {
     private let root: URL
     private let suiteName: String
     private let palette: UIHostingController<StressPalette>
+    /// The class view, when the run has one (`StressGate.classView`).
+    private(set) var classWindow: UIWindow?
 
     /// Pages made by earlier scenarios, held weakly: any still alive when a scenario starts is reported, since a page
     /// left running slows every scenario after it.
@@ -415,7 +423,8 @@ final class StressPage {
     static var earlierStillAlive: Int { earlier.filter { $0.controller != nil }.count }
 
     /// `presenting` has the student view show the worksheet from the start, as once a teacher has opened it in class
-    /// with the student view not paused (EP148: the Present latency run); the stress scenarios leave it paused.
+    /// with the student view not paused (EP148: the Present latency run); the stress scenarios leave it paused, unless
+    /// the run has the class view showing (EP228).
     init(pages: Int = 3, ink: [Int: [PKStroke]] = [:], presenting: Bool = false) throws {
         suiteName = "EmberPadTests.EP110.\(UUID().uuidString)"
         tools = ToolState(defaults: UserDefaults(suiteName: suiteName)!)
@@ -424,7 +433,7 @@ final class StressPage {
         session = try StudentMirrorFixture.session(.student, pages: pages, root: root)
         for (page, strokes) in ink { session.update(PKDrawing(strokes: strokes), page: page) }
         let student = StudentDisplayModel()
-        if presenting {
+        if presenting || StressGate.classView {
             // Before the renderer publishes its first page, as the app does it.
             student.opened(session.record)
             student.paused = false
@@ -452,6 +461,17 @@ final class StressPage {
         window.rootViewController = container
         window.windowLevel = UIWindow.Level(rawValue: UIWindow.Level.normal.rawValue + 1)
         window.makeKeyAndVisible()
+        if StressGate.classView {
+            // Under the page's window, where it lays out and draws its pictures as on the projector and takes no touches.
+            let projector = UIWindow(windowScene: scene)
+            projector.frame = CGRect(origin: .zero, size: StressGate.projector)
+            projector.traitOverrides.displayScale = 1
+            projector.rootViewController = UIHostingController(rootView: StudentDisplayView(model: student))
+            projector.windowLevel = .normal
+            projector.isUserInteractionEnabled = false
+            projector.isHidden = false
+            classWindow = projector
+        }
         sampler = StressFrameSampler()
         let deadline = Date().addingTimeInterval(5)
         while controller.canvases[0]?.window == nil, Date() < deadline { Self.pump(0.05) }
@@ -467,6 +487,9 @@ final class StressPage {
         Self.earlier.append(WeakController(controller: controller))
         window.isHidden = true
         window.rootViewController = nil
+        classWindow?.isHidden = true
+        classWindow?.rootViewController = nil
+        classWindow = nil
         try? FileManager.default.removeItem(at: root)
         UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName)
     }
