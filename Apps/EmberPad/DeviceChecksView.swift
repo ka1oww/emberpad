@@ -130,6 +130,11 @@ struct DeviceChecksView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
             }
+            Section("Ink engine spike (EP223)") {
+                NavigationLink("Ink engine spike") { InkEngineSpikeScreen() }
+                Text("The hybrid Metal ink engine's stage 0: an A3 page of synthetic ink drawn by the engine, live Pencil writing, pinch and a partial eraser, with pen to ink, redraw, pinch and memory numbers, and PencilKit beside the engine for the same strokes. Nothing here touches a document.")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             Section("Apple Pencil") {
                 LabeledValue(label: "Double-tap action", value: pencilLabel)
             }
