@@ -42,7 +42,11 @@ enum FlattenedExport {
     /// `drawings` holds `PKDrawing.dataRepresentation()` values so the work can run off the
     /// main actor. Ink is mapped from the canvas space used on screen (the page's displayed
     /// size, rotation applied, origin top left) onto the whole output page.
-    static func render(source: PDFDocument, drawings: [Int: Data], title: String, page only: Int? = nil) throws -> Data {
+    ///
+    /// With `newInk` (EP227, `NewInkSetting`) EmberPad's engine draws the ink: pen ink and shapes as outlines, sharp at any
+    /// zoom. A page holding any ink it cannot draw as PencilKit does is drawn by PencilKit whole, as without `newInk`.
+    static func render(source: PDFDocument, drawings: [Int: Data], title: String, page only: Int? = nil,
+                       newInk: Bool = false) throws -> Data {
         guard source.pageCount > 0 else { throw FlattenedExportError.noPages }
         let indices: Range<Int>
         if let only {
@@ -82,6 +86,10 @@ enum FlattenedExport {
                     cg.restoreGState()
 
                     if let drawing = decoded[index], !drawing.strokes.isEmpty {
+                        if newInk, let ink = engineInk(drawing, page: pageRect) {
+                            ink.draw(in: cg, page: pageRect)
+                            return
+                        }
                         // The canvases are forced light on screen, so ink must not adapt to dark traits here.
                         var image = UIImage()
                         UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
@@ -96,6 +104,18 @@ enum FlattenedExport {
                 }
             }
         }
+    }
+
+    /// `drawing` as the engine puts it on a page, or nil when PencilKit must draw the page instead. Everything is worked
+    /// out before any of it is drawn, so a page is never left with part of its ink.
+    static func engineInk(_ drawing: PKDrawing, page: CGRect) -> InkEngineExport? {
+        var ink: InkEngineExport?
+        UITraitCollection(userInterfaceStyle: .light).performAsCurrent {
+            ink = InkEngineExport(drawing, page: page, scale: inkScale) { highlights, rect, scale in
+                highlights.image(from: rect, scale: scale).cgImage
+            }
+        }
+        return ink
     }
 
     /// Uses only the title's final file component, without its PDF extension or folders, for either ink choice.
@@ -171,11 +191,12 @@ extension LibraryController {
         let name = FlattenedExport.fileName(for: record, page: only, ink: withInk)
         let ink = inkData
         let stored = live == nil
+        let newInk = NewInkSetting.isOn()
         let data = try await Task.detached(priority: .userInitiated) { () -> Data in
             let pdf = try WorksheetPages.document(url: sourceURL, manifest: manifest)
             // An open worksheet's ink is already as shown; saved ink is turned with its page here (EP62).
             let shown = stored ? try PageInkRotation.displayed(ink, manifest: manifest, pdf: pdf) : ink
-            return try FlattenedExport.render(source: pdf, drawings: shown, title: title, page: only)
+            return try FlattenedExport.render(source: pdf, drawings: shown, title: title, page: only, newInk: newInk)
         }.value
         return try FlattenedExport.writeTemporary(data, fileName: name)
     }
@@ -183,16 +204,19 @@ extension LibraryController {
 
 extension FlattenedExport {
     /// The ink backup's renderer (EP-33): the same flattening as Share, from the saved ink the backup read, off the
-    /// main actor. Like Share it opens the source PDF read-only and writes nothing to the library.
-    static func backupRenderer(store: LibraryStore) -> InkBackupQueue.Flatten {
+    /// main actor. Like Share it opens the source PDF read-only and writes nothing to the library, and draws with the new
+    /// ink only while its switch is on (EP227).
+    static func backupRenderer(store: LibraryStore, newInk: @escaping @Sendable () -> Bool = { NewInkSetting.isOn() })
+        -> InkBackupQueue.Flatten {
         { record, manifest, drawings in
+            let newInk = newInk()
             let sourceURL = try await store.originalURL(documentID: record.id)
             let title = record.title
             return try await Task.detached(priority: .utility) { () -> Data in
                 let pdf = try WorksheetPages.document(url: sourceURL, manifest: manifest)
                 // Saved ink is unturned; a turned page's ink turns with it (EP62).
                 let shown = try PageInkRotation.displayed(drawings, manifest: manifest, pdf: pdf)
-                return try FlattenedExport.render(source: pdf, drawings: shown, title: title)
+                return try FlattenedExport.render(source: pdf, drawings: shown, title: title, newInk: newInk)
             }.value
         }
     }

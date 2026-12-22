@@ -1,0 +1,177 @@
+import CoreGraphics
+import PencilKit
+
+/// A pen stroke as one filled outline (EP227), for a PDF: the area its nib sweeps, sharp at any zoom.
+///
+/// The nib is an ellipse (a circle for a round pen), and between two samples it sweeps the smallest convex shape round
+/// both of them. The outline runs along the right-hand sides of those shapes, round the nib at the end, back along the
+/// left-hand sides and round the nib at the start, turning about each sample's nib where the sides change direction. That
+/// is the sum of the shapes' borders less the nibs two shapes share, so filled by the nonzero rule it covers exactly
+/// what the nib swept, with no seam and nothing blended twice, however the stroke crosses itself.
+enum InkEngineOutline {
+    /// `stroke`'s outline in page points, before its mask. Empty when it draws nothing.
+    static func path(_ stroke: PKStroke) -> CGPath {
+        let samples = InkEngineStroke.simplified(InkEngineStroke.samples(stroke), tolerance: InkEngineTuning.tolerance)
+        let aspect = InkEngineInkKind(stroke.ink.inkType) == .fountain ? CGFloat(InkEngineNib.fountainAspect) : 1
+        return path(samples.map { Nib($0, aspect: aspect, transform: stroke.transform) })
+    }
+
+    /// The nib at one sample, in page points: an ellipse `long` by `short` (half axes) whose long axis lies along `axis`.
+    struct Nib {
+        var center: CGPoint
+        var long: CGFloat
+        var short: CGFloat
+        var axis: CGFloat
+
+        init(_ sample: InkEngineSample, aspect: CGFloat, transform t: CGAffineTransform) {
+            center = sample.location.applying(t)
+            long = CGFloat(InkEngineNib.radius(size: sample.size)) * sqrt(abs(t.a * t.d - t.b * t.c))
+            short = long * aspect
+            let x = cos(sample.azimuth), y = sin(sample.azimuth)
+            axis = atan2(t.b * x + t.d * y, t.a * x + t.c * y)
+        }
+
+        /// How far the nib reaches from its centre in the direction `angle`.
+        func reach(_ angle: CGFloat) -> CGFloat {
+            hypot(long * cos(angle - axis), short * sin(angle - axis))
+        }
+
+        /// The ellipse's own angle at the point whose outward direction is `angle`, within a quarter turn of it.
+        func parameter(_ angle: CGFloat) -> CGFloat {
+            let turned = angle - axis
+            return turned + InkEngineOutline.wrapped(atan2(short * sin(turned), long * cos(turned)) - turned)
+        }
+
+        func point(_ parameter: CGFloat) -> CGPoint {
+            let x = long * cos(parameter), y = short * sin(parameter)
+            return CGPoint(x: center.x + x * cos(axis) - y * sin(axis), y: center.y + x * sin(axis) + y * cos(axis))
+        }
+
+        /// The direction the ellipse runs in at `parameter`, scaled as a Bézier curve's handle needs it.
+        func tangent(_ parameter: CGFloat) -> CGPoint {
+            let x = -long * sin(parameter), y = short * cos(parameter)
+            return CGPoint(x: x * cos(axis) - y * sin(axis), y: x * sin(axis) + y * cos(axis))
+        }
+    }
+
+    /// The two straight sides of the shape round two nibs: the direction of travel, and how far to its right and left the
+    /// direction each side faces lies. An ellipse can make the two differ.
+    private struct Sides {
+        var heading: CGFloat
+        var right: CGFloat
+        var left: CGFloat
+
+        /// Nil when the shape has no two such sides: one nib lies inside the other, or they turn about one spot.
+        init?(_ a: Nib, _ b: Nib) {
+            let dx = b.center.x - a.center.x, dy = b.center.y - a.center.y, distance = hypot(dx, dy)
+            guard distance > 1e-6 else { return nil }
+            heading = atan2(dy, dx)
+            guard let right = Self.side(a, b, heading, distance, -1), let left = Self.side(a, b, heading, distance, 1) else { return nil }
+            self.right = right
+            self.left = left
+        }
+
+        /// Where both nibs reach equally far, `sign` side of the heading: a line there touches both.
+        private static func side(_ a: Nib, _ b: Nib, _ heading: CGFloat, _ distance: CGFloat, _ sign: CGFloat) -> CGFloat? {
+            var angle = CGFloat.pi / 2
+            for _ in 0..<24 {
+                let outward = heading + sign * angle
+                let share = (a.reach(outward) - b.reach(outward)) / distance
+                guard abs(share) < 1 else { return nil }
+                let next = acos(share)
+                if abs(next - angle) < 1e-6 { return next }
+                angle = next
+            }
+            return nil
+        }
+    }
+
+    static func path(_ nibs: [Nib]) -> CGPath {
+        let path = CGMutablePath()
+        let nibs = nibs.filter { $0.long > 0 }
+        guard let first = nibs.first else { return path }
+        var run = [first], sides: [Sides] = [], covered = false
+        for nib in nibs.dropFirst() {
+            if let side = Sides(run[run.count - 1], nib) {
+                run.append(nib)
+                sides.append(side)
+            } else {
+                // Pressing or turning on the spot: that shape is added whole, and the outline starts again after it.
+                add(run, sides, covered: true, to: path)
+                addHull(run[run.count - 1], nib, to: path)
+                run = [nib]; sides = []; covered = true
+            }
+        }
+        add(run, sides, covered: covered, to: path)
+        return path
+    }
+
+    /// Adds the outline of `run`. A single nib that a neighbouring shape already covers needs none.
+    private static func add(_ run: [Nib], _ sides: [Sides], covered: Bool, to path: CGMutablePath) {
+        guard let start = run.first, let end = run.last else { return }
+        guard let first = sides.first, let last = sides.last else {
+            if !covered {
+                path.move(to: rounded(start.point(start.parameter(0))))
+                addArc(start, from: 0, by: 2 * .pi, to: path)
+                path.closeSubpath()
+            }
+            return
+        }
+        path.move(to: rounded(start.point(start.parameter(first.heading - first.right))))
+        for i in sides.indices {
+            let side = sides[i], nib = run[i + 1], from = side.heading - side.right
+            path.addLine(to: rounded(nib.point(nib.parameter(from))))
+            if i + 1 < sides.count {
+                let next = sides[i + 1]
+                addArc(nib, from: from, by: wrapped(next.heading - side.heading) + side.right - next.right, to: path)
+            }
+        }
+        addArc(end, from: last.heading - last.right, by: last.right + last.left, to: path)
+        for i in sides.indices.reversed() {
+            let side = sides[i], nib = run[i], from = side.heading + side.left
+            path.addLine(to: rounded(nib.point(nib.parameter(from))))
+            if i > 0 {
+                let next = sides[i - 1]
+                addArc(nib, from: from, by: wrapped(next.heading - side.heading) + next.left - side.left, to: path)
+            }
+        }
+        addArc(start, from: first.heading + first.left, by: 2 * .pi - first.left - first.right, to: path)
+        path.closeSubpath()
+    }
+
+    /// Carries the outline round `nib` from the outward direction `from`, turning by `turn` (the outline is already there).
+    private static func addArc(_ nib: Nib, from: CGFloat, by turn: CGFloat, to path: CGMutablePath) {
+        let start = nib.parameter(from), sweep = nib.parameter(from + turn) - start
+        // Too slight to see as a curve: the next side starts from there.
+        if nib.long * (1 - cos(min(abs(sweep), .pi) / 2)) < 0.004 {
+            let end = nib.point(start + sweep), now = path.currentPoint
+            if hypot(end.x - now.x, end.y - now.y) > 0.01 { path.addLine(to: rounded(end)) }
+            return
+        }
+        let parts = Int((abs(sweep) / (.pi / 2)).rounded(.up)), part = sweep / CGFloat(parts), handle = 4 / 3 * tan(part / 4)
+        for i in 0..<parts {
+            let a = start + part * CGFloat(i), b = a + part
+            let from = nib.point(a), to = nib.point(b), leaving = nib.tangent(a), arriving = nib.tangent(b)
+            path.addCurve(to: rounded(to), control1: rounded(CGPoint(x: from.x + leaving.x * handle, y: from.y + leaving.y * handle)),
+                          control2: rounded(CGPoint(x: to.x - arriving.x * handle, y: to.y - arriving.y * handle)))
+        }
+    }
+
+    /// The smallest convex shape round two nibs, whatever their sizes and directions, wound as the outline is.
+    private static func addHull(_ a: Nib, _ b: Nib, to path: CGMutablePath) {
+        let steps = 48
+        path.addLines(between: (0..<steps).map { step in
+            let angle = CGFloat(step) / CGFloat(steps) * 2 * .pi, x = cos(angle), y = sin(angle)
+            let farther = a.center.x * x + a.center.y * y + a.reach(angle) > b.center.x * x + b.center.y * y + b.reach(angle) ? a : b
+            return rounded(farther.point(farther.parameter(angle)))
+        })
+        path.closeSubpath()
+    }
+
+    /// To a hundredth of a point, which is all a PDF needs and keeps it small.
+    private static func rounded(_ p: CGPoint) -> CGPoint {
+        CGPoint(x: (p.x * 100).rounded() / 100, y: (p.y * 100).rounded() / 100)
+    }
+
+    fileprivate static func wrapped(_ angle: CGFloat) -> CGFloat { angle - 2 * .pi * (angle / (2 * .pi)).rounded() }
+}
