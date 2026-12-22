@@ -188,7 +188,16 @@ extension DeviceDrawingStressTests {
                 return InkEngineMemory.megabytes(InkEngineMemory.footprintBytes() ?? 0)
             }.max() ?? 0
         }
-        let baseline = highest { pdf.scaleFactor = fit * $0 }
+        // What earlier scenarios used is still being given back: wait until the footprint has stopped falling.
+        var lowest = Double.infinity
+        let settled = CACurrentMediaTime() + 15
+        while CACurrentMediaTime() < settled {
+            StressPage.pump(1)
+            let now = InkEngineMemory.megabytes(InkEngineMemory.footprintBytes() ?? 0)
+            if now > lowest - 0.5 { break }
+            lowest = now
+        }
+        let before = highest { pdf.scaleFactor = fit * $0 }
         let canvas = InkEngineCanvas(page: InkEnginePage(size: InkEngineSynthetic.a3), renderer: try InkEngineRenderer())
         canvas.frame = host.view.bounds
         host.view.addSubview(canvas)
@@ -205,6 +214,12 @@ extension DeviceDrawingStressTests {
         host.view.addSubview(pencil)
         let pencilFit = pencil.minimumZoomScale
         let pencilKit = highest { pencil.zoomScale = pencilFit * $0 }
+        pencil.removeFromSuperview()
+        StressPage.pump(1)
+        // The PDF-only page again: were memory from earlier still going, the first reading would be too high and hide the
+        // engine's own, so the lower of the two is the baseline.
+        let after = highest { pdf.scaleFactor = fit * $0 }
+        let baseline = min(before, after)
         var result = InkEngineResult(tool: "engine.memory", title: "Ink engine, memory above a PDF-only page", began: began)
         result.passMark("memory above a PDF-only page", engine - baseline, unit: "MB", atMost: InkEnginePassMarks.memoryAboveBaselineMB)
         result.report("PencilKit's canvas above the same page", pencilKit - baseline, unit: "MB")
@@ -213,10 +228,10 @@ extension DeviceDrawingStressTests {
         result.metrics["pencilKitAboveBaselineMB"] = pencilKit - baseline
         result.metrics["baselineMB"] = baseline
         result.metrics["enginePageBuffersMB"] = ownBuffers
+        result.notes.append(String(format: "the PDF-only page read %.1f MB before and %.1f MB after; the lower is the baseline", before, after))
         result.notes.append(String(format: "the engine's page (%d strokes) holds %.1f MB of its own buffers; the rest is the screen's", canvas.strokeCount, ownBuffers))
         result.notes.append("PencilKit is measured after the engine in the same run; some of its memory is held outside the app and is not counted")
         result.record()
-        pencil.removeFromSuperview()
         host.close()
     }
 
@@ -282,6 +297,10 @@ final class InkEngineStage: StressWindow {
     private var frames = InkEngineFrameClock()
     private var link: CADisplayLink?
     var frameGaps: InkEngineSeries { frames.gaps }
+    /// When the longest gap between frames began, in seconds from the first frame.
+    var longestGapAt: Double? {
+        zip(frames.times, frames.times.dropFirst()).max { $0.1 - $0.0 < $1.1 - $1.0 }.map { $0.0 - frames.times[0] }
+    }
 
     init(strokes: [PKStroke]) throws {
         canvas = InkEngineCanvas(page: InkEnginePage(size: InkEngineSynthetic.a3), renderer: try InkEngineRenderer())
@@ -457,10 +476,12 @@ private struct InkEngineResult {
     mutating func frames(_ stage: InkEngineStage) {
         let gaps = stage.frameGaps
         metrics["longestFrameGapMs"] = gaps.max
+        metrics["longestFrameGapAtS"] = stage.longestGapAt
         metrics["frameGapP95Ms"] = gaps.p95
         metrics["frames"] = Double(gaps.count + 1)
         let worst = gaps.max ?? .infinity
-        check("the main thread never stalls", worst <= StressBounds.longestFrameGap * 1000, "frame gaps \(gaps.summary)")
+        check("the main thread never stalls", worst <= StressBounds.longestFrameGap * 1000,
+              "frame gaps \(gaps.summary), the longest at \(String(format: "%.2f", stage.longestGapAt ?? 0)) s of \(String(format: "%.1f", (stage.frameGaps.values.reduce(0, +)) / 1000)) s")
     }
 
     func record() {
