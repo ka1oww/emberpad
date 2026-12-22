@@ -308,14 +308,15 @@ final class InkSelectionController {
 
     /// Whether a Pencil long-press at `point` (drawing space) on `page` lands
     /// on the loop just lifted there, in time, with ink inside it. Returns the
-    /// page's stroke count to pass to `lassoNewestStroke`, or nil.
+    /// page's stroke count to pass to `lassoNewestStroke`, or nil. A loop pressed before the pause in the writing is
+    /// over still waits on the page's capture canvas (EP217), so the page's strokes are read with those waiting.
     func liftedLoopUnderPress(page: Int, at point: CGPoint) -> Int? {
-        guard let loop = liftedLoop, loop.page == page, clock() - loop.liftedAt <= Self.loopPressWindow,
-              let canvas = host?.canvases[page], canvas.drawing.strokes.count == loop.strokeCount,
-              let stroke = canvas.drawing.strokes.last, loop.isStill(stroke), isLassoLoop(stroke) else { return nil }
+        guard let host, let loop = liftedLoop, loop.page == page, clock() - loop.liftedAt <= Self.loopPressWindow,
+              let strokes = host.canvases[page].map({ host.inkStrokes(of: $0) }), strokes.count == loop.strokeCount,
+              let stroke = strokes.last, loop.isStill(stroke), isLassoLoop(stroke) else { return nil }
         let points = LassoGeometry.drawingPoints(of: stroke)
         guard LassoGeometry.distance(from: point, toPath: points) <= Self.loopPressRadius,
-              !LassoGeometry.selectedIndices(in: PKDrawing(strokes: canvas.drawing.strokes.dropLast()), lasso: points).isEmpty
+              !LassoGeometry.selectedIndices(in: PKDrawing(strokes: strokes.dropLast()), lasso: points).isEmpty
         else { return nil }
         return loop.strokeCount
     }

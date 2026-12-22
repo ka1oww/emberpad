@@ -329,6 +329,100 @@ final class HoldToShapeTests: XCTestCase {
         XCTAssertEqual(page.session.drawing(on: 0).strokes.count, 1, "the loop is not kept")
     }
 
+    // MARK: Circle to lasso: a loop lifted, then pressed (EP225)
+
+    /// The ink in the loop is still waiting with it: written, circled and pressed without a pause.
+    func testALoopPressedBeforeThePauseEndsSelectsInkStillWaitingWithIt() throws {
+        try pressLoop(wordLandedFirst: false)
+    }
+
+    /// The ink in the loop is already on the page; only the loop is waiting.
+    func testALoopPressedBeforeThePauseEndsSelectsInkAlreadyOnThePage() throws {
+        try pressLoop(wordLandedFirst: true)
+    }
+
+    /// Round writing with no press on it stays ink: a circled bracket, an "o", and a dot put on the circle's line.
+    func testRoundWritingWithNoPressStaysInk() throws {
+        let page = try holdPage()
+        self.page = page
+        page.bracket(0, row: 0)
+        write(Self.loop(center: CGPoint(x: 74, y: 110), radius: 60), on: page)
+        write(Self.loop(center: CGPoint(x: 300, y: 110), radius: 7), on: page)
+        page.settle()
+        XCTAssertNil(page.controller.inkSelection.selection)
+        XCTAssertEqual(page.session.drawing(on: 0).strokes.count, 3, "the bracket, the circle and the o")
+
+        write(Self.loop(center: CGPoint(x: 74, y: 110), radius: 60), on: page)
+        var pencil = page.pencil()
+        pencil.down(at: CGPoint(x: 134, y: 110))
+        pencil.hold(0.1)
+        pencil.lift()
+        page.settle()
+        XCTAssertNil(page.controller.inkSelection.selection, "a short touch is not a press")
+        XCTAssertEqual(page.session.drawing(on: 0).strokes.count, 5, "the second circle and the dot are kept")
+    }
+
+    /// EP225: the pen's strokes wait on the page's capture canvas until the writing pauses (EP217), and a press on a
+    /// loop still waiting there found no loop: it selected nothing and left the loop and a dot as ink. The pause is
+    /// kept from ending before the press, however slow the machine.
+    private func pressLoop(wordLandedFirst: Bool, file: StaticString = #filePath, line: UInt = #line) throws {
+        let page = try holdPage()
+        self.page = page
+        page.bracket(0, row: 0)
+        page.bracket(1, row: 0)
+        if wordLandedFirst { page.settle() }
+        write(Self.loop(center: CGPoint(x: 94, y: 110), radius: 70), on: page)
+        page.controller.inkTiming.lastLift = CACurrentMediaTime() + 60
+        let deadline = Date().addingTimeInterval(5)
+        while page.controller.inkStrokes(of: page.canvas).count < 3, Date() < deadline { HoldPage.turn(0.01) }
+        page.controller.inkTiming.lastLift = CACurrentMediaTime() + 60
+        XCTAssertEqual(page.controller.inkStrokes(of: page.canvas).count, 3, "PencilKit committed the loop", file: file, line: line)
+        XCTAssertEqual(page.canvas.drawing.strokes.count, wordLandedFirst ? 2 : 0, "the loop still waits", file: file, line: line)
+
+        var pencil = page.pencil()
+        pencil.down(at: CGPoint(x: 164, y: 110))
+        pencil.hold(HoldTracker.duration + 0.15)
+        XCTAssertEqual(page.controller.inkSelection.selection?.indices, [0, 1], "the press selects the ink inside", file: file, line: line)
+        pencil.lift()
+        page.settle()
+        XCTAssertEqual(page.controller.inkSelection.selection?.indices, [0, 1], "still selected after the lift", file: file, line: line)
+        XCTAssertEqual(page.canvas.drawing.strokes.count, 2, "no loop and no dot on the page", file: file, line: line)
+        XCTAssertEqual(page.session.drawing(on: 0).strokes.count, 2, "nor in the saved page", file: file, line: line)
+        // The writing's own live copies may stay until the page's tiles show it; nothing else may.
+        let written = page.canvas.drawing.strokes.map(\.path.creationDate)
+        let stray = page.liveStrokes.filter { live in
+            !written.contains { abs($0.timeIntervalSince(live.path.creationDate)) <= LivePenStrokes.sameCreation }
+        }
+        XCTAssertEqual(stray.map(\.renderBounds), [], "nor drawn by the live pen", file: file, line: line)
+
+        let undo = try XCTUnwrap(page.canvas.undoManager, file: file, line: line)
+        XCTAssertFalse(undo.canRedo, "the loop never comes back on redo", file: file, line: line)
+        for left in [1, 0] {
+            undo.undo()
+            XCTAssertEqual(page.canvas.drawing.strokes.count, left, "each undo takes one stroke of the writing", file: file, line: line)
+        }
+        XCTAssertFalse(undo.canUndo, file: file, line: line)
+        undo.redo()
+        undo.redo()
+        XCTAssertEqual(page.canvas.drawing.strokes.count, 2, "redo brings back the writing", file: file, line: line)
+        XCTAssertFalse(undo.canRedo, "and not the loop", file: file, line: line)
+    }
+
+    private func write(_ points: [CGPoint], on page: HoldPage) {
+        var pencil = page.pencil()
+        pencil.down(at: points[0])
+        for point in points.dropFirst() { pencil.move(to: point) }
+        pencil.lift()
+    }
+
+    /// A circle that closes a little past its start.
+    private static func loop(center: CGPoint, radius: CGFloat) -> [CGPoint] {
+        (0...48).map { k -> CGPoint in
+            let angle = CGFloat(k) / 48 * (2 * .pi + 0.08)
+            return CGPoint(x: center.x + radius * cos(angle), y: center.y + radius * sin(angle))
+        }
+    }
+
     // MARK: Recognition (pure)
 
     func testHeldShapeRecognitionKeepsLinesAndMarksForTheCaller() {
