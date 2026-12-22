@@ -21,6 +21,8 @@ final class InkEngineCanvas: UIView {
     let renderer: InkEngineRenderer
     private(set) var page: InkEnginePage
     private var pageBuffers: InkEngineRenderer.Buffers?
+    /// The strokes the screen shows, kept while neither the page nor the view changes: most frames of writing.
+    private var shown: (generation: Int, count: Int, rect: CGRect, strokes: [Int])?
 
     var tool: Tool = .pen
     /// EmberPad's pen widths are 1.5, 2.5 and 4; its highlighter's 7.5, 8 and 19.6.
@@ -64,6 +66,8 @@ final class InkEngineCanvas: UIView {
     private(set) var redrawTotal = InkEngineSeries()
     /// How long each frame waited for the display to hand back a buffer to draw in.
     private(set) var drawableWait = InkEngineSeries()
+    /// Display frames for which the system gave the page the Pencil's samples late in the frame, as `lowLatency` asks.
+    private(set) var lowLatencyFrames = 0
     private(set) var pinchClock = InkEngineFrameClock()
     private(set) var pinchRedraw = InkEngineSeries()
     private var pinching = false
@@ -83,7 +87,8 @@ final class InkEngineCanvas: UIView {
         metalLayer.device = renderer.device
         metalLayer.pixelFormat = renderer.pixelFormat
         metalLayer.framebufferOnly = true
-        metalLayer.maximumDrawableCount = 2
+        // One more than the two a frame needs, so a frame the display is slow to take back never holds up the main thread.
+        metalLayer.maximumDrawableCount = 3
         metalLayer.presentsWithTransaction = false
         metalLayer.isOpaque = false
         // Over the white paper the ink multiplies, as `PageInkView` lays PencilKit's ink over the PDF.
@@ -101,6 +106,7 @@ final class InkEngineCanvas: UIView {
     func load(_ strokes: [PKStroke]) {
         page = InkEnginePage(size: page.size, strokes: strokes.map { InkEngineStroke($0) })
         pageBuffers = nil
+        shown = nil
         undo = []
         writtenStrokes = []
         setNeedsRedraw()
@@ -136,6 +142,7 @@ final class InkEngineCanvas: UIView {
         redrawCPU = InkEngineSeries()
         redrawTotal = InkEngineSeries()
         drawableWait = InkEngineSeries()
+        lowLatencyFrames = 0
         pinchClock.reset()
         pinchRedraw = InkEngineSeries()
         onNumbers?()
@@ -362,12 +369,17 @@ final class InkEngineCanvas: UIView {
             let link = UIUpdateLink(view: self)
             link.wantsLowLatencyEventDispatch = true
             link.wantsImmediatePresentation = true
+            // Where a CADisplayLink's own callback comes, which is when the stress test reads PencilKit's ink.
+            link.addAction(to: .beforeCADisplayLinkDispatch) { [weak self] _, _ in
+                self?.ledger.displayFrame(at: CACurrentMediaTime())
+            }
             link.addAction(to: .beforeLowLatencyCATransactionCommit) { [weak self] _, _ in
                 self?.frame()
             }
             link.addAction(to: .beforeCATransactionCommit) { [weak self] _, info in
                 // The Pencil's newest samples come later in this update: it is drawn once, after them.
-                if !info.isLowLatencyEventDispatchConfirmed { self?.frame() }
+                guard let self else { return }
+                if info.isLowLatencyEventDispatchConfirmed { self.lowLatencyFrames += 1 } else { self.frame() }
             }
             // Only once it has actions: UIKit stops the app if a link without any asks for this.
             link.requiresContinuousUpdates = true
@@ -388,11 +400,13 @@ final class InkEngineCanvas: UIView {
         updateLink = nil
     }
 
-    @objc private func tick(_ link: CADisplayLink) { frame() }
+    @objc private func tick(_ link: CADisplayLink) {
+        ledger.displayFrame(at: CACurrentMediaTime())
+        frame()
+    }
 
     /// Draws a frame when something changed since the last one.
     private func frame() {
-        ledger.displayFrame(at: CACurrentMediaTime())
         if pinchTest != nil { stepPinchTest(at: CACurrentMediaTime()) }
         guard dirty, bounds.width > 0 else {
             if pinchTest == nil, !ledger.awaitsDisplay { keepFrames(false) }
@@ -413,7 +427,7 @@ final class InkEngineCanvas: UIView {
         let scale = contentScaleFactor
         let view = InkEngineRenderer.View(origin: CGPoint(x: -offset.x / zoom, y: -offset.y / zoom), scale: zoom * scale,
                                           pixels: metalLayer.drawableSize)
-        var layers = [InkEngineRenderer.Layer(buffers: onPage, strokes: page.strokes(in: view.rect))]
+        var layers = [InkEngineRenderer.Layer(buffers: onPage, strokes: strokesShown(in: view.rect))]
         let extra = [liveStroke(), ring].compactMap { $0 }
         if !extra.isEmpty { layers.append(.init(buffers: renderer.buffers(for: extra), strokes: nil)) }
         // The page's paper is the white view behind; outside the page, a grey margin.
@@ -455,6 +469,14 @@ final class InkEngineCanvas: UIView {
         #endif
         commandBuffer.present(drawable)
         commandBuffer.commit()
+    }
+
+    /// `page.strokes(in: rect)`, looked for again only when a stroke came or went or the view moved.
+    func strokesShown(in rect: CGRect) -> [Int] {
+        if let shown, shown.generation == page.generation, shown.count == page.strokes.count, shown.rect == rect { return shown.strokes }
+        let strokes = page.strokes(in: rect)
+        shown = (page.generation, page.strokes.count, rect, strokes)
+        return strokes
     }
 
     private func numbersChanged() {

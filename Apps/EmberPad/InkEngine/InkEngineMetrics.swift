@@ -7,6 +7,9 @@ import Foundation
 enum InkEnginePassMarks {
     /// Pen to ink, 95th percentile, in milliseconds (`InkEngineLatencyLedger.penToInk`).
     static let penToInkP95Ms: Double = 28
+    /// Pen to the screen itself, 95th percentile, in milliseconds: two frames at 60 Hz (EP222 report, section 4). Shown
+    /// beside the pass marks; the spike is not failed on it.
+    static let penToScreenP95Ms: Double = 33
     /// Redrawing the visible screen, on the iPad Air 4's A14, in milliseconds.
     static let redrawMs: Double = 8
     /// Frames a second while a pinch zooms the page.
@@ -50,7 +53,8 @@ struct InkEngineSeries: Codable, Equatable {
 /// - `penToGPU`: until the GPU has finished drawing it, the part the engine controls;
 /// - `penToInk`: until the first display frame at which the drawn ink can be read. This is how the stress test times
 ///   PencilKit (`StressFrameSampler` looks for ink in PencilKit's surfaces once every display frame), so the two
-///   compare, and it is what the pass mark is set on;
+///   compare, and it is what the pass mark is set on. PencilKit draws into its surfaces as each sample comes; the
+///   engine draws once a display frame, so at 60 Hz without low-latency frames its ink is read a frame later;
 /// - `penToScreen`: until the display shows the frame (`MTLDrawable.presentedTime`), a frame or so later. A device only.
 ///
 /// Times are host seconds (`CACurrentMediaTime`, the clock `UITouch` uses).

@@ -50,7 +50,7 @@ extension DeviceDrawingStressTests {
         var result = InkEngineResult(tool: tool, title: title, began: stage.began)
         result.passMark("pen to ink", ledger.penToInk, atMost: InkEnginePassMarks.penToInkP95Ms)
         result.passMark("visible-screen redraw", canvas.redrawTotal, atMost: InkEnginePassMarks.redrawMs)
-        result.report("pen to screen", ledger.penToScreen)
+        result.report("pen to screen", ledger.penToScreen, target: InkEnginePassMarks.penToScreenP95Ms)
         result.report("pen to GPU done", ledger.penToGPU)
         result.report("redraw, GPU part", canvas.redrawGPU)
         result.report("redraw, CPU part", canvas.redrawCPU)
@@ -62,6 +62,9 @@ extension DeviceDrawingStressTests {
         result.metrics["penToScreenP50Ms"] = ledger.penToScreen.p50
         result.metrics["penToScreenP95Ms"] = ledger.penToScreen.p95
         result.metrics["redrawP95Ms"] = canvas.redrawTotal.p95
+        result.metrics["redrawGPUP95Ms"] = canvas.redrawGPU.p95
+        result.metrics["lowLatencyFrames"] = Double(canvas.lowLatencyFrames)
+        result.notes.append("the system gave low-latency frames for \(canvas.lowLatencyFrames) of \(canvas.redrawTotal.count) drawn")
         result.frames(stage)
         let count = canvas.strokeCount - stage.loaded
         result.check("every stroke is on the page", count == written, "\(count) of \(written) strokes")
@@ -439,8 +442,11 @@ private struct InkEngineResult {
         check("\(name) looks like PencilKit's", passed, look.description)
     }
 
-    mutating func report(_ name: String, _ series: InkEngineSeries) {
-        readings.append(StressReading(name: "\(name), p50 / p95 / max", value: series.summary, passMark: "-", passed: nil))
+    /// A series with no pass mark; `target` is a time its 95th percentile is hoped to keep to, shown and not failed on.
+    mutating func report(_ name: String, _ series: InkEngineSeries, target: Double? = nil) {
+        readings.append(StressReading(name: "\(name), p50 / p95 / max", value: series.summary,
+                                      passMark: target.map { String(format: "target: p95 at most %g ms", $0) } ?? "-",
+                                      passed: target.flatMap { target in series.p95.map { $0 <= target } }))
     }
 
     mutating func report(_ name: String, _ value: Double?, unit: String) {

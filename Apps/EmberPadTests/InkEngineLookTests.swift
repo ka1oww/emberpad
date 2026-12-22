@@ -196,10 +196,14 @@ final class InkEngineLookTests: XCTestCase {
         let stage = try InkEngineStage(strokes: [])
         defer { stage.close() }
         stage.pen((0...60).map { CGPoint(x: 100 + CGFloat($0) * 3, y: 200) })
-        StressPage.pump(0.3)
+        // Every sample's frame has been drawn and read, however slow the machine.
+        let end = CACurrentMediaTime() + 10
+        while stage.canvas.ledger.penToInk.count < 62, CACurrentMediaTime() < end { StressPage.pump(0.02) }
         XCTAssertEqual(stage.canvas.strokeCount, 1)
         XCTAssertEqual(stage.canvas.ledger.penToInk.count, 62, "every sample is timed once: the touch, 60 moves and the lift")
         XCTAssertGreaterThan(stage.canvas.redrawTotal.count, 0)
+        let everywhere = CGRect(origin: .zero, size: InkEngineSynthetic.a3)
+        XCTAssertEqual(stage.canvas.strokesShown(in: everywhere), [0])
         stage.canvas.tool = .eraser
         stage.pen((0...20).map { CGPoint(x: 190, y: 180 + CGFloat($0) * 2) })
         XCTAssertEqual(stage.canvas.page.cutStrokes, [0])
@@ -208,9 +212,11 @@ final class InkEngineLookTests: XCTestCase {
         stage.canvas.tool = .highlighter
         stage.pen((0...60).map { CGPoint(x: 100 + CGFloat($0) * 3, y: 260) })
         XCTAssertEqual(stage.canvas.writtenStrokes.map(\.ink.inkType), [.fountainPen, .marker])
+        XCTAssertEqual(stage.canvas.strokesShown(in: everywhere), [0, 1], "a stroke just written is drawn from the page")
         stage.canvas.undoLast()
         stage.canvas.undoLast()
         XCTAssertEqual(stage.canvas.strokeCount, 0)
+        XCTAssertEqual(stage.canvas.strokesShown(in: everywhere), [])
         XCTAssertTrue(stage.canvas.writtenStrokes.isEmpty)
     }
 

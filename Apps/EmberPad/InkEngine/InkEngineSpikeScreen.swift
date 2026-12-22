@@ -72,6 +72,7 @@ final class InkEngineSpikeModel: ObservableObject {
             "Pen to GPU done: \(canvas.ledger.penToGPU.summary)"
                 + (canvas.ledger.framesWithoutPresentTime > 0
                     ? " (\(canvas.ledger.framesWithoutPresentTime) frames had no present time)" : ""),
+            "Low-latency frames given by the system: \(canvas.lowLatencyFrames) of \(canvas.redrawTotal.count) drawn",
             "Redraw GPU: \(canvas.redrawGPU.summary)",
             "Redraw CPU (find and encode): \(canvas.redrawCPU.summary); wait for a buffer: \(canvas.drawableWait.summary)",
             "Pinch frame gaps: \(canvas.pinchClock.gaps.summary); redraw while pinching: \(canvas.pinchRedraw.summary)",
