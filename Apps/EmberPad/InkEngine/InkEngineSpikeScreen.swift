@@ -59,7 +59,7 @@ final class InkEngineSpikeModel: ObservableObject {
         readings = [
             InkEngineReading(name: "Pen to ink, p95", value: canvas.ledger.penToInk.p95, unit: "ms",
                              passMark: InkEnginePassMarks.penToInkP95Ms, atMost: true),
-            InkEngineReading(name: "Visible-screen redraw, p95 (GPU)", value: canvas.redrawGPU.p95, unit: "ms",
+            InkEngineReading(name: "Visible-screen redraw, p95", value: canvas.redrawTotal.p95, unit: "ms",
                              passMark: InkEnginePassMarks.redrawMs, atMost: true),
             InkEngineReading(name: "Pinch", value: canvas.pinchClock.fps, unit: "fps",
                              passMark: InkEnginePassMarks.pinchFPS, atMost: false),
@@ -67,12 +67,13 @@ final class InkEngineSpikeModel: ObservableObject {
                              passMark: InkEnginePassMarks.memoryAboveBaselineMB, atMost: true),
         ]
         details = [
-            "Pen to ink: \(canvas.ledger.penToInk.summary)",
+            "Pen to ink (the next display frame can read it): \(canvas.ledger.penToInk.summary)",
+            "Pen to screen (the display shows it): \(canvas.ledger.penToScreen.summary)",
             "Pen to GPU done: \(canvas.ledger.penToGPU.summary)"
                 + (canvas.ledger.framesWithoutPresentTime > 0
                     ? " (\(canvas.ledger.framesWithoutPresentTime) frames had no present time)" : ""),
             "Redraw GPU: \(canvas.redrawGPU.summary)",
-            "Redraw CPU (find and encode): \(canvas.redrawCPU.summary)",
+            "Redraw CPU (find and encode): \(canvas.redrawCPU.summary); wait for a buffer: \(canvas.drawableWait.summary)",
             "Pinch frame gaps: \(canvas.pinchClock.gaps.summary); redraw while pinching: \(canvas.pinchRedraw.summary)",
             String(format: "Memory: footprint %.0f MB, engine GPU buffers %.1f MB",
                    InkEngineMemory.megabytes(footprint), Double(canvas.gpuBytes) / 1_048_576),
@@ -174,12 +175,7 @@ struct InkEngineSideBySide: View {
     private var strokes: (strokes: [PKStroke], rect: CGRect) {
         switch source {
         case 1:
-            let highlights = (0..<4).map { k in
-                InkEngineSynthetic.highlightStroke(from: CGPoint(x: 20, y: 30 + CGFloat(k) * 50),
-                                                   to: CGPoint(x: 380, y: 34 + CGFloat(k) * 50),
-                                                   azimuth: [-0.6, 0, 0.8, 1.57][k], date: Date())
-            }
-            return (highlights, CGRect(x: 0, y: 0, width: 400, height: 220))
+            return (InkEngineSynthetic.highlightSampler(), InkEngineSynthetic.highlightSamplerRect)
         case 2:
             let bounds = written.reduce(CGRect.null) { $0.union($1.renderBounds) }
             return (written, bounds.isNull ? .zero : bounds.insetBy(dx: -4, dy: -4).integral)

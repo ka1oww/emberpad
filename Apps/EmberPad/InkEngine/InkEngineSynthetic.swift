@@ -90,23 +90,38 @@ enum InkEngineSynthetic {
                        creationDate: date)
     }
 
-    /// A highlight as PencilKit records a Pencil marker stroke: the points' size `markerSize`, the Pencil's azimuth.
-    static func highlightStroke(from a: CGPoint, to b: CGPoint, markerSize: CGFloat = markerSize(forWidth: 8),
-                                azimuth: CGFloat = -0.6, color: PlatformColor = highlighterColor, date: Date) -> PKStroke {
-        let length = hypot(b.x - a.x, b.y - a.y)
-        let steps = max(2, Int(length / 2))
-        let points = (0...steps).map { k -> PKStrokePoint in
+    /// A straight highlight from `a` to `b`, in PencilKit's recorded form.
+    static func highlightStroke(from a: CGPoint, to b: CGPoint, width: CGFloat = 8, color: PlatformColor = highlighterColor,
+                                date: Date) -> PKStroke {
+        let steps = max(2, Int(hypot(b.x - a.x, b.y - a.y) / 2))
+        return highlightStroke((0...steps).map { k in
             let t = CGFloat(k) / CGFloat(steps)
-            return PKStrokePoint(location: CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t + 0.6 * sin(t * 13)),
-                                 timeOffset: Double(k) / 240, size: CGSize(width: markerSize, height: markerSize),
-                                 opacity: 1, force: 1, azimuth: azimuth, altitude: .pi / 3)
+            return CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t + 0.6 * sin(t * 13))
+        }, width: width, color: color, date: date)
+    }
+
+    /// A highlight along `path` as PencilKit records a Pencil marker stroke: every point has the tool's `markerSize`
+    /// and, however the Pencil is held, an azimuth square to the direction of travel, so the nib lies across the
+    /// stroke (measured in the Simulator for EP223 with the Pencil held three ways in four directions).
+    static func highlightStroke(_ path: [CGPoint], width: CGFloat, color: PlatformColor = highlighterColor, date: Date)
+        -> PKStroke {
+        let size = markerSize(forWidth: width)
+        let points = path.indices.map { k -> PKStrokePoint in
+            // The direction over a few points either side, so a hand's tremor does not swing the nib.
+            let from = path[max(0, k - 4)], to = path[min(path.count - 1, k + 4)]
+            let direction = from == to ? 0 : atan2(to.y - from.y, to.x - from.x)
+            return PKStrokePoint(location: path[k], timeOffset: Double(k) / 240, size: size, opacity: 1, force: 1,
+                                 azimuth: direction + .pi / 2, altitude: .pi / 4)
         }
         return PKStroke(ink: PKInk(.marker, color: color), path: PKStrokePath(controlPoints: points, creationDate: date))
     }
 
-    /// The point size PencilKit records for a marker tool `width` points wide, which then draws `2 × (size − 2)` points
-    /// across at most. Measured in the Simulator for EP223 (`InkEngineLookTests`).
-    static func markerSize(forWidth width: CGFloat) -> CGFloat { width }
+    /// The point size PencilKit records for a marker tool `width` points wide: 5 by 6.95 for 7.5, 5.39 by 7.49 for 8 and
+    /// 14.38 by 19.98 for 19.6 (measured in the Simulator, `InkEngineLookTests`).
+    static func markerSize(forWidth width: CGFloat) -> CGSize {
+        let across = max(0.7749 * width - 0.812, 0.5)
+        return CGSize(width: across, height: 1.39 * across)
+    }
 
     /// Pencil samples along `path`, 1/240 s apart, as `PenFeel` takes them.
     static func pencilPoints(_ path: [CGPoint], force: CGFloat = 1) -> [PKStrokePoint] {
@@ -145,6 +160,26 @@ enum InkEngineSynthetic {
         }
         return out
     }
+
+    /// Highlights for judging the look: each of EmberPad's highlighter widths drawn across, on a slope, down and round
+    /// a curve that crosses itself, laid out in `highlightSamplerRect`.
+    static func highlightSampler(widths: [CGFloat] = [7.5, 8, 19.6]) -> [PKStroke] {
+        let date = Date(timeIntervalSince1970: 1_766_000_000)
+        var out: [PKStroke] = []
+        for (column, width) in widths.enumerated() {
+            let x = 20 + CGFloat(column) * 200
+            out.append(highlightStroke(from: CGPoint(x: x, y: 24), to: CGPoint(x: x + 150, y: 25), width: width, date: date))
+            out.append(highlightStroke(from: CGPoint(x: x, y: 60), to: CGPoint(x: x + 110, y: 130), width: width, date: date))
+            out.append(highlightStroke(from: CGPoint(x: x + 150, y: 50), to: CGPoint(x: x + 151, y: 130), width: width, date: date))
+            out.append(highlightStroke((0...160).map { k in
+                let t = CGFloat(k) / 160 * 2 * .pi
+                return CGPoint(x: x + 80 + 60 * sin(2 * t), y: 220 + 50 * sin(t))
+            }, width: width, date: date))
+        }
+        return out
+    }
+
+    static let highlightSamplerRect = CGRect(x: 0, y: 0, width: 600, height: 300)
 
     /// The box `penSampler` writes in.
     static let samplerRect = CGRect(x: 0, y: 0, width: 420, height: 220)

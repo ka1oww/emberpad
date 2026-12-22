@@ -23,7 +23,7 @@ enum InkEngineInkKind: UInt32, Sendable {
     case round = 0
     /// PencilKit's fountain pen: an elliptical nib whose long axis follows each point's azimuth.
     case fountain = 1
-    /// PencilKit's marker, EmberPad's highlighter: a flatter elliptical nib, see-through, never darker where the
+    /// PencilKit's marker, EmberPad's highlighter: a chisel nib, see-through, never darker where the
     /// stroke crosses itself.
     case highlighter = 2
     /// The eraser's outline, drawn by the engine (not ink).
@@ -47,14 +47,15 @@ enum InkEngineNib {
     /// The fountain pen's nib: its short axis over its long one. PencilKit's fountain pen draws a line a quarter as
     /// wide along its azimuth as across it (0.54 against 2.00 at size 3, 1.46 at 45 degrees: an ellipse).
     static let fountainAspect: Float = 0.25
-    /// The marker's nib, short axis over long.
-    nonisolated(unsafe) static var markerAspect: Float = 0.36
-    /// The marker's opacity where its nib lies across the stroke (widest), and along it (thinnest), as a share of
-    /// the ink's alpha. PencilKit lays about as much ink down whichever way the nib lies, so a wide line is paler.
-    static let markerOpacityAcross: Float = 0.74
-    static let markerOpacityAlong: Float = 0.98
-    /// The marker's radius as a share of the fountain pen's for the same size: its edge is soft.
-    nonisolated(unsafe) static var markerRadiusScale: Float = 0.89
+    /// The marker's nib: a stadium `markerLength` × the point size's height long (along the azimuth) and
+    /// `markerThickness` × its width thick. Fitted to PencilKit's render for EP223 at EmberPad's three highlighter widths,
+    /// the nib across the stroke.
+    nonisolated(unsafe) static var markerLength: Float = 1.43
+    nonisolated(unsafe) static var markerThickness: Float = 0.65
+    /// How much ink the marker lays down while it travels its own thickness, for a point size of 0, and how much more
+    /// for each point of size. The ink's opacity there is `1 - exp(-ink)` of its alpha: 0.66 at size 5.
+    nonisolated(unsafe) static var markerInk: Float = 1.0
+    nonisolated(unsafe) static var markerInkPerSize: Float = 0.035
 
     /// The direction of the nib's long axis for a point's `azimuth`, in the stroke's own space (y down).
     static func axis(azimuth: CGFloat) -> SIMD2<Float> { SIMD2(Float(cos(azimuth)), Float(sin(azimuth))) }
@@ -67,22 +68,26 @@ enum InkEngineTuning {
     nonisolated(unsafe) static var spacingPerRadius: CGFloat = 1
     nonisolated(unsafe) static var minimumSpacing: CGFloat = 1
     nonisolated(unsafe) static var maximumSpacing: CGFloat = 3
-    /// How many neighbouring pieces either side a pixel is shared with, for the pen and for the highlighter.
+    /// How far, in page points, a piece may stand off the samples it replaces, in place and in nib radius: where a
+    /// stroke runs straight one long piece draws what several short ones would. A fifth of a pixel at 4x zoom.
+    nonisolated(unsafe) static var tolerance: CGFloat = 0.025
+    /// How many neighbouring pieces either side a pixel is shared with.
     nonisolated(unsafe) static var penWindow: UInt32 = 1
-    nonisolated(unsafe) static var highlighterWindow: UInt32 = 3
+
+    /// How many pixels an edge fades over.
+    nonisolated(unsafe) static var edgePixels: Float = 1.3
 
     static func spacing(radius: CGFloat) -> CGFloat {
         min(max(radius * spacingPerRadius, minimumSpacing), maximumSpacing)
     }
-
-    static func window(kind: InkEngineInkKind) -> UInt32 { kind == .highlighter ? highlighterWindow : penWindow }
 }
 
 /// One piece of a stroke as the GPU reads it. The layout is the shader's `Piece`.
 struct InkEnginePiece: Equatable {
     var a: SIMD2<Float>
     var b: SIMD2<Float>
-    /// The nib's long semi-axis at `a` and at `b`, in page points.
+    /// The nib's long semi-axis at `a` and at `b`, in page points. (A marker's piece holds its chisel nib here and in
+    /// `aspect` instead: see `markerPieces`.)
     var ra: Float
     var rb: Float
     /// The nib's long axis (a unit vector), and its short axis over its long one (1 for a round nib).
@@ -140,7 +145,40 @@ struct InkEngineStroke {
         let spacing = InkEngineTuning.spacing(radius: CGFloat(InkEngineNib.radius(size: widest)))
         let samples = Array(stroke.path.interpolatedPoints(by: .distance(spacing)))
         self.init(kind: kind, color: InkEngineColor.rgba(stroke.ink.color),
-                  pieces: Self.pieces(samples.map { InkEngineSample($0) }, kind: kind, transform: stroke.transform))
+                  pieces: Self.pieces(Self.simplified(samples.map { InkEngineSample($0) }, tolerance: InkEngineTuning.tolerance),
+                                      kind: kind, transform: stroke.transform))
+    }
+
+    /// `samples` without the ones a straight, evenly widening piece between their neighbours already passes through,
+    /// within `tolerance` page points, and while the nib hardly turns.
+    static func simplified(_ samples: [InkEngineSample], tolerance: CGFloat, longest: Int = 24) -> [InkEngineSample] {
+        guard samples.count > 2, tolerance > 0 else { return samples }
+        var kept = [samples[0]]
+        var start = 0
+        while start < samples.count - 1 {
+            var end = start + 1
+            while end + 1 < samples.count, end + 1 - start <= longest, fits(samples, start, end + 1, tolerance) { end += 1 }
+            kept.append(samples[end])
+            start = end
+        }
+        return kept
+    }
+
+    private static func fits(_ samples: [InkEngineSample], _ from: Int, _ to: Int, _ tolerance: CGFloat) -> Bool {
+        let a = samples[from], b = samples[to]
+        // The nib may turn about 8 degrees over a piece.
+        guard abs(cos(a.azimuth - b.azimuth)) > 0.99 else { return false }
+        let dx = b.location.x - a.location.x, dy = b.location.y - a.location.y
+        let length = hypot(dx, dy)
+        guard length > 1e-6 else { return false }
+        for i in (from + 1)..<to {
+            let s = samples[i]
+            let x = s.location.x - a.location.x, y = s.location.y - a.location.y
+            let along = (x * dx + y * dy) / (length * length)
+            guard along >= 0, along <= 1, abs(x * dy - y * dx) / length <= tolerance,
+                  abs(a.size + (b.size - a.size) * along - s.size) <= tolerance else { return false }
+        }
+        return true
     }
 
     /// The eraser's outline: a grey ring of `radius` page points about `center`, a pixel and a half wide.
@@ -155,19 +193,18 @@ struct InkEngineStroke {
     static func pieces(_ samples: [InkEngineSample], kind: InkEngineInkKind, transform: CGAffineTransform = .identity)
         -> [InkEnginePiece] {
         guard let first = samples.first else { return [] }
+        if kind == .highlighter { return markerPieces(samples, transform: transform) }
         let linear = CGAffineTransform(a: transform.a, b: transform.b, c: transform.c, d: transform.d, tx: 0, ty: 0)
         let scale = Float(sqrt(abs(transform.a * transform.d - transform.b * transform.c)))
         let aspect: Float = switch kind {
         case .fountain: InkEngineNib.fountainAspect
-        case .highlighter: InkEngineNib.markerAspect
-        case .round, .ring: 1
+        case .highlighter, .round, .ring: 1
         }
-        let radiusScale: Float = kind == .highlighter ? InkEngineNib.markerRadiusScale : 1
         func placed(_ s: InkEngineSample) -> (SIMD2<Float>, Float, SIMD2<Float>) {
             let p = s.location.applying(transform)
             let axis = CGPoint(x: cos(s.azimuth), y: sin(s.azimuth)).applying(linear)
             let length = max(hypot(axis.x, axis.y), 1e-6)
-            return (SIMD2(Float(p.x), Float(p.y)), InkEngineNib.radius(size: s.size) * scale * radiusScale,
+            return (SIMD2(Float(p.x), Float(p.y)), InkEngineNib.radius(size: s.size) * scale,
                     SIMD2(Float(axis.x / length), Float(axis.y / length)))
         }
         let placedSamples = samples.map(placed)
@@ -189,6 +226,32 @@ struct InkEngineStroke {
         return pieces
     }
 
+    /// A marker stroke's pieces: `ra` and `rb` are its nib's half length and half thickness, `aspect` the ink it lays
+    /// down for each page point it travels.
+    private static func markerPieces(_ samples: [InkEngineSample], transform: CGAffineTransform) -> [InkEnginePiece] {
+        let linear = CGAffineTransform(a: transform.a, b: transform.b, c: transform.c, d: transform.d, tx: 0, ty: 0)
+        let scale = Float(sqrt(abs(transform.a * transform.d - transform.b * transform.c)))
+        // A tap is a path too short to lay ink down: it is given half a point.
+        let path = samples.count > 1 ? samples : [samples[0], {
+            var end = samples[0]
+            end.location.x += 0.5
+            return end
+        }()]
+        return zip(path, path.dropFirst()).map { from, to in
+            let a = from.location.applying(transform), b = to.location.applying(transform)
+            let one = InkEngineNib.axis(azimuth: from.azimuth), two = InkEngineNib.axis(azimuth: to.azimuth)
+            let mean = simd_dot(one, two) < 0 ? one - two : one + two
+            let turned = CGPoint(x: CGFloat(mean.x), y: CGFloat(mean.y)).applying(linear)
+            let axis = simd_normalize(SIMD2(Float(turned.x), Float(turned.y)))
+            let width = Float(from.size + to.size) / 2, height = Float(from.height + to.height) / 2
+            let thickness = InkEngineNib.markerThickness * width
+            let flow = (InkEngineNib.markerInk + InkEngineNib.markerInkPerSize * width) / thickness
+            return InkEnginePiece(a: SIMD2(Float(a.x), Float(a.y)), b: SIMD2(Float(b.x), Float(b.y)),
+                                  ra: InkEngineNib.markerLength * height * scale / 2, rb: thickness * scale / 2, axis: axis,
+                                  aspect: flow / scale, stroke: 0)
+        }
+    }
+
     static func bounds(of pieces: [InkEnginePiece]) -> CGRect {
         guard let first = pieces.first else { return .null }
         var lo = simd_min(first.a, first.b), hi = simd_max(first.a, first.b), r = max(first.ra, first.rb)
@@ -203,17 +266,34 @@ struct InkEngineStroke {
 
     /// The window of neighbouring pieces a pixel is shared with (see `InkEngineStrokeInfo.window`).
     var window: UInt32 {
-        guard kind != .ring, pieces.count > 1 else { return 0 }
-        return InkEngineTuning.window(kind: kind)
+        guard kind != .ring, kind != .highlighter, pieces.count > 1 else { return 0 }
+        return InkEngineTuning.penWindow
     }
 
-    /// Whether the eraser's capsule from `a` to `b` of `radius` touches this stroke's ink.
+    /// Whether the eraser's capsule from `a` to `b` of `radius` touches ink of this stroke that one earlier cut has not
+    /// already taken whole (rubbing over a bare patch cuts nothing more).
     func touches(_ a: SIMD2<Float>, _ b: SIMD2<Float>, radius: Float) -> Bool {
         let box = CGRect(x: CGFloat(min(a.x, b.x) - radius), y: CGFloat(min(a.y, b.y) - radius),
                          width: CGFloat(abs(a.x - b.x) + 2 * radius), height: CGFloat(abs(a.y - b.y) + 2 * radius))
         guard box.intersects(bounds) else { return false }
         return pieces.contains { piece in
-            InkEngineGeometry.segmentDistance(a, b, piece.a, piece.b) <= radius + max(piece.ra, piece.rb)
+            let nib = max(piece.ra, piece.rb)
+            guard InkEngineGeometry.segmentDistance(a, b, piece.a, piece.b) <= radius + nib else { return false }
+            return !cuts.contains { cut in
+                InkEngineGeometry.pointDistance(piece.a, cut.a, cut.b) <= cut.radius - nib
+                    && InkEngineGeometry.pointDistance(piece.b, cut.a, cut.b) <= cut.radius - nib
+            }
+        }
+    }
+
+    /// Cuts the capsule out. A sweep that carries straight on from the stroke's last cut makes that cut longer instead
+    /// of adding one (`joining`: the last cut is this sweep's own), so a long straight sweep stays a few cuts.
+    mutating func cut(_ new: InkEngineCut, joining: Bool) {
+        if joining, let last = cuts.last, last.radius == new.radius, last.b == new.a, last.a != last.b,
+           InkEngineGeometry.pointDistance(last.b, last.a, new.b) < 0.05, simd_dot(last.b - last.a, new.b - new.a) > 0 {
+            cuts[cuts.count - 1].b = new.b
+        } else {
+            cuts.append(new)
         }
     }
 }
@@ -221,15 +301,17 @@ struct InkEngineStroke {
 /// One point along a stroke: where it is, and the size and azimuth PencilKit draws it with.
 struct InkEngineSample: Equatable {
     var location: CGPoint
+    /// The point size's width. The marker's nib also has a height; every other ink is drawn by the width alone.
     var size: CGFloat
+    var height: CGFloat
     var azimuth: CGFloat
 
-    init(location: CGPoint, size: CGFloat, azimuth: CGFloat) {
-        self.location = location; self.size = size; self.azimuth = azimuth
+    init(location: CGPoint, size: CGFloat, height: CGFloat? = nil, azimuth: CGFloat) {
+        self.location = location; self.size = size; self.height = height ?? size; self.azimuth = azimuth
     }
 
     init(_ point: PKStrokePoint) {
-        self.init(location: point.location, size: point.size.width, azimuth: point.azimuth)
+        self.init(location: point.location, size: point.size.width, height: point.size.height, azimuth: point.azimuth)
     }
 }
 
@@ -289,6 +371,12 @@ struct InkEnginePage {
     private(set) var strokes: [InkEngineStroke] = []
     /// Bumped by every change, so the renderer knows when to send the page to the GPU again.
     private(set) var revision = 0
+    /// Bumped when strokes are taken away, so what the renderer holds of the page no longer begins it.
+    private(set) var generation = 0
+    /// The strokes the eraser has cut, in drawing order.
+    private(set) var cutStrokes: [Int] = []
+    /// How many cuts each stroke had when the eraser came down.
+    private var sweepStart: [Int] = []
     private var grid: [Int: [Int]] = [:]
     private var columns: Int { Int((size.width / Self.cell).rounded(.up)) + 1 }
 
@@ -305,7 +393,10 @@ struct InkEnginePage {
 
     mutating func append(_ stroke: InkEngineStroke) {
         let index = strokes.count
+        var stroke = stroke
+        for i in stroke.pieces.indices { stroke.pieces[i].stroke = UInt32(index) }
         strokes.append(stroke)
+        if !stroke.cuts.isEmpty { cutStrokes.append(index) }
         for key in cells(in: stroke.bounds) { grid[key, default: []].append(index) }
         revision += 1
     }
@@ -314,20 +405,30 @@ struct InkEnginePage {
         guard let last = strokes.popLast() else { return }
         let index = strokes.count
         for key in cells(in: last.bounds) { grid[key]?.removeAll { $0 == index } }
+        cutStrokes.removeAll { $0 == index }
         revision += 1
+        generation += 1
     }
 
     mutating func removeAll() {
         strokes = []
         grid = [:]
+        cutStrokes = []
         revision += 1
+        generation += 1
     }
 
     /// The indices of the strokes whose bounds meet `rect`, in drawing order.
     func strokes(in rect: CGRect) -> [Int] {
-        var seen = Set<Int>()
-        for key in cells(in: rect) { for index in grid[key] ?? [] { seen.insert(index) } }
-        return seen.filter { strokes[$0].bounds.intersects(rect) }.sorted()
+        var seen = [Bool](repeating: false, count: strokes.count)
+        for key in cells(in: rect) { for index in grid[key] ?? [] { seen[index] = true } }
+        return seen.indices.filter { seen[$0] && strokes[$0].bounds.intersects(rect) }
+    }
+
+    /// The eraser comes down: returns how many cuts each stroke has, for `restoreCuts` to take this sweep back.
+    mutating func beginErase() -> [Int] {
+        sweepStart = strokes.map(\.cuts.count)
+        return sweepStart
     }
 
     /// Cuts the eraser's capsule from `a` to `b` (page points) out of every stroke it touches. Returns how many it cut.
@@ -338,22 +439,27 @@ struct InkEnginePage {
                          width: abs(a.x - b.x) + 2 * radius, height: abs(a.y - b.y) + 2 * radius)
         var cut = 0
         for index in strokes(in: box) where strokes[index].touches(fa, fb, radius: r) {
-            strokes[index].cuts.append(InkEngineCut(a: fa, b: fb, radius: r))
+            let joining = index < sweepStart.count && strokes[index].cuts.count > sweepStart[index]
+            strokes[index].cut(InkEngineCut(a: fa, b: fb, radius: r), joining: joining)
             cut += 1
         }
-        if cut > 0 { revision += 1 }
+        if cut > 0 { cutsChanged() }
         return cut
     }
 
-    /// Takes back every cut made since the stroke had `counts[i]` of them (an undo of one eraser sweep).
+    /// Takes back every cut made since the strokes had `counts` of them (an undo of one eraser sweep).
     mutating func restoreCuts(_ counts: [Int]) {
         for (index, count) in counts.enumerated() where index < strokes.count && strokes[index].cuts.count > count {
             strokes[index].cuts.removeLast(strokes[index].cuts.count - count)
         }
-        revision += 1
+        sweepStart = []
+        cutsChanged()
     }
 
-    var cutCounts: [Int] { strokes.map(\.cuts.count) }
+    private mutating func cutsChanged() {
+        cutStrokes = strokes.indices.filter { !strokes[$0].cuts.isEmpty }
+        revision += 1
+    }
 
     private func cells(in rect: CGRect) -> [Int] {
         guard !rect.isNull, !rect.isEmpty || rect.width == 0 else { return [] }

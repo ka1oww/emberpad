@@ -13,6 +13,8 @@ final class PencilTouchStub: UITouch {
     var point: CGPoint
     var time = ProcessInfo.processInfo.systemUptime
     var stubPhase: UITouch.Phase = .began
+    /// How the Pencil is held: upright by default.
+    var tilt: (azimuth: CGFloat, altitude: CGFloat) = (0, .pi / 2)
 
     init(window: UIWindow, view: UIView, at point: CGPoint) {
         stubWindow = window; stubView = view; self.point = point
@@ -28,12 +30,12 @@ final class PencilTouchStub: UITouch {
     override var maximumPossibleForce: CGFloat { 4 }
     override var tapCount: Int { 1 }
     override var majorRadius: CGFloat { 0.5 }
-    override var altitudeAngle: CGFloat { .pi / 2 }
+    override var altitudeAngle: CGFloat { tilt.altitude }
     override func location(in view: UIView?) -> CGPoint { (view ?? stubWindow)?.convert(point, from: nil) ?? point }
     override func preciseLocation(in view: UIView?) -> CGPoint { location(in: view) }
     override func previousLocation(in view: UIView?) -> CGPoint { location(in: view) }
     override func precisePreviousLocation(in view: UIView?) -> CGPoint { location(in: view) }
-    override func azimuthAngle(in view: UIView?) -> CGFloat { 0 }
+    override func azimuthAngle(in view: UIView?) -> CGFloat { tilt.azimuth }
 }
 
 final class PencilEventStub: UIEvent {

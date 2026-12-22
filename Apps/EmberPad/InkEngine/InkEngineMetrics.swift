@@ -5,7 +5,7 @@ import Foundation
 /// EP223 stage 0: the numbers the spike is judged on (EP222 report, section 15), and how they are worked out. The
 /// Device checks screen shows them and the device stress test records them, from the same code.
 enum InkEnginePassMarks {
-    /// Pen to ink, 95th percentile, in milliseconds.
+    /// Pen to ink, 95th percentile, in milliseconds (`InkEngineLatencyLedger.penToInk`).
     static let penToInkP95Ms: Double = 28
     /// Redrawing the visible screen, on the iPad Air 4's A14, in milliseconds.
     static let redrawMs: Double = 8
@@ -44,18 +44,28 @@ struct InkEngineSeries: Codable, Equatable {
     }
 }
 
-/// Pen-to-ink accounting. Each Pencil sample is noted with its own time when it reaches the engine; each frame the
-/// engine draws takes every sample noted since the last frame; when that frame is on the screen its samples' times
-/// to the screen are the pen-to-ink times. Times are host seconds (`CACurrentMediaTime`, the clock `UITouch` uses).
+/// Pen-to-ink accounting. Each Pencil sample is noted with its own time when it reaches the engine, and each frame the
+/// engine draws takes every sample noted since the last frame. Three times are kept for each sample, in milliseconds:
+///
+/// - `penToGPU`: until the GPU has finished drawing it, the part the engine controls;
+/// - `penToInk`: until the first display frame at which the drawn ink can be read. This is how the stress test times
+///   PencilKit (`StressFrameSampler` looks for ink in PencilKit's surfaces once every display frame), so the two
+///   compare, and it is what the pass mark is set on;
+/// - `penToScreen`: until the display shows the frame (`MTLDrawable.presentedTime`), a frame or so later. A device only.
+///
+/// Times are host seconds (`CACurrentMediaTime`, the clock `UITouch` uses).
 struct InkEngineLatencyLedger {
     private(set) var pending: [Double] = []
     private var frames: [Int: [Double]] = [:]
-    private(set) var penToInk = InkEngineSeries()
-    /// From the sample to the frame's GPU work finishing: the part the engine controls.
+    private var drawn: [(samples: [Double], at: Double)] = []
     private(set) var penToGPU = InkEngineSeries()
-    /// Frames shown without a presentation time (a Simulator, or a frame the system dropped): their samples are timed
-    /// to the GPU only.
+    private(set) var penToInk = InkEngineSeries()
+    private(set) var penToScreen = InkEngineSeries()
+    /// Frames shown without a presentation time (a Simulator, or a frame the system dropped).
     private(set) var framesWithoutPresentTime = 0
+
+    /// Whether a drawn sample still waits for the next display frame.
+    var awaitsDisplay: Bool { !drawn.isEmpty || !frames.isEmpty }
 
     mutating func sample(at time: Double) { pending.append(time) }
 
@@ -70,17 +80,24 @@ struct InkEngineLatencyLedger {
     }
 
     mutating func frameCompleted(_ id: Int, gpuDoneAt: Double) {
-        for time in frames[id] ?? [] { penToGPU.add((gpuDoneAt - time) * 1000) }
+        guard let samples = frames.removeValue(forKey: id) else { return }
+        for time in samples { penToGPU.add((gpuDoneAt - time) * 1000) }
+        drawn.append((samples, gpuDoneAt))
     }
 
-    /// Frame `id` reached the screen at `presentedAt` (0 when the system gave no time).
-    mutating func framePresented(_ id: Int, at presentedAt: Double) {
-        guard let times = frames.removeValue(forKey: id) else { return }
+    /// A display frame began at `now`: the ink drawn by then can be read.
+    mutating func displayFrame(at now: Double) {
+        for frame in drawn where frame.at <= now { for time in frame.samples { penToInk.add((now - time) * 1000) } }
+        drawn.removeAll { $0.at <= now }
+    }
+
+    /// A frame that took `samples` reached the screen at `presentedAt` (0 when the system gave no time).
+    mutating func framePresented(_ samples: [Double], at presentedAt: Double) {
         guard presentedAt > 0 else {
             framesWithoutPresentTime += 1
             return
         }
-        for time in times { penToInk.add((presentedAt - time) * 1000) }
+        for time in samples { penToScreen.add((presentedAt - time) * 1000) }
     }
 
     mutating func reset() { self = InkEngineLatencyLedger() }

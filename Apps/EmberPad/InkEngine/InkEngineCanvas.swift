@@ -38,8 +38,10 @@ final class InkEngineCanvas: UIView {
     // Live ink
     let inkRecognizer = LiveInkRecognizer()
     private var written: [PKStrokePoint] = []
+    private var predicted: [PKStrokePoint] = []
     private var writtenStart: TimeInterval = 0
-    private var liveStroke: InkEngineStroke?
+    /// Where in `written` each sample whose force and angle the Pencil will still correct is, by its key.
+    private var estimates: [Int: Int] = [:]
     private var ring: InkEngineStroke?
     private var lastErase: CGPoint?
     private var undo: [Change] = []
@@ -58,6 +60,10 @@ final class InkEngineCanvas: UIView {
     /// The GPU's time to draw the visible screen, and the CPU's time to find and encode it, in milliseconds.
     private(set) var redrawGPU = InkEngineSeries()
     private(set) var redrawCPU = InkEngineSeries()
+    /// The two together, frame by frame: what the redraw pass mark is held against.
+    private(set) var redrawTotal = InkEngineSeries()
+    /// How long each frame waited for the display to hand back a buffer to draw in.
+    private(set) var drawableWait = InkEngineSeries()
     private(set) var pinchClock = InkEngineFrameClock()
     private(set) var pinchRedraw = InkEngineSeries()
     private var pinching = false
@@ -94,20 +100,25 @@ final class InkEngineCanvas: UIView {
     /// Puts `strokes` on the page in place of what it holds.
     func load(_ strokes: [PKStroke]) {
         page = InkEnginePage(size: page.size, strokes: strokes.map { InkEngineStroke($0) })
+        pageBuffers = nil
         undo = []
+        writtenStrokes = []
         setNeedsRedraw()
     }
 
     func clear() {
         page.removeAll()
         undo = []
+        writtenStrokes = []
         setNeedsRedraw()
     }
 
     func undoLast() {
         guard let change = undo.popLast() else { return }
         switch change {
-        case .stroke: page.removeLast()
+        case .stroke:
+            page.removeLast()
+            writtenStrokes.removeLast()
         case .erase(let counts): page.restoreCuts(counts)
         }
         setNeedsRedraw()
@@ -115,14 +126,16 @@ final class InkEngineCanvas: UIView {
 
     var strokeCount: Int { page.strokes.count }
 
-    /// The page's strokes as PencilKit would hold them, for the side-by-side look (only the pen and highlighter
-    /// strokes drawn here, uncut, are known as `PKStroke`s).
+    /// The strokes written here, as EmberPad would hand them to PencilKit, for the side-by-side look. The eraser's
+    /// cuts are not in them.
     private(set) var writtenStrokes: [PKStroke] = []
 
     func resetNumbers() {
         ledger.reset()
         redrawGPU = InkEngineSeries()
         redrawCPU = InkEngineSeries()
+        redrawTotal = InkEngineSeries()
+        drawableWait = InkEngineSeries()
         pinchClock.reset()
         pinchRedraw = InkEngineSeries()
         onNumbers?()
@@ -196,6 +209,7 @@ final class InkEngineCanvas: UIView {
     private func setUpInput() {
         inkRecognizer.strokeTarget = { [weak self] _ in self }
         inkRecognizer.onStroke = { [weak self] event in self?.handle(event) }
+        inkRecognizer.onEstimatedUpdate = { [weak self] samples in self?.correct(samples) }
         addGestureRecognizer(inkRecognizer)
         let pinch = UIPinchGestureRecognizer(target: self, action: #selector(pinched(_:)))
         pinch.allowedTouchTypes = [UITouch.TouchType.direct.rawValue as NSNumber]
@@ -232,9 +246,10 @@ final class InkEngineCanvas: UIView {
         switch event {
         case .began(let samples):
             written = []
+            estimates = [:]
             writtenStart = samples.first?.time ?? CACurrentMediaTime()
             lastErase = nil
-            if tool == .eraser { undo.append(.erase(page.cutCounts)) }
+            if tool == .eraser { undo.append(.erase(page.beginErase())) }
             add(samples, predicted: [], lifted: false)
         case .moved(let samples, let predicted):
             add(samples, predicted: predicted, lifted: false)
@@ -242,17 +257,16 @@ final class InkEngineCanvas: UIView {
             add(samples, predicted: [], lifted: true)
             commit()
         case .cancelled:
-            liveStroke = nil
             ring = nil
             written = []
+            predicted = []
             setNeedsRedraw()
         }
     }
 
     private func add(_ samples: [LiveInkSample], predicted: [LiveInkSample], lifted: Bool) {
-        // The newest sample is what this frame must show: its time is the pen's time for pen to ink.
-        if let newest = samples.last { ledger.sample(at: newest.time) }
-        for sample in samples { written.append(point(sample)) }
+        // Every sample's own time is the pen's time for pen to ink.
+        for sample in samples { ledger.sample(at: sample.time) }
         switch tool {
         case .eraser:
             for sample in samples {
@@ -260,16 +274,37 @@ final class InkEngineCanvas: UIView {
                 page.erase(from: lastErase ?? p, to: p, radius: eraserRadius)
                 lastErase = p
             }
-            ring = lifted ? nil : samples.last.map { ringStroke(at: toPage($0.location)) }
+            ring = lifted ? nil : samples.last.map { InkEngineStroke(ring: toPage($0.location), radius: eraserRadius) }
         case .pen, .highlighter:
-            let path = written + predicted.map(point)
-            liveStroke = path.isEmpty ? nil : InkEngineStroke(pkStroke(path, lifted: lifted))
+            for sample in samples {
+                if let key = sample.estimationUpdateIndex { estimates[key] = written.count }
+                written.append(point(sample))
+            }
+            self.predicted = predicted.map(point)
         }
         setNeedsRedraw()
     }
 
+    /// The Pencil's final force and angle for samples it first only estimated, while the stroke is still being written.
+    private func correct(_ samples: [LiveInkSample]) {
+        for sample in samples {
+            guard let key = sample.estimationUpdateIndex, let k = estimates.removeValue(forKey: key), k < written.count else { continue }
+            let old = written[k]
+            written[k] = PKStrokePoint(location: old.location, timeOffset: old.timeOffset, size: old.size, opacity: old.opacity,
+                                       force: sample.force, azimuth: sample.azimuth, altitude: sample.altitude)
+        }
+        if !samples.isEmpty { setNeedsRedraw() }
+    }
+
+    /// The stroke being written, as it would be committed now, with the Pencil's predicted samples on its end. Made
+    /// once a frame, however many samples the frame brings.
+    private func liveStroke() -> InkEngineStroke? {
+        let path = written + predicted
+        return path.isEmpty || tool == .eraser ? nil : InkEngineStroke(pkStroke(path, lifted: false))
+    }
+
     private func commit() {
-        defer { written = []; liveStroke = nil; ring = nil; setNeedsRedraw() }
+        defer { written = []; predicted = []; ring = nil; setNeedsRedraw() }
         guard tool != .eraser, !written.isEmpty else { return }
         let stroke = pkStroke(written, lifted: true)
         page.append(InkEngineStroke(stroke))
@@ -287,21 +322,10 @@ final class InkEngineCanvas: UIView {
     private func pkStroke(_ path: [PKStrokePoint], lifted: Bool) -> PKStroke {
         let date = Date()
         if tool == .highlighter {
-            let size = InkEngineSynthetic.markerSize(forWidth: highlighterWidth)
-            let points = path.map {
-                PKStrokePoint(location: $0.location, timeOffset: $0.timeOffset, size: CGSize(width: size, height: size),
-                              opacity: 1, force: $0.force, azimuth: $0.azimuth, altitude: $0.altitude)
-            }
-            return PKStroke(ink: PKInk(.marker, color: InkEngineSynthetic.highlighterColor),
-                            path: PKStrokePath(controlPoints: points, creationDate: date))
+            return InkEngineSynthetic.highlightStroke(path.map(\.location), width: highlighterWidth, date: date)
         }
         return PenFeel.stroke(path, color: penColor, settings: PenFeelSettings(), toolWidth: penWidth, lifted: lifted,
                               creationDate: date)
-    }
-
-    /// The eraser's outline, drawn by the engine as a thin grey ring.
-    private func ringStroke(at p: CGPoint) -> InkEngineStroke {
-        InkEngineStroke(ring: p, radius: eraserRadius)
     }
 
     // MARK: Frames
@@ -338,13 +362,15 @@ final class InkEngineCanvas: UIView {
             let link = UIUpdateLink(view: self)
             link.wantsLowLatencyEventDispatch = true
             link.wantsImmediatePresentation = true
-            link.requiresContinuousUpdates = true
-            link.addAction(to: .beforeLowLatencyCATransactionCommit) { [weak self] _, info in
-                self?.frame(at: info.modelTime)
+            link.addAction(to: .beforeLowLatencyCATransactionCommit) { [weak self] _, _ in
+                self?.frame()
             }
             link.addAction(to: .beforeCATransactionCommit) { [weak self] _, info in
-                self?.frame(at: info.modelTime)
+                // The Pencil's newest samples come later in this update: it is drawn once, after them.
+                if !info.isLowLatencyEventDispatchConfirmed { self?.frame() }
             }
+            // Only once it has actions: UIKit stops the app if a link without any asks for this.
+            link.requiresContinuousUpdates = true
             link.isEnabled = true
             updateLink = link
         } else {
@@ -362,13 +388,14 @@ final class InkEngineCanvas: UIView {
         updateLink = nil
     }
 
-    @objc private func tick(_ link: CADisplayLink) { frame(at: link.timestamp) }
+    @objc private func tick(_ link: CADisplayLink) { frame() }
 
     /// Draws a frame when something changed since the last one.
-    private func frame(at now: CFTimeInterval) {
+    private func frame() {
+        ledger.displayFrame(at: CACurrentMediaTime())
         if pinchTest != nil { stepPinchTest(at: CACurrentMediaTime()) }
         guard dirty, bounds.width > 0 else {
-            if pinchTest == nil { keepFrames(false) }
+            if pinchTest == nil, !ledger.awaitsDisplay { keepFrames(false) }
             return
         }
         dirty = false
@@ -377,23 +404,25 @@ final class InkEngineCanvas: UIView {
 
     /// Draws the visible screen now: the page's ink, the stroke being written and the eraser's ring.
     func draw() {
+        let asked = CACurrentMediaTime()
         guard let drawable = metalLayer.nextDrawable(), let commandBuffer = renderer.queue.makeCommandBuffer() else { return }
         let started = CACurrentMediaTime()
-        if pageBuffers?.revision != page.revision {
-            pageBuffers = renderer.buffers(for: page.strokes, revision: page.revision)
-        }
+        drawableWait.add((started - asked) * 1000)
+        let onPage = renderer.buffers(for: page, updating: pageBuffers)
+        pageBuffers = onPage
         let scale = contentScaleFactor
         let view = InkEngineRenderer.View(origin: CGPoint(x: -offset.x / zoom, y: -offset.y / zoom), scale: zoom * scale,
                                           pixels: metalLayer.drawableSize)
-        var layers = [InkEngineRenderer.Layer(buffers: pageBuffers!, strokes: page.strokes(in: view.rect))]
-        let extra = [liveStroke, ring].compactMap { $0 }
-        if !extra.isEmpty { layers.append(.init(buffers: renderer.buffers(for: extra, revision: 0), strokes: nil)) }
+        var layers = [InkEngineRenderer.Layer(buffers: onPage, strokes: page.strokes(in: view.rect))]
+        let extra = [liveStroke(), ring].compactMap { $0 }
+        if !extra.isEmpty { layers.append(.init(buffers: renderer.buffers(for: extra), strokes: nil)) }
         // The page's paper is the white view behind; outside the page, a grey margin.
         piecesDrawn = renderer.encode(layers, view: view, page: page.size, into: drawable.texture,
                                       commandBuffer: commandBuffer)
         frameID += 1
         let id = frameID
-        let encoded = ledger.frameEncoded(id)
+        let samples = ledger.pending
+        ledger.frameEncoded(id)
         let cpuMs = (CACurrentMediaTime() - started) * 1000
         let wasPinching = pinching
         commandBuffer.addCompletedHandler { [weak self] buffer in
@@ -403,11 +432,12 @@ final class InkEngineCanvas: UIView {
                 guard let self else { return }
                 self.redrawGPU.add(gpuMs)
                 self.redrawCPU.add(cpuMs)
-                if wasPinching { self.pinchRedraw.add(gpuMs) }
-                if encoded > 0 { self.ledger.frameCompleted(id, gpuDoneAt: done) }
+                self.redrawTotal.add(cpuMs + gpuMs)
+                if wasPinching { self.pinchRedraw.add(cpuMs + gpuMs) }
+                self.ledger.frameCompleted(id, gpuDoneAt: done)
                 #if targetEnvironment(simulator)
                 // The Simulator gives no presentation time: its frames are timed to the GPU only.
-                if encoded > 0 { self.ledger.framePresented(id, at: 0) }
+                if !samples.isEmpty { self.ledger.framePresented(samples, at: 0) }
                 if wasPinching { self.pinchClock.frame(at: done) }
                 #endif
                 self.numbersChanged()
@@ -418,7 +448,7 @@ final class InkEngineCanvas: UIView {
             let at = shown.presentedTime
             DispatchQueue.main.async {
                 guard let self else { return }
-                if encoded > 0 { self.ledger.framePresented(id, at: at) }
+                if !samples.isEmpty { self.ledger.framePresented(samples, at: at) }
                 if wasPinching { self.pinchClock.frame(at: at > 0 ? at : CACurrentMediaTime()) }
             }
         }
@@ -434,8 +464,8 @@ final class InkEngineCanvas: UIView {
         onNumbers?()
     }
 
-    /// The renderer's GPU memory: the page's buffers and its scratch buffers.
-    var gpuBytes: Int { (pageBuffers?.bytes ?? 0) + renderer.scratchBytes }
+    /// The page's own GPU memory: its pieces, stroke table and cuts.
+    var gpuBytes: Int { pageBuffers?.bytes ?? 0 }
 }
 
 extension InkEngineCanvas: UIGestureRecognizerDelegate {

@@ -156,6 +156,14 @@ struct StressRemoval: Codable {
     let screen: [Double]?
 }
 
+/// One of the ink engine's readings beside its pass mark (EP223), for the summary's own table.
+struct StressReading: Codable {
+    let name: String
+    let value: String
+    let passMark: String
+    let passed: Bool?
+}
+
 struct StressToolResult: Codable {
     let tool: String
     let title: String
@@ -168,6 +176,8 @@ struct StressToolResult: Codable {
     var notes: [String]
     var evidence: [String]
     var durationSeconds: Double
+    /// The ink engine's scenarios only (EP223).
+    var readings: [StressReading]?
 }
 
 struct StressSummary: Codable {
@@ -346,6 +356,19 @@ enum StressRun {
         lines += ["", "Bounds: pen to ink p95 \(Int(StressBounds.penToInkP95 * 1000)) ms and max "
                   + "\(Int(StressBounds.penToInkMax * 1000)) ms; longest frame gap \(Int(StressBounds.longestFrameGap * 1000)) ms; "
                   + "removal \(Int(StressBounds.removal * 1000)) ms; landing \(Int(StressBounds.landing * 1000)) ms.", ""]
+        let engine = s.tools.filter { $0.readings != nil }
+        if !engine.isEmpty {
+            lines += ["## Ink engine spike (EP223)", "", "| Scenario | Reading | Measured | Pass mark | Result |", "| --- | --- | --- | --- | --- |"]
+            for tool in engine {
+                for reading in tool.readings ?? [] {
+                    lines.append("| \(tool.tool) | \(reading.name) | \(reading.value) | \(reading.passMark) | "
+                                 + "\(reading.passed.map { $0 ? "pass" : "MISS" } ?? "-") |")
+                }
+            }
+            lines.append("")
+            for tool in engine { lines += tool.notes.map { "- \(tool.tool): \($0)" } }
+            lines.append("")
+        }
         let failures = s.failures
         if !failures.isEmpty {
             lines += ["## Failures", ""] + failures.map { "- \($0)" } + [""]
