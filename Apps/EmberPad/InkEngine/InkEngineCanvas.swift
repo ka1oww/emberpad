@@ -264,6 +264,10 @@ final class InkEngineCanvas: UIView {
             add(samples, predicted: [], lifted: true)
             commit()
         case .cancelled:
+            if tool == .eraser, case .erase(let counts)? = undo.last {
+                undo.removeLast()
+                page.restoreCuts(counts)
+            }
             ring = nil
             written = []
             predicted = []
@@ -419,7 +423,10 @@ final class InkEngineCanvas: UIView {
     /// Draws the visible screen now: the page's ink, the stroke being written and the eraser's ring.
     func draw() {
         let asked = CACurrentMediaTime()
-        guard let drawable = metalLayer.nextDrawable(), let commandBuffer = renderer.queue.makeCommandBuffer() else { return }
+        guard let drawable = metalLayer.nextDrawable(), let commandBuffer = renderer.queue.makeCommandBuffer() else {
+            dirty = true
+            return
+        }
         let started = CACurrentMediaTime()
         drawableWait.add((started - asked) * 1000)
         let onPage = renderer.buffers(for: page, updating: pageBuffers)

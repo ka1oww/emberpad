@@ -462,13 +462,14 @@ struct InkEnginePage {
     }
 
     private func cells(in rect: CGRect) -> [Int] {
-        guard !rect.isNull, !rect.isEmpty || rect.width == 0 else { return [] }
-        let x0 = max(0, Int((rect.minX / Self.cell).rounded(.down))), x1 = max(x0, Int((rect.maxX / Self.cell).rounded(.down)))
-        let y0 = max(0, Int((rect.minY / Self.cell).rounded(.down))), y1 = max(y0, Int((rect.maxY / Self.cell).rounded(.down)))
+        guard !rect.isNull else { return [] }
         let cols = columns
         let maxX = cols - 1, maxY = Int((size.height / Self.cell).rounded(.up))
+        func clamp(_ v: CGFloat, _ hi: Int) -> Int { min(max(Int((v / Self.cell).rounded(.down)), 0), hi) }
+        let x0 = clamp(rect.minX, maxX), x1 = clamp(rect.maxX, maxX)
+        let y0 = clamp(rect.minY, maxY), y1 = clamp(rect.maxY, maxY)
         var keys: [Int] = []
-        for y in y0...min(y1, maxY) { for x in x0...min(x1, maxX) { keys.append(y * cols + x) } }
+        for y in y0...y1 { for x in x0...x1 { keys.append(y * cols + x) } }
         return keys
     }
 }

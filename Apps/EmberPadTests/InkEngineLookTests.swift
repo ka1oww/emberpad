@@ -143,6 +143,24 @@ final class InkEngineLookTests: XCTestCase {
         }
     }
 
+    func testStrokesPastAnyEdgeOfThePageAreFiledFoundErasedAndRemoved() {
+        let size = CGSize(width: 400, height: 300)
+        let spots = [CGPoint(x: 900, y: 150), CGPoint(x: -500, y: 150), CGPoint(x: 200, y: 800), CGPoint(x: 200, y: -600)]
+        for spot in spots {
+            var page = InkEnginePage(size: size, strokes: [])
+            let line = InkEngineStroke(kind: .round, color: SIMD4(0, 0, 0, 1),
+                                       pieces: [InkEnginePiece(a: SIMD2(Float(spot.x), Float(spot.y)), b: SIMD2(Float(spot.x) + 20, Float(spot.y) + 20),
+                                                               ra: 2, rb: 2, axis: SIMD2(1, 0), aspect: 1, stroke: 0)])
+            page.append(line)
+            let around = CGRect(x: spot.x - 30, y: spot.y - 30, width: 80, height: 80)
+            XCTAssertEqual(page.strokes(in: around), [0])
+            XCTAssertEqual(page.strokes(in: CGRect(x: spot.x + 5000, y: spot.y + 5000, width: 10, height: 10)), [])
+            XCTAssertEqual(page.erase(from: spot, to: CGPoint(x: spot.x + 20, y: spot.y + 20), radius: 5), 1)
+            page.removeLast()
+            XCTAssertEqual(page.strokes(in: around), [])
+        }
+    }
+
     // MARK: The numbers
 
     func testPercentilesAreNearestRank() {
