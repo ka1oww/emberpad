@@ -1002,6 +1002,9 @@ final class StressFrameSampler {
     private var lastRead: (frame: Int, pages: Set<Int>) = (-1, [])
     /// Set when a point was taken for drawn because its page tile was new this frame.
     private var readNewTile = false
+    /// Whether ink that goes missing is pictured. On a full A3 page a picture holds the main thread for over half a
+    /// second (EP239), which a scenario timing every frame of its writing would then measure.
+    var takesEvidence = true
     private var pictures = 0
     private var lastPictureFrame = -1
 
@@ -1117,7 +1120,7 @@ final class StressFrameSampler {
                 } else {
                     let hiddenPoints = inked.filter { !$0.value }.map { mark.points[$0.key] }
                     // A picture for the first few, one a frame: drawing one costs the frame tens of milliseconds.
-                    let picture = pictures < 8 && lastPictureFrame != frames
+                    let picture = takesEvidence && pictures < 8 && lastPictureFrame != frames
                         ? capture(mark: mark, hidden: hiddenPoints, tiles: tiles.tiles, at: now) : nil
                     if picture != nil { pictures += 1; lastPictureFrame = frames }
                     let screen = screenBox(hiddenPoints, page: mark.page)
@@ -1125,7 +1128,7 @@ final class StressFrameSampler {
                                 model(page: mark.page, in: page) + (tiles.metal ? " Page drawn by Metal." : "")
                                 + tileState(hiddenPoints.first, in: tiles), picture, screen)
                     // The layers as they were, for the first two times in a scenario.
-                    if dumps < 2, let canvas = page.canvas(mark.page) {
+                    if takesEvidence, dumps < 2, let canvas = page.canvas(mark.page) {
                         dumps += 1
                         var lines: [String] = []
                         func walk(_ layer: CALayer, depth: Int) {

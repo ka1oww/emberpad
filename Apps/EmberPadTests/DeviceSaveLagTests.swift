@@ -47,7 +47,8 @@ final class DeviceSaveLagTests: XCTestCase {
         saves = []
         let scenario = try StressScenario(tool: "saveWhileWriting.\(setting)", title: "Unbroken writing on a full A3 page, save \(setting)",
                                           self, ownPage: page)
-        scenario.note("\(ink.count) strokes on the page")
+        scenario.sampler.takesEvidence = false
+        scenario.note("\(ink.count) strokes on the page; PencilKit's record saves held off: \(PencilKitRecord.savesHeldOff)")
         let shown = scenario.shownPart()
         scenario.check("the writing is where the screen shows it", !shown.isNull && shown.insetBy(dx: 0, dy: 4).contains(Self.band),
                        "writing \(Self.band), shown \(shown)")
@@ -73,7 +74,7 @@ final class DeviceSaveLagTests: XCTestCase {
         for (n, save) in during.enumerated() {
             scenario.note(String(format: "save %d: %.0f ms (encode %.0f ms, write %.0f ms), %.2f MB, begun %.2f s into the writing", n + 1,
                                  (save.finished - save.began) * 1000, (save.encoded - save.began) * 1000,
-                                 (save.finished - save.encoded) * 1000, Double(save.bytes) / 1_000_000, save.began - began))
+                                 (save.finished - save.encoded) * 1000, Double(save.bytes) / 1_000_000, save.began - began), timed: false)
         }
         scenario.metrics["saves"] = Double(during.count)
         scenario.metrics["saveMaxMs"] = (during.map { $0.finished - $0.began }.max() ?? 0) * 1000
@@ -93,11 +94,28 @@ final class DeviceSaveLagTests: XCTestCase {
             if inASave(end - gap, end) { frames.save.append(gap) } else { frames.rest.append(gap) }
         }
         var waits = (save: [Double](), rest: [Double]())
+        var slow: [(label: String, down: CFTimeInterval, seen: CFTimeInterval)] = []
         for id in written {
             guard let mark = scenario.sampler.mark(id) else { continue }
             for case let (drawn?, seen?) in zip(mark.drawnAt, mark.firstSeen) {
                 if inASave(drawn, max(seen, drawn)) { waits.save.append(max(0, seen - drawn)) } else { waits.rest.append(max(0, seen - drawn)) }
             }
+            // The stroke's slowest point.
+            let worst = zip(mark.drawnAt, mark.firstSeen).compactMap { drawn, seen in drawn.flatMap { d in seen.map { (d, $0) } } }
+                .max { $0.1 - $0.0 < $1.1 - $1.0 }
+            if let worst, worst.1 - worst.0 > StressBounds.penToInkP95 { slow.append((mark.label, worst.0, worst.1)) }
+        }
+        // What was going on at each slow point: how long after a save, and whether a frame was held up, by the app or by
+        // the sampler's own reading.
+        scenario.metrics["slowStrokes"] = Double(slow.count)
+        for point in slow {
+            let held = zip(zip(scenario.sampler.frameGaps, scenario.sampler.appFrameGaps), scenario.sampler.appFrameTimes)
+                .filter { $0.1 > point.down && $0.1 - $0.0.0 < point.seen }.map(\.0)
+            let save = during.last { $0.began < point.seen }
+            scenario.note(String(format: "slow ink: %@, %.0f ms, %.2f s into the writing, %@; longest frame then %.0f ms, %.0f ms without the sampler",
+                                 point.label, (point.seen - point.down) * 1000, point.down - began,
+                                 save.map { String(format: "%.2f s after a save began", point.down - $0.began) } ?? "no save before it",
+                                 (held.map(\.0).max() ?? 0) * 1000, (held.map(\.1).max() ?? 0) * 1000), timed: false)
         }
         func p95(_ values: [Double]) -> Double { values.isEmpty ? 0 : values.sorted()[min(values.count - 1, values.count * 95 / 100)] }
         for (name, values) in [("frameGapSave", frames.save), ("frameGapRest", frames.rest), ("penToInkSave", waits.save), ("penToInkRest", waits.rest)] {

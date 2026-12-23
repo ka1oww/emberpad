@@ -46,6 +46,8 @@ class SaveLagReportTests(unittest.TestCase):
         self.assertTrue(passed, text)
         self.assertIn("**Result: PASS**", text)
         self.assertIn("- Run 1, save 1: 80 ms", text)
+        self.assertIn("Save on, all three runs: 3 strokes", text)
+        self.assertNotIn("not the save's doing", text)
 
     def test_a_run_with_no_summary_fails(self):
         os.remove(self.path(3, "on"))
@@ -68,6 +70,7 @@ class SaveLagReportTests(unittest.TestCase):
         self.write(2, "off", summary("off", failed="p95 70 ms"))
         text, passed = save_lag_report.report(self.out)
         self.assertFalse(passed)
+        self.assertIn("not the save's doing", text)
         self.assertIn("Run 2 (save off) failed: pen to ink is quick: p95 70 ms", text)
 
     def test_a_slower_pen_with_the_save_on_fails(self):

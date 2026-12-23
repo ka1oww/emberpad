@@ -15,7 +15,7 @@ RUNS = ("on", "off", "on", "off", "on", "off")
 COLUMNS = (("penToInkP95Ms", "Pen to ink p95", "%.0f"), ("penToInkMaxMs", "max", "%.0f"),
            ("longestFrameGapMs", "Longest frame gap", "%.0f"), ("frameGapSaveP95Ms", "Frame gap in a save p95", "%.1f"),
            ("frameGapSaveMaxMs", "longest", "%.1f"), ("frameGapRestP95Ms", "Outside a save p95", "%.1f"),
-           ("frameGapRestMaxMs", "longest", "%.1f"), ("saves", "Saves", "%.0f"), ("saveMaxMs", "Slowest save", "%.0f"),
+           ("frameGapRestMaxMs", "longest", "%.1f"), ("slowStrokes", "Strokes over 50 ms", "%.0f"), ("saves", "Saves", "%.0f"), ("saveMaxMs", "Slowest save", "%.0f"),
            ("saveMaxMB", "Largest (MB)", "%.2f"), ("memoryStartMB", "Memory start (MB)", "%.0f"),
            ("memoryPeakMB", "peak", "%.0f"))
 
@@ -66,13 +66,20 @@ def report(out):
         passed = passed and held
         lines.append("Pen to ink p95, middle run: %.1f ms with the save on, %.1f ms off, %+.1f ms (at most one display frame, "
                      "%.1f ms, more): %s." % (middle["on"], middle["off"], slower, frame, "pass" if held else "FAIL"))
+        for save in ("on", "off"):
+            three = [metrics for _, s, metrics, _, _, _ in runs if s == save]
+            lines.append("Save %s, all three runs: %d strokes with a point over 50 ms, slowest point %.0f ms, longest frame gap %.0f ms."
+                         % (save, sum(m["slowStrokes"] for m in three), max(m["penToInkMaxMs"] for m in three),
+                            max(m["longestFrameGapMs"] for m in three)))
+        if any(wrong for _, save, _, _, _, wrong in runs if save == "off"):
+            lines.append("A run with the save off failed as well: what failed there is not the save's doing.")
     else:
         lines.append("The save on and off cannot be compared: a run did not finish.")
     lines += ["", "**Result: %s**" % ("PASS" if passed else "FAIL"), ""]
     for n, save, _, _, _, wrong in runs:
         lines += ["- Run %d (save %s) failed: %s" % (n, save, problem) for problem in wrong]
     for n, save, _, _, notes, _ in runs:
-        lines += ["- Run %d, %s" % (n, note) for note in notes if note.startswith("save ")]
+        lines += ["- Run %d, %s" % (n, note) for note in notes if note.startswith(("save ", "slow ink"))]
     return "\n".join(lines).rstrip() + "\n", passed
 
 

@@ -1676,7 +1676,10 @@ final class StressScenario {
     func settle() { page.settle() }
 
     /// A moment in the scenario, for reading the hidden runs against.
-    func note(_ text: String) { notes.append(String(format: "%@ at %.2f s", text, CACurrentMediaTime() - sampler.scenarioStart)) }
+    func note(_ text: String, timed: Bool = true) {
+        guard timed else { return notes.append(text) }
+        notes.append(String(format: "%@ at %.2f s", text, CACurrentMediaTime() - sampler.scenarioStart))
+    }
 
     /// The sample indices a mark watches: eight spread along the stroke, short of its tips.
     private static func picks(_ count: Int) -> [Int] {
