@@ -213,7 +213,8 @@ struct StressSummary: Codable {
     let bounds: [String: Double]
     var sampler: Sampler
     var tools: [StressToolResult]
-    var passed: Bool { tools.allSatisfy(\.passed) }
+    /// A run in which no scenario finished has not passed.
+    var passed: Bool { !tools.isEmpty && tools.allSatisfy(\.passed) }
     var failures: [String] {
         tools.flatMap { tool in tool.checks.filter { !$0.holds }.map { "\(tool.tool): \($0.name): \($0.detail)" } }
     }
@@ -318,6 +319,19 @@ enum StressRun {
         try? write()
     }
 
+    /// Attaches the summary to `testCase`, for the scripts to copy out of the result bundle.
+    static func attach(to testCase: XCTestCase) throws {
+        try write()
+        let json = XCTAttachment(data: try summaryJSON(), uniformTypeIdentifier: "public.json")
+        json.name = "stress-summary.json"
+        json.lifetime = .keepAlways
+        testCase.add(json)
+        let markdown = XCTAttachment(string: markdown())
+        markdown.name = "stress-summary.md"
+        markdown.lifetime = .keepAlways
+        testCase.add(markdown)
+    }
+
     static func summaryJSON() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -416,13 +430,20 @@ final class StressPage {
 
     /// `presenting` has the student view show the worksheet from the start, as once a teacher has opened it in class
     /// with the student view not paused (EP148: the Present latency run); the stress scenarios leave it paused.
-    init(pages: Int = 3, ink: [Int: [PKStroke]] = [:], presenting: Bool = false) throws {
+    convenience init(pages: Int = 3, ink: [Int: [PKStroke]] = [:], presenting: Bool = false) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ep110-\(UUID().uuidString)", isDirectory: true)
+        let session = try StudentMirrorFixture.session(.student, pages: pages, root: root)
+        for (page, strokes) in ink { session.update(PKDrawing(strokes: strokes), page: page) }
+        try self.init(session: session, root: root, presenting: presenting)
+    }
+
+    /// A page showing `session`, whose library is in `root`; `close` removes `root`.
+    init(session: DocumentSession, root: URL, presenting: Bool = false) throws {
+        self.session = session
+        self.root = root
         suiteName = "EmberPadTests.EP110.\(UUID().uuidString)"
         tools = ToolState(defaults: UserDefaults(suiteName: suiteName)!)
         tools.select(.pen)
-        root = FileManager.default.temporaryDirectory.appendingPathComponent("ep110-\(UUID().uuidString)", isDirectory: true)
-        session = try StudentMirrorFixture.session(.student, pages: pages, root: root)
-        for (page, strokes) in ink { session.update(PKDrawing(strokes: strokes), page: page) }
         let student = StudentDisplayModel()
         if presenting {
             // Before the renderer publishes its first page, as the app does it.
@@ -981,6 +1002,9 @@ final class StressFrameSampler {
     private var lastRead: (frame: Int, pages: Set<Int>) = (-1, [])
     /// Set when a point was taken for drawn because its page tile was new this frame.
     private var readNewTile = false
+    /// Whether ink that goes missing is pictured. On a full A3 page a picture holds the main thread for over half a
+    /// second (EP239), which a scenario timing every frame of its writing would then measure.
+    var takesEvidence = true
     private var pictures = 0
     private var lastPictureFrame = -1
 
@@ -1096,7 +1120,7 @@ final class StressFrameSampler {
                 } else {
                     let hiddenPoints = inked.filter { !$0.value }.map { mark.points[$0.key] }
                     // A picture for the first few, one a frame: drawing one costs the frame tens of milliseconds.
-                    let picture = pictures < 8 && lastPictureFrame != frames
+                    let picture = takesEvidence && pictures < 8 && lastPictureFrame != frames
                         ? capture(mark: mark, hidden: hiddenPoints, tiles: tiles.tiles, at: now) : nil
                     if picture != nil { pictures += 1; lastPictureFrame = frames }
                     let screen = screenBox(hiddenPoints, page: mark.page)
@@ -1104,7 +1128,7 @@ final class StressFrameSampler {
                                 model(page: mark.page, in: page) + (tiles.metal ? " Page drawn by Metal." : "")
                                 + tileState(hiddenPoints.first, in: tiles), picture, screen)
                     // The layers as they were, for the first two times in a scenario.
-                    if dumps < 2, let canvas = page.canvas(mark.page) {
+                    if takesEvidence, dumps < 2, let canvas = page.canvas(mark.page) {
                         dumps += 1
                         var lines: [String] = []
                         func walk(_ layer: CALayer, depth: Int) {

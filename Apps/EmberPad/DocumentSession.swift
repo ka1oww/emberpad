@@ -1,7 +1,27 @@
 import Combine
 import PDFKit
 import PencilKit
+import QuartzCore
 import EmberSyncKit
+
+/// When unsaved ink is saved: once the writing pauses for `pause`, and, while it goes on without one, `deadline` after
+/// the first unsaved stroke (EP239). Before the deadline, ink written without a pause was lost if the app died.
+struct InkSaveTiming {
+    var pause: Duration = .seconds(1)
+    /// nil saves at a pause only.
+    var deadline: Duration? = .seconds(5)
+}
+
+/// One page's save, in `CACurrentMediaTime()` seconds.
+struct InkSave {
+    let page: Int
+    let bytes: Int
+    let began: CFTimeInterval
+    /// The ink is encoded, off the main thread; writing the file begins.
+    let encoded: CFTimeInterval
+    let finished: CFTimeInterval
+    let byDeadline: Bool
+}
 
 /// Model lifetime is the library's lifetime, independent of page overlay creation and eviction.
 ///
@@ -27,10 +47,16 @@ final class DocumentSession: ObservableObject {
     @Published private(set) var revision: UInt64 = 0
     private var pageRevisions: [Int: UInt64] = [:]
     @Published private var dirty = Set<Int>()
+    /// How long the ink may wait before it is saved.
+    var saveTiming = InkSaveTiming()
     private var debounce: Task<Void, Never>?
+    /// EP239: saves the ink of writing that never pauses. It runs from the first unsaved stroke; later ones leave it be.
+    private var deadline: Task<Void, Never>?
     private var inFlight: Task<Void, Error>?
     private var inFlightID: UUID?
     var drawingDidChange: ((Int, PKDrawing) -> Void)?
+    /// Told of each page's ink once it is on disk, for tests that time the saves.
+    var inkDidSave: ((InkSave) -> Void)?
     var hasUnsavedInk: Bool { !dirty.isEmpty }
 
     /// Set once a page edit replaced this session. A retired session takes no more ink.
@@ -61,6 +87,8 @@ final class DocumentSession: ObservableObject {
     func retire() {
         isRetired = true
         debounce?.cancel()
+        deadline?.cancel()
+        deadline = nil
         drawingDidChange = nil
     }
 
@@ -78,31 +106,58 @@ final class DocumentSession: ObservableObject {
         dirty.insert(page)
         drawingDidChange?(page, drawing)
         debounce?.cancel()
-        debounce = Task { [weak self] in
-            do { try await Task.sleep(for: .seconds(1)) }
+        debounce = Task { [weak self, pause = saveTiming.pause] in
+            do { try await Task.sleep(for: pause) }
             catch { return }
             guard let self else { return }
             do { try await self.flush() }
             catch { self.saveError = error.localizedDescription }
         }
+        startDeadline()
     }
 
-    func flush() async throws {
-        guard !dirty.isEmpty || inFlight != nil else { return }
+    private func startDeadline() {
+        guard deadline == nil, let wait = saveTiming.deadline else { return }
+        deadline = Task { [weak self] in
+            do { try await Task.sleep(for: wait) }
+            catch { return }
+            // Cancelled as the wait ended: a save pass or a page edit has already taken over.
+            guard let self, !Task.isCancelled else { return }
+            // Cleared first, so the pass does not cancel the task it runs in and a stroke during it starts the next one.
+            self.deadline = nil
+            do { try await self.flush(onePass: true) }
+            catch { self.saveError = error.localizedDescription }
+        }
+    }
+
+    /// Saves every page with unsaved ink. Ink that arrives during the save is saved too before this returns, unless
+    /// `onePass`: the deadline's save leaves it to the next one, or unbroken writing would save back to back (EP239).
+    /// A retired session saves nothing: its pages belong to the session that replaced it.
+    func flush(onePass: Bool = false) async throws {
+        guard !isRetired, !dirty.isEmpty || inFlight != nil else { return }
         let predecessor = inFlight
         let operationID = UUID()
         let task = Task { [self] in
             // Chain writers rather than letting reentrant flush callers race after an await.
             // Failed predecessors leave dirty pages intact, so an explicit retry can save them.
             if let predecessor { _ = try? await predecessor.value }
+            // This pass saves everything the deadline was for. A stroke from here on starts a new one.
+            deadline?.cancel()
+            deadline = nil
             let pages = dirty.sorted().map { page in
                 (page: page, drawing: drawing(on: page), revision: pageRevisions[page])
             }
             for value in pages {
                 guard let entry = self.page(at: value.page) else { continue }
                 let turn = PageInkRotation.storedTransform(entry: entry, page: pdf.page(at: value.page))
+                let began = CACurrentMediaTime()
                 let stored = await Self.encoded(value.drawing, turn: turn)
+                // Checked last thing before the write, so ink encoded before a page edit never lands after it (EP239).
+                guard !isRetired else { return }
+                let encoded = CACurrentMediaTime()
                 try await store.saveDrawing(stored.data, documentID: record.id, pageID: entry.id, hasInk: stored.hasInk)
+                inkDidSave?(InkSave(page: value.page, bytes: stored.data.count, began: began, encoded: encoded,
+                                    finished: CACurrentMediaTime(), byDeadline: onePass))
                 if pageRevisions[value.page] == value.revision { dirty.remove(value.page) }
             }
             saveError = nil
@@ -117,7 +172,7 @@ final class DocumentSession: ObservableObject {
             saveError = error.localizedDescription
             throw error
         }
-        if !dirty.isEmpty { try await flush() }
+        if !onePass, !dirty.isEmpty { try await flush() }
     }
 
     /// `drawing` as the library stores it, turned by `turn` when there is one, and whether it holds any ink, worked out

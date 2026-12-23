@@ -194,6 +194,53 @@ enum UITestLaunch {
         return strokes
     }
 
+    /// EP239: launched with this as well, the worksheet's first page is written on without a pause once it opens, then
+    /// the app ends itself as iPadOS or a crash would, with none of its closing code run. What was written is left in a
+    /// file for the next launch, which `inkAfterKillArgument` has compare it with the ink on disk.
+    static let killWhileWritingArgument = "-EmberPadUITestKillWhileWriting"
+    static let inkAfterKillArgument = "-EmberPadUITestInkAfterKill"
+    private static let secondsOfWriting: TimeInterval = 12.5
+    /// A stroke this old when the app dies must be on disk: the save's five seconds, and two for the save itself on a
+    /// loaded simulator.
+    private static let savedWithin: TimeInterval = 5 + 2
+    private static var killReport: URL {
+        URL.documentsDirectory.appendingPathComponent("ui-test-ink-before-kill.txt")
+    }
+
+    @MainActor
+    static func writeUntilKilledIfRequested(in session: DocumentSession) {
+        guard ProcessInfo.processInfo.arguments.contains(killWhileWritingArgument), session.record.title.hasPrefix(title) else { return }
+        Task { @MainActor in
+            let stroke = handwriting()[0]
+            var strokes: [PKStroke] = []
+            var written: [Date] = []
+            let began = Date()
+            while Date().timeIntervalSince(began) < secondsOfWriting {
+                let n = strokes.count
+                strokes.append(PKStroke(ink: stroke.ink, path: stroke.path,
+                                        transform: CGAffineTransform(translationX: CGFloat(n % 5) * 95, y: CGFloat(n / 5) * 14)))
+                session.update(PKDrawing(strokes: strokes), page: 0)
+                written.append(Date())
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            let due = written.filter { Date().timeIntervalSince($0) > savedWithin }.count
+            try? Data("written \(written.count) due \(due)".utf8).write(to: killReport)
+            kill(getpid(), SIGKILL)
+        }
+    }
+
+    /// "written W due D saved S": the strokes the launch before wrote, those old enough that they had to be saved, and
+    /// those the library's ink files hold. Read once, as the app starts.
+    static let inkAfterKill: String? = {
+        guard ProcessInfo.processInfo.arguments.contains(inkAfterKillArgument),
+              let written = try? String(contentsOf: killReport, encoding: .utf8) else { return nil }
+        let library = URL.applicationSupportDirectory.appendingPathComponent("Library")
+        let files = FileManager.default.enumerator(at: library, includingPropertiesForKeys: nil)?.compactMap { $0 as? URL } ?? []
+        let saved = files.filter { $0.pathExtension == "drawing" }
+            .compactMap { try? PKDrawing(data: Data(contentsOf: $0)).strokes.count }.reduce(0, +)
+        return "\(written) saved \(saved)"
+    }()
+
     /// EP158: six made-up questions, each as the lines its page prints it in.
     static let questions: [[String]] = [
         ["Calculate the volume of hydrogen gas released when", "magnesium ribbon reacts with excess dilute acid."],
