@@ -167,8 +167,8 @@ final class DeviceDrawingStressTests: XCTestCase {
         scenario.tools.setEraserMode(.wholeStroke)
         scenario.tools.selectEraserSize(0)
         let page = try XCTUnwrap(scenario.page.inkView(0))
-        func sweep(_ n: Int, beforeLift: () -> Void = {}) -> CFTimeInterval {
-            sampler.expectGone(marks[n])
+        func sweep(_ id: Int, row n: Int, beforeLift: () -> Void = {}) -> CFTimeInterval {
+            sampler.expectGone(id)
             var pencil = StressPencil(page: scenario.page, pageIndex: 0)
             let path = StressInk.samples(StressInk.line(from: CGPoint(x: 120, y: rows[n]), to: CGPoint(x: 420, y: rows[n])), speed: 900, seed: 7)
             pencil.down(at: path[0])
@@ -190,7 +190,7 @@ final class DeviceDrawingStressTests: XCTestCase {
         StressPage.pump(0.5)
         // Making that canvas held the main thread, and is not the app's: the stalls are timed from here.
         sampler.resetTiming()
-        var lift = sweep(4)
+        var lift = sweep(marks[4], row: 4)
         StressPage.pump(0.4)
         let stays = sampler.mark(marks[4])!
         let stillShown = stays.leaving.goneAt == nil && stays.leaving.everShown
@@ -204,7 +204,7 @@ final class DeviceDrawingStressTests: XCTestCase {
         scenario.settle()
 
         // Its patches taken away while the eraser is still down: the page still holds the highlight, and shows it again.
-        lift = sweep(5) {
+        lift = sweep(marks[5], row: 5) {
             StressPage.pump(0.1)
             page.dropErasePatches()
             StressPage.pump(0.1)
@@ -217,7 +217,7 @@ final class DeviceDrawingStressTests: XCTestCase {
         scenario.settle()
 
         // Left alone: off the screen, under the patches, before the lift, though the page's tiles keep it until after.
-        lift = sweep(6)
+        lift = sweep(marks[6], row: 6)
         StressPage.pump(0.6)
         let erased = sampler.mark(marks[6])!
         sampler.release(marks[6])
@@ -226,6 +226,44 @@ final class DeviceDrawingStressTests: XCTestCase {
                            && record.cameBackMs == nil && (record.patchDownMs ?? -1) > 0,
                        "gone \(StressRemoval.say(record.goneMs)), patches up \(StressRemoval.say(record.patchUpMs)) and down "
                            + "\(StressRemoval.say(record.patchDownMs)); the earlier reading: gone \(StressRemoval.say(record.earlierGoneMs)); " + told(erased))
+        scenario.settle()
+
+        // Erased just after it was written (EP237). Two things look alike there: a highlight that shows, goes and shows
+        // again, and one that has not landed yet. The page's views are made clear for a moment to force each.
+        func justWritten(_ row: Int, _ label: String, clearFrom: @escaping (StressFrameSampler.Mark) -> Bool) -> StressFrameSampler.Mark {
+            var kept: [(view: UIView, alpha: CGFloat)] = []
+            var clearFrames = 0
+            var id: Int?
+            sampler.beforeRead = {
+                kept.forEach { $0.view.alpha = $0.alpha }
+                kept = []
+                guard clearFrames < 3, let mark = id.flatMap({ sampler.mark($0) }), clearFrom(mark) else { return }
+                clearFrames += 1
+                kept = canvas.subviews.map { ($0, $0.alpha) }
+                kept.forEach { $0.view.alpha = 0 }
+            }
+            scenario.tools.select(.highlighter)
+            id = scenario.pen(StressInk.samples(StressInk.line(from: CGPoint(x: 80, y: rows[row]), to: CGPoint(x: 460, y: rows[row])),
+                                                speed: 900, seed: UInt64(row + 20)), label, timesInk: false, followed: true)
+            StressPage.pump(0.03)
+            // What the earlier reading said on the iPad, right or wrong, by the time the eraser was chosen.
+            sampler.mark(id!)!.everShown = true
+            scenario.tools.select(.eraser)
+            // Long enough for what is forced to be over before the erase's patch goes up.
+            StressPage.pump(0.25)
+            lift = sweep(id!, row: row)
+            StressPage.pump(0.6)
+            sampler.beforeRead = nil
+            kept.forEach { $0.view.alpha = $0.alpha }
+            sampler.release(id!)
+            scenario.settle()
+            return sampler.mark(id!)!
+        }
+        let blinks = justWritten(4, "highlight that blinks") { $0.leaving.seen }
+        scenario.check("a highlight just written that blinks is caught", blinks.leaving.cameBackAt != nil, told(blinks))
+        let lands = justWritten(5, "highlight not landed yet") { !$0.leaving.seen }
+        scenario.check("a highlight not landed yet is not one that blinks", lands.leaving.cameBackAt == nil && lands.leaving.firstShownAt != nil,
+                       told(lands))
         scenario.finish(expectedStrokes: [0: scenario.bystanderCount + 4])
     }
 
@@ -583,7 +621,8 @@ final class DeviceDrawingStressTests: XCTestCase {
             StressPage.pump(0.015)
             scenario.tools.select(.highlighter)
             let highlight = scenario.pen(StressInk.samples(StressInk.line(from: CGPoint(x: 80, y: y + 11), to: CGPoint(x: 460, y: y + 11)),
-                                                           speed: 600, seed: UInt64(n + 5)), "highlight \(n + 1)", timesInk: false)
+                                                           speed: 600, seed: UInt64(n + 5)), "highlight \(n + 1)", timesInk: false,
+                                         followed: mode == .wholeStroke)
             StressPage.pump(0.03)
             kept += 2
             scenario.tools.select(.eraser)
@@ -1658,9 +1697,11 @@ final class StressScenario {
 
     /// Writes `samples` with the tool chosen, tracking it on screen. Returns its mark.
     @discardableResult
-    func pen(_ samples: [CGPoint], _ label: String, page index: Int = 0, hold: TimeInterval = 0, timesInk: Bool = true) -> Int {
+    func pen(_ samples: [CGPoint], _ label: String, page index: Int = 0, hold: TimeInterval = 0, timesInk: Bool = true,
+             followed: Bool = false) -> Int {
         let picks = Self.picks(samples.count)
         let id = sampler.add(label, page: index, points: picks.map { samples[$0] }, timesInk: timesInk)
+        if followed { sampler.follow(id) }
         var pencil = StressPencil(page: page, pageIndex: index)
         let slot = Dictionary(uniqueKeysWithValues: picks.enumerated().map { ($0.element, $0.offset) })
         if let first = slot[0] { sampler.drawn(id, point: first, at: CACurrentMediaTime()) }
@@ -2171,7 +2212,8 @@ extension StressRemoval {
                       var step = step
                       step.ms -= (lift - began) * 1000
                       return step
-                  })
+                  }, writtenMs: mark.followed ? ms(mark.liftedAt) : nil, firstShownMs: mark.followed ? ms(mark.leaving.firstShownAt) : nil,
+                  sweepMs: mark.followed ? ms(mark.leavesAt) : nil)
     }
 
     static func say(_ ms: Double?) -> String { ms.map { String(format: "%.0f ms", $0) } ?? "never" }
