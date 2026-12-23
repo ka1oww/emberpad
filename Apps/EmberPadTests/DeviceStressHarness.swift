@@ -167,8 +167,13 @@ struct StressRemoval: Codable {
     /// From the lift to the first frame a patch of the erase stood over any of it, and to the first frame none did.
     var patchUpMs: Double? = nil
     var patchDownMs: Double? = nil
-    /// Every frame on which either reading, or the patches over it, changed.
+    /// Every frame on which either reading, or the patches over it, changed; from its writing for ink that is followed.
     var steps: [StressRemovalStep]? = nil
+    /// Followed ink only: from the lift that removed it back to its own lift, to the first frame it showed (its landing,
+    /// for ink PencilKit draws while it is written), and to the start of the sweep.
+    var writtenMs: Double? = nil
+    var firstShownMs: Double? = nil
+    var sweepMs: Double? = nil
 }
 
 /// What a frame showed of ink that is meant to go (EP237), kept when it differs from the frame before.
@@ -183,9 +188,16 @@ struct StressRemovalStep: Codable {
     let points: Int
     /// Why the two readings differ, if they do (`StressFrameSampler.difference`).
     let why: String?
+    /// How many of `shown` were taken from the page's drawing, not read from pixels (`StressFrameSampler.metalDraws`).
+    var modelled = 0
+    /// How many the page and the canvas it was written on both draw: a highlight there is darker.
+    var twice = 0
+    /// Where any of it is bare: what the canvas it was written on does there (`StressFrameSampler.copyState`).
+    var copy: String? = nil
 
     func isSame(as other: StressRemovalStep) -> Bool {
         shown == other.shown && earlier == other.earlier && patched == other.patched && points == other.points && why == other.why
+            && modelled == other.modelled && twice == other.twice && copy == other.copy
     }
 }
 
@@ -790,6 +802,10 @@ final class StressFrameSampler {
         var steps: [StressRemovalStep] = []
         /// Whether at least half of it has shown on some frame: ink never shown cannot be seen to leave.
         var everShown = false
+        /// Read by the reading `leaving` is judged on from its writing, not only once it is meant to go.
+        var followed = false
+        /// When the sweep that removes it began.
+        var leavesAt: CFTimeInterval?
         /// Whether any point of it was on the screen on some frame once due, so it could be read at all. Ink written
         /// where the screen does not show it is never judged (EP122).
         var everOnScreen = false
@@ -810,8 +826,13 @@ final class StressFrameSampler {
 
     /// When ink meant to go went, by one way of reading it.
     struct Leaving {
-        /// Whether at least half of it has shown on some frame: ink never shown cannot be seen to leave.
+        /// Whether at least half of it has shown on some frame, by any reading: ink never shown cannot be seen to leave.
         var everShown = false
+        /// Whether this reading itself has seen that. Only then is its showing a return; before, it is its landing. The
+        /// earlier reading's word for it made a highlight that had not landed yet read as one that blinked.
+        var seen = false
+        /// The first frame this reading saw it.
+        var firstShownAt: CFTimeInterval?
         /// The first frame it was away, whatever came after.
         var firstGoneAt: CFTimeInterval?
         /// The frame it went for good.
@@ -820,15 +841,19 @@ final class StressFrameSampler {
         var cameBackAt: CFTimeInterval?
 
         mutating func read(shown: Int, of judged: Int, at now: CFTimeInterval) {
-            if Double(shown) >= 0.5 * Double(judged) { everShown = true }
             if Double(shown) <= 0.1 * Double(judged) {
                 if goneAt == nil, everShown { goneAt = now }
                 if firstGoneAt == nil { firstGoneAt = goneAt }
-            } else if goneAt != nil, Double(shown) >= 0.5 * Double(judged) {
-                // Ink that went and came back has not been removed yet: the removal is timed from when it goes for
-                // good, and the first return is kept as the flicker.
-                if cameBackAt == nil { cameBackAt = now }
-                goneAt = nil
+            } else if Double(shown) >= 0.5 * Double(judged) {
+                if goneAt != nil {
+                    // Ink that went and came back has not been removed yet: the removal is timed from when it goes for
+                    // good, and the first return is kept as the flicker.
+                    if seen { if cameBackAt == nil { cameBackAt = now } } else { firstGoneAt = nil }
+                    goneAt = nil
+                }
+                if firstShownAt == nil { firstShownAt = now }
+                everShown = true
+                seen = true
             }
         }
     }
@@ -875,12 +900,42 @@ final class StressFrameSampler {
         link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: fastest, preferred: fastest)
         link.add(to: .main, forMode: .common)
         self.link = link
+        // After the app's own last look at the tiles (`HandoverWatch`, 1,999,000), before Core Animation's commit (2,000,000).
+        let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, true, 1_999_500) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.readFollowed() }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+        commitObserver = observer
     }
 
     func stop() {
         finishRuns(at: CACurrentMediaTime())
         link?.invalidate()
         link = nil
+        if let commitObserver { CFRunLoopObserverInvalidate(commitObserver) }
+        commitObserver = nil
+    }
+
+    private var commitObserver: CFRunLoopObserver?
+    /// The followed marks to read before this frame goes to the screen, and what the earlier reading took them for.
+    private var followed: [(mark: Mark, earlier: [Int: Bool])] = []
+
+    /// Reads the followed marks as the frame goes to the screen. At the frame's start, PencilKit may have changed a tile
+    /// the app has not looked at yet: ink read as drawn twice or not at all there never reached the screen (EP237).
+    private func readFollowed() {
+        guard !followed.isEmpty, let page else { return }
+        let waiting = followed
+        followed = []
+        StressHarnessTime.measure {
+            finishedBudget = Self.syncReadsPerFrame
+            defer { unlockAll() }
+            var pages: [Int: PageFrame] = [:]
+            for (mark, earlier) in waiting {
+                let shown = pages[mark.page] ?? pageFrame(mark.page, in: page)
+                pages[mark.page] = shown
+                judgeLeaving(mark, earlier: earlier, tiles: shown, at: CACurrentMediaTime())
+            }
+        }
     }
 
     /// Starts timing frames afresh (each scenario's own stalls).
@@ -924,10 +979,61 @@ final class StressFrameSampler {
         guard let mark = marks[id] else { return }
         close(mark, at: since)
         if case .gone = mark.expect {} else {
-            mark.leaving.everShown = mark.everShown
+            // What the earlier reading saw before is enough to ask that the ink goes, never that it came back.
+            mark.leaving.everShown = mark.leaving.everShown || mark.everShown
+            if !mark.followed { mark.leaving.seen = showsNow(mark) }
             mark.earlierLeaving.everShown = mark.everShown
+            mark.earlierLeaving.seen = mark.everShown
+            mark.leavesAt = since
         }
         mark.expect = .gone(since: since)
+    }
+
+    /// `id` is judged from now on as ink meant to go is, on tiles the GPU has finished, and every change in it kept.
+    func follow(_ id: Int) { marks[id]?.followed = true }
+
+    /// Whether at least half of `mark` is on the screen now, on tiles the GPU has finished.
+    private func showsNow(_ mark: Mark) -> Bool {
+        guard let page else { return false }
+        return StressHarnessTime.measure {
+            finishedBudget = Self.syncReadsPerFrame
+            defer { unlockAll() }
+            let tiles = pageFrame(mark.page, in: page)
+            let points = mark.points.filter { tiles.visible.contains($0) }
+            return !points.isEmpty && points.filter { isOnScreen($0, tiles: tiles) == true }.count * 2 >= points.count
+        }
+    }
+
+    /// Whether a tile of the page and one of a canvas above it both show ink at `point`, on tiles the GPU has finished.
+    private func isDrawnTwice(_ point: CGPoint, tiles shown: PageFrame) -> Bool {
+        var page = false, above = false
+        for n in shown.candidates(point) {
+            let tile = shown.tiles[n]
+            guard tile.frame.contains(point), (finishedAlpha(at: point, in: tile) ?? 0) > 24 else { continue }
+            if let live = tile.live {
+                if !shown.isMasked(point, on: live) { above = true }
+            } else if !shown.isPatched(point, on: tile) {
+                page = true
+            }
+        }
+        return page && above
+    }
+
+    /// What the canvases ink is written on do at `points`: PencilKit can show ink there in its live Metal view, which
+    /// cannot be read, so ink bare on the page is off the screen for certain only where no such view stands over it.
+    private func copyState(at points: [CGPoint], tiles: PageFrame, page index: Int) -> String {
+        guard let inkView = page?.inkView(index) else { return "no page" }
+        let copies = (inkView.leavingCaptures + [inkView.capture].compactMap { $0 }).filter { !$0.drawing.strokes.isEmpty }
+        guard !copies.isEmpty else { return "no copy" }
+        return copies.map { copy in
+            if !Self.shows(copy, upTo: inkView.canvas) { return "hidden" }
+            let masked = points.filter { Self.isMasked($0, on: copy) }.count
+            if masked == points.count { return "masked" }
+            let live = copy.subviews.contains {
+                NSStringFromClass(type(of: $0)).contains("TiledCanvasView") && !$0.isHidden && $0.alpha > 0.01
+            }
+            return (live ? "live Metal view" : "bare") + (masked > 0 ? ", masked at \(masked) of \(points.count)" : "")
+        }.joined(separator: " + ")
     }
 
     /// No longer judged at all (moved, or left to the app's own choice).
@@ -1109,6 +1215,8 @@ final class StressFrameSampler {
     private var lastRead: (frame: Int, pages: Set<Int>) = (-1, [])
     /// Set when a point was taken for drawn because its page tile was new this frame.
     private var readNewTile = false
+    /// Set when `isOnScreen` took a point for drawn from the page's drawing, not from pixels.
+    private var readModel = false
     /// Whether ink that goes missing is pictured. On a full A3 page a picture holds the main thread for over half a
     /// second (EP239), which a scenario timing every frame of its writing would then measure.
     var takesEvidence = true
@@ -1132,6 +1240,7 @@ final class StressFrameSampler {
             lastRead = (frames, Set(pages.keys))
         }
         var leaving: [(mark: Mark, earlier: [Int: Bool])] = []
+        followed = []
         for mark in active {
             let shown: PageFrame
             if let known = pages[mark.page] { shown = known } else {
@@ -1140,7 +1249,11 @@ final class StressFrameSampler {
                 if shown.metal { metalFrames += 1 }
             }
             let read = judge(mark, tiles: shown, page: page, at: now)
-            if case .gone = mark.expect, !read.isEmpty { leaving.append((mark, read)) }
+            if mark.followed, !read.isEmpty {
+                followed.append((mark, read))
+            } else if case .gone = mark.expect, !read.isEmpty {
+                leaving.append((mark, read))
+            }
         }
         // After every read that does not wait, so that waiting here changes none of them.
         finishedWait = 0
@@ -1153,12 +1266,16 @@ final class StressFrameSampler {
     /// Ink meant to go, as the screen shows it on this frame (EP237): its points on tiles the GPU has finished, where no
     /// patch of the erase stands over the page. `earlier` is what the reading that does not wait took each point for.
     private func judgeLeaving(_ mark: Mark, earlier: [Int: Bool], tiles: PageFrame, at now: CFTimeInterval) {
-        var shown = 0, patched = 0
+        var shown = 0, patched = 0, modelled = 0, twice = 0
+        var bare: [CGPoint] = []
         var why: Set<String> = []
         for (index, before) in earlier {
             let point = mark.points[index]
+            readModel = false
             guard let hit = isOnScreen(point, tiles: tiles) else { unreadLeaving += 1; return }
-            if hit { shown += 1 }
+            if hit { shown += 1 } else { bare.append(point) }
+            if hit, readModel { modelled += 1 }
+            if hit, mark.followed, isDrawnTwice(point, tiles: tiles) { twice += 1 }
             let under = tiles.candidates(point).contains {
                 let tile = tiles.tiles[$0]
                 return tile.live == nil && tile.frame.contains(point) && tiles.isPatched(point, on: tile)
@@ -1175,7 +1292,9 @@ final class StressFrameSampler {
         }
         let step = StressRemovalStep(ms: (now - scenarioStart) * 1000, shown: shown, earlier: earlier.values.filter { $0 }.count,
                                      patched: patched, points: earlier.count,
-                                     why: why.isEmpty ? nil : why.sorted().joined(separator: ", "))
+                                     why: why.isEmpty ? nil : why.sorted().joined(separator: ", "), modelled: modelled, twice: twice,
+                                     copy: mark.followed && !bare.isEmpty && patched == 0
+                                         ? copyState(at: bare, tiles: tiles, page: mark.page) : nil)
         if mark.steps.count < 200, mark.steps.last?.isSame(as: step) != true { mark.steps.append(step) }
     }
 
@@ -1495,7 +1614,8 @@ final class StressFrameSampler {
         }
         if unread { return nil }
         guard shown.metal, pageTiles == 0, !(shown.metalMask?.hides(point) ?? false) else { return false }
-        return Self.metalDraws(point, in: shown)
+        readModel = Self.metalDraws(point, in: shown)
+        return readModel
     }
 
     /// A live pen layer handing its stroke over is masked off the page's tiles already redrawn (EP103).
