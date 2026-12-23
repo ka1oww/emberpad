@@ -35,9 +35,10 @@ final class DeviceSaveLagTests: XCTestCase {
         var saves: [InkSave] = []
         made.session.inkDidSave = { saves.append($0) }
         made.session.update(PKDrawing(strokes: ink), page: 0)
-        // Worked out before the writing: it would hold up the main thread between strokes.
+        // Worked out before the writing: it would hold up the main thread between strokes. The curve is all turns, where
+        // the Pencil goes at a third of `speed`, so a stroke takes about a quarter of a second.
         let cells = Self.cells.enumerated().map { n, origin in
-            StressInk.samples(StressInk.squiggle(at: origin, seed: n), speed: 240, seed: UInt64(n))
+            StressInk.samples(StressInk.squiggle(at: origin, seed: n), speed: 640, seed: UInt64(n))
         }
         let page = try StressPage(session: made.session, root: root)
         // The page's own ink is saved before the writing begins.

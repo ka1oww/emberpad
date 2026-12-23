@@ -32,10 +32,12 @@ final class InkSavesWhileWritingTests: XCTestCase {
         var lifts: [CFTimeInterval] = []
         var onDisk = 0
         let began = CACurrentMediaTime()
-        while CACurrentMediaTime() - began < 7 {
+        func due(at now: CFTimeInterval) -> Int { lifts.filter { now - $0 > 1 + 2 }.count }
+        // Seven seconds, or on a loaded simulator as long as it takes for enough strokes to be due.
+        while CACurrentMediaTime() - began < 7 || (due(at: CACurrentMediaTime()) < 8 && CACurrentMediaTime() - began < 30) {
             let n = lifts.count
             let samples = StressInk.samples(StressInk.squiggle(at: CGPoint(x: 50 + CGFloat(n % 12) * 42, y: 130 + CGFloat(n / 12) * 40), seed: n),
-                                            speed: 300, seed: UInt64(n))
+                                            speed: 640, seed: UInt64(n))
             var pencil = StressPencil(page: page, pageIndex: 0)
             pencil.down(at: samples[0])
             for sample in samples.dropFirst() { pencil.move(to: sample) }
@@ -49,8 +51,8 @@ final class InkSavesWhileWritingTests: XCTestCase {
         // Still writing: nothing has settled. PencilKit takes a moment to hand a stroke over and the save itself takes
         // time, so a stroke is due a margin after the deadline.
         let ended = CACurrentMediaTime()
-        let due = lifts.filter { ended - $0 > 1 + 2 }.count
-        XCTAssertGreaterThan(due, 5, "the writing went on long enough to judge")
+        let due = due(at: ended)
+        XCTAssertGreaterThanOrEqual(due, 8, "the writing went on long enough to judge")
         XCTAssertGreaterThanOrEqual(onDisk, due, "\(due) of \(lifts.count) strokes were older than the deadline; \(onDisk) are on disk")
         XCTAssertTrue(saves.allSatisfy(\.byDeadline), "only the deadline saved: the writing never paused")
         XCTAssertLessThanOrEqual(Double(saves.count), ended - began + 1, "at most one save per deadline")
