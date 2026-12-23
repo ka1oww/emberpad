@@ -229,15 +229,16 @@ final class DeviceDrawingStressTests: XCTestCase {
         scenario.settle()
 
         // Erased just after it was written (EP237). Two things look alike there: a highlight that shows, goes and shows
-        // again, and one that has not landed yet. The page's views are made clear for a moment to force each.
-        func justWritten(_ row: Int, _ label: String, clearFrom: @escaping (StressFrameSampler.Mark) -> Bool) -> StressFrameSampler.Mark {
+        // again, and one that has not landed yet. The page's views are made clear for `frames` frames to force each: one for
+        // the blink, as ink off the screen for longer than a blip fails every scenario, this one too.
+        func justWritten(_ row: Int, _ label: String, clearFor frames: Int, from clearFrom: @escaping (StressFrameSampler.Mark) -> Bool) -> StressFrameSampler.Mark {
             var kept: [(view: UIView, alpha: CGFloat)] = []
             var clearFrames = 0
             var id: Int?
             sampler.beforeRead = {
                 kept.forEach { $0.view.alpha = $0.alpha }
                 kept = []
-                guard clearFrames < 3, let mark = id.flatMap({ sampler.mark($0) }), clearFrom(mark) else { return }
+                guard clearFrames < frames, let mark = id.flatMap({ sampler.mark($0) }), clearFrom(mark) else { return }
                 clearFrames += 1
                 kept = canvas.subviews.map { ($0, $0.alpha) }
                 kept.forEach { $0.view.alpha = 0 }
@@ -259,9 +260,9 @@ final class DeviceDrawingStressTests: XCTestCase {
             scenario.settle()
             return sampler.mark(id!)!
         }
-        let blinks = justWritten(4, "highlight that blinks") { $0.leaving.seen }
+        let blinks = justWritten(4, "highlight that blinks", clearFor: 1) { $0.leaving.seen }
         scenario.check("a highlight just written that blinks is caught", blinks.leaving.cameBackAt != nil, told(blinks))
-        let lands = justWritten(5, "highlight not landed yet") { !$0.leaving.seen }
+        let lands = justWritten(5, "highlight not landed yet", clearFor: 3) { !$0.leaving.seen }
         scenario.check("a highlight not landed yet is not one that blinks", lands.leaving.cameBackAt == nil && lands.leaving.firstShownAt != nil,
                        told(lands))
         scenario.finish(expectedStrokes: [0: scenario.bystanderCount + 4])
