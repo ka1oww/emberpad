@@ -71,17 +71,20 @@ final class InkEngineSurfaceTests: XCTestCase {
 
     // MARK: The look
 
-    /// The class view on a Full HD projector: the whole page, and the presenter's page zoomed in.
-    func testTheClassViewLooksAsItDoesToday() throws {
+    /// The class view on a Full HD projector, showing the whole page.
+    func testTheClassViewLooksAsItDoesTodayOnTheWholePage() throws { try judgeClassView("whole page", visible: nil) }
+
+    /// The same, showing the presenter's page zoomed in. A test of its own, so each has the time limit to itself.
+    func testTheClassViewLooksAsItDoesTodayZoomedIn() throws { try judgeClassView("zoomed in", visible: CGRect(x: 0, y: 0, width: 612, height: 344)) }
+
+    private func judgeClassView(_ name: String, visible: CGRect?) throws {
         let session = try StudentMirrorFixture.session(.student, pages: 1, root: root)
         let whole = CGRect(origin: .zero, size: StudentMirrorFixture.pageSize)
-        for (name, visible) in [("whole page", nil), ("zoomed in", CGRect(x: 0, y: 0, width: 612, height: 344))] as [(String, CGRect?)] {
-            let viewport = visible.map { StudentViewport(visibleRect: $0, pages: [.init(pageIndex: 0, frame: whole)]) }
-            try judge("class view, \(name)", pageWidth: whole.width, pencilKits: { $0.contains("over and under") || $0.contains("turned 30 degrees") }) { drawing, newInk in
-                self.set(newInk: newInk)
-                session.update(drawing, page: 0)
-                return try self.classViewInk(session, viewport: viewport)
-            }
+        let viewport = visible.map { StudentViewport(visibleRect: $0, pages: [.init(pageIndex: 0, frame: whole)]) }
+        try judge("class view, \(name)", pageWidth: whole.width, pencilKits: { $0.contains("over and under") || $0.contains("turned 30 degrees") }) { drawing, newInk in
+            self.set(newInk: newInk)
+            session.update(drawing, page: 0)
+            return try self.classViewInk(session, viewport: viewport)
         }
     }
 
@@ -143,20 +146,52 @@ final class InkEngineSurfaceTests: XCTestCase {
         return (lost.sorted(), seen)
     }
 
+    /// How strong the ink of each of `pixels` is: its alpha less its palest colour. A plain loop, because CI builds the tests
+    /// unoptimised, where `stride` and `map` took most of the look tests' time.
+    private static func ink(_ pixels: [UInt8]) -> [UInt8] {
+        let count = pixels.count / 4
+        return [UInt8](unsafeUninitializedCapacity: count) { ink, made in
+            pixels.withUnsafeBufferPointer { pixels in
+                guard let from = pixels.baseAddress, let to = ink.baseAddress else { return }
+                var at = 0
+                while at < count {
+                    let pixel = from + at * 4, alpha = pixel[3]
+                    var least = alpha
+                    if pixel[0] < least { least = pixel[0] }
+                    if pixel[1] < least { least = pixel[1] }
+                    if pixel[2] < least { least = pixel[2] }
+                    to[at] = alpha - least
+                    at += 1
+                }
+            }
+            made = count
+        }
+    }
+
     /// Pixels where `ours` has at least half the page's strongest ink and today's picture has less than a quarter of that, there
     /// and in every pixel beside it. Ink added, such as a piece the eraser took away, is a square point of these or more; the
     /// two shape a stroke's very start a little differently, which can leave one.
     private static func added(_ ours: [UInt8], _ theirs: [UInt8], width: Int) -> [CGPoint] {
-        func ink(_ pixels: [UInt8]) -> [UInt8] {
-            stride(from: 0, to: pixels.count, by: 4).map { pixels[$0 + 3] - min(pixels[$0 + 3], pixels[$0], pixels[$0 + 1], pixels[$0 + 2]) }
-        }
-        let ours = ink(ours), theirs = ink(theirs), height = ours.count / width, least = max(1, Int(theirs.max() ?? 0) / 2)
+        let ours = ink(ours), theirs = ink(theirs), count = ours.count, height = count / width
         var added: [CGPoint] = []
-        for at in ours.indices where Int(ours[at]) >= least {
-            let x = at % width, y = at / width
-            var near: UInt8 = 0
-            for row in max(0, y - 1)...min(height - 1, y + 1) { for column in max(0, x - 1)...min(width - 1, x + 1) { near = max(near, theirs[row * width + column]) } }
-            if Int(near) * 4 < Int(ours[at]) { added.append(CGPoint(x: x, y: y)) }
+        // Plain loops over the pixels, for the same reason as in `ink(_:)`.
+        ours.withUnsafeBufferPointer { ours in
+            theirs.withUnsafeBufferPointer { theirs in
+                guard let ours = ours.baseAddress, let theirs = theirs.baseAddress else { return }
+                var strongest: UInt8 = 0, at = 0
+                while at < count { if theirs[at] > strongest { strongest = theirs[at] }; at += 1 }
+                let least = UInt8(max(1, Int(strongest) / 2))
+                at = 0
+                while at < count {
+                    if ours[at] >= least {
+                        let x = at % width, y = at / width
+                        var near: UInt8 = 0
+                        for row in max(0, y - 1)...min(height - 1, y + 1) { for column in max(0, x - 1)...min(width - 1, x + 1) { near = max(near, theirs[row * width + column]) } }
+                        if Int(near) * 4 < Int(ours[at]) { added.append(CGPoint(x: x, y: y)) }
+                    }
+                    at += 1
+                }
+            }
         }
         return added
     }
