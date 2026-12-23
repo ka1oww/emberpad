@@ -14,8 +14,9 @@ import re
 import sys
 
 TARGETS = ("EmberPadTests", "EmberPadUITests")
-# Run only from scripts/device-stress-test.sh and scripts/device-present-latency.sh.
-NEVER_IN_CI = {"EmberPadTests/DeviceDrawingStressTests", "EmberPadTests/DevicePresentLatencyTests"}
+# Run only from scripts/device-stress-test.sh, scripts/device-present-latency.sh and scripts/device-save-lag.sh.
+NEVER_IN_CI = {"EmberPadTests/DeviceDrawingStressTests", "EmberPadTests/DevicePresentLatencyTests",
+               "EmberPadTests/DeviceSaveLagTests"}
 
 SHARD = re.compile(r"^\s*-\s+shard:\s*(\S+)\s*$")
 SELECTION = re.compile(r"-(only|skip)-testing:(\S+)")

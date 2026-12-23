@@ -213,7 +213,8 @@ struct StressSummary: Codable {
     let bounds: [String: Double]
     var sampler: Sampler
     var tools: [StressToolResult]
-    var passed: Bool { tools.allSatisfy(\.passed) }
+    /// A run in which no scenario finished has not passed.
+    var passed: Bool { !tools.isEmpty && tools.allSatisfy(\.passed) }
     var failures: [String] {
         tools.flatMap { tool in tool.checks.filter { !$0.holds }.map { "\(tool.tool): \($0.name): \($0.detail)" } }
     }
@@ -318,6 +319,19 @@ enum StressRun {
         try? write()
     }
 
+    /// Attaches the summary to `testCase`, for the scripts to copy out of the result bundle.
+    static func attach(to testCase: XCTestCase) throws {
+        try write()
+        let json = XCTAttachment(data: try summaryJSON(), uniformTypeIdentifier: "public.json")
+        json.name = "stress-summary.json"
+        json.lifetime = .keepAlways
+        testCase.add(json)
+        let markdown = XCTAttachment(string: markdown())
+        markdown.name = "stress-summary.md"
+        markdown.lifetime = .keepAlways
+        testCase.add(markdown)
+    }
+
     static func summaryJSON() throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -416,13 +430,20 @@ final class StressPage {
 
     /// `presenting` has the student view show the worksheet from the start, as once a teacher has opened it in class
     /// with the student view not paused (EP148: the Present latency run); the stress scenarios leave it paused.
-    init(pages: Int = 3, ink: [Int: [PKStroke]] = [:], presenting: Bool = false) throws {
+    convenience init(pages: Int = 3, ink: [Int: [PKStroke]] = [:], presenting: Bool = false) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ep110-\(UUID().uuidString)", isDirectory: true)
+        let session = try StudentMirrorFixture.session(.student, pages: pages, root: root)
+        for (page, strokes) in ink { session.update(PKDrawing(strokes: strokes), page: page) }
+        try self.init(session: session, root: root, presenting: presenting)
+    }
+
+    /// A page showing `session`, whose library is in `root`; `close` removes `root`.
+    init(session: DocumentSession, root: URL, presenting: Bool = false) throws {
+        self.session = session
+        self.root = root
         suiteName = "EmberPadTests.EP110.\(UUID().uuidString)"
         tools = ToolState(defaults: UserDefaults(suiteName: suiteName)!)
         tools.select(.pen)
-        root = FileManager.default.temporaryDirectory.appendingPathComponent("ep110-\(UUID().uuidString)", isDirectory: true)
-        session = try StudentMirrorFixture.session(.student, pages: pages, root: root)
-        for (page, strokes) in ink { session.update(PKDrawing(strokes: strokes), page: page) }
         let student = StudentDisplayModel()
         if presenting {
             // Before the renderer publishes its first page, as the app does it.
