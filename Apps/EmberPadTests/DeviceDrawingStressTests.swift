@@ -1,3 +1,5 @@
+import IOSurface
+import Metal
 import PencilKit
 import SwiftUI
 import UIKit
@@ -69,6 +71,162 @@ final class DeviceDrawingStressTests: XCTestCase {
         scenario.check("reads every display frame", frames > 30, "\(frames) frames read in about 1.2 s")
         _ = scenario.sampler.picture(page: 0, name: "sampler-page.png")
         scenario.finish(expectedStrokes: [0: scenario.bystanderCount])
+    }
+
+    /// The sampler's reading of ink that is meant to go (EP237), on what a frame is made to show on purpose: a
+    /// highlight away for one frame, by its views and by its tiles' own pixels, and one that stays after an erase, are
+    /// caught; a tile caught halfway through a redraw is not taken for a highlight gone. If this fails, "removed ink"
+    /// is not to be trusted in any scenario after it.
+    func test01b_SamplerSeesInkMeantToGo() throws {
+        let scenario = try StressScenario(tool: "sampler.removedInk", title: "Frame sampler, ink meant to go", self)
+        let sampler = scenario.sampler
+        let rows = scenario.fit((0..<7).map { 170 + CGFloat($0) * 70 })
+        scenario.tools.select(.highlighter)
+        let marks = rows.enumerated().map { n, y in
+            let id = scenario.pen(StressInk.samples(StressInk.line(from: CGPoint(x: 80, y: y), to: CGPoint(x: 460, y: y)), speed: 900,
+                                                    seed: UInt64(n)), "highlight \(n + 1)", timesInk: false)
+            StressPage.pump(0.03)
+            return id
+        }
+        scenario.settle()
+        let written = scenario.page.saved(0).filter { $0.ink.inkType == .marker }
+        let unread = marks.compactMap { sampler.mark($0) }.filter { !$0.everShown }.map(\.label)
+        scenario.check("the highlights are on the page", written.count == rows.count && unread.isEmpty,
+                       "\(written.count) of \(rows.count) saved, at heights \(written.map { Int($0.renderBounds.midY) }); never read as ink: \(unread)")
+        // Whole tiles are wiped below, with the ink that is meant to stay.
+        sampler.releaseAll()
+
+        /// Watches highlight `n` as ink meant to go while `force` is given each display frame from the third on.
+        func watch(_ n: Int, _ force: @escaping (Int) -> Void) -> StressFrameSampler.Mark {
+            var frame = -3
+            sampler.expectGone(marks[n])
+            sampler.beforeRead = {
+                frame += 1
+                if frame >= 0 { force(frame) }
+            }
+            StressPage.pump(0.6)
+            sampler.beforeRead = nil
+            sampler.release(marks[n])
+            return sampler.mark(marks[n])!
+        }
+        func told(_ mark: StressFrameSampler.Mark) -> String {
+            func say(_ leaving: StressFrameSampler.Leaving) -> String {
+                guard let gone = leaving.firstGoneAt else { return "never away" }
+                return leaving.cameBackAt.map { String(format: "away for %.0f ms", ($0 - gone) * 1000) } ?? "away for good"
+            }
+            return "\(say(mark.leaving)); the earlier reading: \(say(mark.earlierLeaving)); "
+                + mark.steps.map { "\($0.shown)/\($0.points) shown, \($0.earlier) by the earlier\($0.why.map { " (\($0))" } ?? "")" }.joined(separator: ", then ")
+        }
+        /// Away and back again at once: forced for one frame, with room for a busy Mac to drop a few.
+        func oneFrame(_ mark: StressFrameSampler.Mark) -> Bool {
+            guard let gone = mark.leaving.firstGoneAt, let back = mark.leaving.cameBackAt, mark.leaving.goneAt == nil else { return false }
+            return back - gone < 0.1
+        }
+
+        let still = watch(0) { _ in }
+        scenario.check("a highlight left alone never goes", still.leaving.everShown && still.leaving.firstGoneAt == nil, told(still))
+
+        let canvas = try XCTUnwrap(scenario.page.canvas(0))
+        var hidden: [UIView] = []
+        let blinked = watch(1) { frame in
+            if frame == 0 {
+                hidden = canvas.subviews.filter { !$0.isHidden }
+                hidden.forEach { $0.isHidden = true }
+            } else if frame == 1 {
+                hidden.forEach { $0.isHidden = false }
+            }
+        }
+        scenario.check("a highlight off the screen for one frame is caught", oneFrame(blinked), told(blinked))
+
+        let painter = try XCTUnwrap(StressHarnessTime.measure { StressTilePainter(sampler.pageSurfaces(over: sampler.mark(marks[2])!.points, page: 0)) })
+        let wiped = watch(2) { frame in
+            if frame == 0 { painter.wipe() } else if frame == 1 { painter.restore() }
+        }
+        scenario.check("a highlight its tiles lose for one frame is caught", oneFrame(wiped), told(wiped))
+
+        // Wiped and drawn again by one piece of GPU work, still going when the frame is read: the finished tile has it.
+        let redrawPainter = try XCTUnwrap(StressHarnessTime.measure { StressTilePainter(sampler.pageSurfaces(over: sampler.mark(marks[3])!.points, page: 0)) })
+        var halfway = false
+        let middle = sampler.mark(marks[3])!.points[4]
+        let redrawn = watch(3) { frame in
+            guard frame == 0 else { return }
+            redrawPainter.redrawSlowly()
+            // The frame is read as soon as the tile's memory holds no highlight, long before the work is done.
+            let deadline = CACurrentMediaTime() + 0.05
+            while !halfway, CACurrentMediaTime() < deadline { halfway = sampler.isBareWithoutWaiting(middle, page: 0) }
+        }
+        scenario.check("a tile read halfway through its redraw is not a highlight gone", redrawn.leaving.firstGoneAt == nil, told(redrawn))
+        scenario.check("that tile was caught halfway", halfway, "without waiting for the GPU it read \(halfway ? "bare" : "as ink")",
+                       advisory: true)
+        for (name, mark) in [("off the screen", blinked), ("wiped", wiped), ("halfway through a redraw", redrawn)] {
+            scenario.note("\(name): \(told(mark))")
+        }
+
+        // Erased for real, with the whole-stroke eraser.
+        scenario.tools.select(.eraser)
+        scenario.tools.setEraserMode(.wholeStroke)
+        scenario.tools.selectEraserSize(0)
+        let page = try XCTUnwrap(scenario.page.inkView(0))
+        func sweep(_ n: Int, beforeLift: () -> Void = {}) -> CFTimeInterval {
+            sampler.expectGone(marks[n])
+            var pencil = StressPencil(page: scenario.page, pageIndex: 0)
+            let path = StressInk.samples(StressInk.line(from: CGPoint(x: 120, y: rows[n]), to: CGPoint(x: 420, y: rows[n])), speed: 900, seed: 7)
+            pencil.down(at: path[0])
+            path.dropFirst().forEach { pencil.move(to: $0) }
+            beforeLift()
+            pencil.lift()
+            return CACurrentMediaTime()
+        }
+
+        // A copy of the highlight stays on the screen for 0.4 s after the lift.
+        let copy = PKCanvasView(frame: canvas.bounds)
+        copy.overrideUserInterfaceStyle = .light
+        copy.backgroundColor = .clear
+        copy.isOpaque = false
+        copy.isUserInteractionEnabled = false
+        let stroke = try XCTUnwrap(scenario.page.saved(0).first { abs($0.renderBounds.midY - rows[4]) < 8 && $0.ink.inkType == .marker })
+        copy.drawing = PKDrawing(strokes: [stroke])
+        page.addSetAsideInk(copy)
+        StressPage.pump(0.5)
+        // Making that canvas held the main thread, and is not the app's: the stalls are timed from here.
+        sampler.resetTiming()
+        var lift = sweep(4)
+        StressPage.pump(0.4)
+        let stays = sampler.mark(marks[4])!
+        let stillShown = stays.leaving.goneAt == nil && stays.leaving.everShown
+        copy.removeFromSuperview()
+        StressPage.pump(0.6)
+        let late = stays.leaving.goneAt.map { $0 - lift }
+        sampler.release(marks[4])
+        scenario.check("a highlight that stays after its erase is caught", stillShown && (late ?? 0) > StressBounds.removal,
+                       "still shown 0.4 s after the lift: \(stillShown); gone " + (late.map { String(format: "%.0f ms", $0 * 1000) } ?? "never")
+                           + "; " + told(stays))
+        scenario.settle()
+
+        // Its patches taken away while the eraser is still down: the page still holds the highlight, and shows it again.
+        lift = sweep(5) {
+            StressPage.pump(0.1)
+            page.dropErasePatches()
+            StressPage.pump(0.1)
+        }
+        StressPage.pump(0.6)
+        let returned = sampler.mark(marks[5])!
+        sampler.release(marks[5])
+        scenario.check("a highlight that shows again when its patches go is caught",
+                       returned.leaving.cameBackAt.map { $0 < lift } ?? false, told(returned))
+        scenario.settle()
+
+        // Left alone: off the screen, under the patches, before the lift, though the page's tiles keep it until after.
+        lift = sweep(6)
+        StressPage.pump(0.6)
+        let erased = sampler.mark(marks[6])!
+        sampler.release(marks[6])
+        let record = StressRemoval(erased, how: "whole-stroke eraser", lift: lift, began: sampler.scenarioStart, screen: nil)
+        scenario.check("a highlight under the erase's patches is gone", (record.goneMs ?? 1) <= 0 && (record.patchUpMs ?? 1) <= 0
+                           && record.cameBackMs == nil && (record.patchDownMs ?? -1) > 0,
+                       "gone \(StressRemoval.say(record.goneMs)), patches up \(StressRemoval.say(record.patchUpMs)) and down "
+                           + "\(StressRemoval.say(record.patchDownMs)); the earlier reading: gone \(StressRemoval.say(record.earlierGoneMs)); " + told(erased))
+        scenario.finish(expectedStrokes: [0: scenario.bystanderCount + 4])
     }
 
     // MARK: - The pen
@@ -1697,6 +1855,18 @@ final class StressScenario {
         XCTAssertTrue(passed, "\(tool): \(name): \(detail)", file: file, line: line) }
     }
 
+    /// The removals with every step of both readings (EP237), attached to the scenario's own test: the summary keeps
+    /// only the last run of a scenario repeated in one go.
+    private func attachRemovals() {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(removalRecords) else { return }
+        let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.json")
+        attachment.name = "\(tool)-removals.json"
+        attachment.lifetime = .keepAlways
+        testCase?.add(attachment)
+    }
+
     /// The page draws strokes in the order they were written, so a later stroke lies over an earlier one.
     func checkWritingOrder(_ strokes: [PKStroke]) {
         let dates = strokes.map(\.path.creationDate)
@@ -1905,19 +2075,18 @@ final class StressScenario {
         }
         // Removal.
         if !removals.isEmpty {
-            var slow: [String] = [], stayed: [String] = [], back: [String] = [], unseen: [String] = []
+            var slow: [String] = [], stayed: [String] = [], back: [String] = [], unseen: [String] = [], earlier: [String] = []
             var times: [Double] = []
             for removal in removals {
                 guard let mark = sampler.mark(removal.id) else { continue }
-                removalRecords.append(StressRemoval(mark: mark.label, how: removal.label, lift: removal.lift - sampler.scenarioStart,
-                                                    goneMs: mark.goneAt.map { ($0 - removal.lift) * 1000 },
-                                                    cameBackMs: mark.cameBackAt.map { ($0 - removal.lift) * 1000 },
-                                                    screen: removal.screen))
-                if let cameBack = mark.cameBackAt {
+                let record = StressRemoval(mark, how: removal.label, lift: removal.lift, began: sampler.scenarioStart, screen: removal.screen)
+                removalRecords.append(record)
+                if let line = record.earlierReading { earlier.append(line) }
+                if let cameBack = mark.leaving.cameBackAt {
                     back.append("\(mark.label) (" + String(format: "%.0f ms", (cameBack - removal.lift) * 1000) + ")")
                 }
-                guard let gone = mark.goneAt else {
-                    if mark.everShown { stayed.append(mark.label) } else { unseen.append(mark.label) }
+                guard let gone = mark.leaving.goneAt else {
+                    if mark.leaving.everShown { stayed.append(mark.label) } else { unseen.append(mark.label) }
                     continue
                 }
                 let time = max(0, gone - removal.lift)
@@ -1931,6 +2100,13 @@ final class StressScenario {
                       : (stayed.isEmpty ? "" : "still shown: \(stayed.prefix(4).joined(separator: ", ")). ")
                         + (slow.isEmpty ? "" : "late: \(slow.prefix(4).joined(separator: ", "))"))
             check("removed ink stays gone", back.isEmpty, back.isEmpty ? "none came back" : "came back: \(back.prefix(4).joined(separator: ", "))")
+            // What the reading before EP237 makes of the same frames, by the same bounds: it waits for nothing and does
+            // not see the erase's patches. Never failed on, so that nothing the two checks above no longer say is hidden.
+            check("removed ink by the earlier reading", earlier.isEmpty, earlier.isEmpty ? "says the same" : earlier.joined(separator: "; "),
+                  advisory: true)
+            metrics["removalGPUWaitMaxMs"] = sampler.longestFinishedWait * 1000
+            if sampler.unreadLeaving > 0 { notes.append("removed ink not judged \(sampler.unreadLeaving) times: the frame had no waits for the GPU left") }
+            attachRemovals()
         }
         // Stalls.
         let gaps = sampler.appFrameGaps.sorted()
@@ -1977,6 +2153,121 @@ final class StressScenario {
                                       durationSeconds: Date().timeIntervalSince(began))
         StressRun.record(result)
         page.close()
+    }
+}
+
+// MARK: - Ink meant to go
+
+extension StressRemoval {
+    /// `mark` as the sampler read it, its times from the `lift` that removed it.
+    @MainActor
+    init(_ mark: StressFrameSampler.Mark, how: String, lift: CFTimeInterval, began: CFTimeInterval, screen: [Double]?) {
+        func ms(_ time: CFTimeInterval?) -> Double? { time.map { ($0 - lift) * 1000 } }
+        self.init(mark: mark.label, how: how, lift: lift - began, goneMs: ms(mark.leaving.goneAt), cameBackMs: ms(mark.leaving.cameBackAt),
+                  screen: screen, firstGoneMs: ms(mark.leaving.firstGoneAt), earlierGoneMs: ms(mark.earlierLeaving.goneAt),
+                  earlierFirstGoneMs: ms(mark.earlierLeaving.firstGoneAt), earlierCameBackMs: ms(mark.earlierLeaving.cameBackAt),
+                  patchUpMs: ms(mark.patchUpAt), patchDownMs: ms(mark.patchDownAt),
+                  steps: mark.steps.map { step in
+                      var step = step
+                      step.ms -= (lift - began) * 1000
+                      return step
+                  })
+    }
+
+    static func say(_ ms: Double?) -> String { ms.map { String(format: "%.0f ms", $0) } ?? "never" }
+
+    /// What the earlier reading would have failed this removal for, by the same bounds, with what the screen showed;
+    /// nil when it would have passed it.
+    var earlierReading: String? {
+        var said: [String] = []
+        if let back = earlierCameBackMs {
+            said.append("came back \(Self.say(back)) after going \(Self.say(earlierFirstGoneMs))")
+        }
+        if let gone = earlierGoneMs, gone > StressBounds.removal * 1000 { said.append("late, \(Self.say(gone))") }
+        // Never read as shown at all is not a removal that failed.
+        if earlierGoneMs == nil, earlierCameBackMs != nil || steps?.contains(where: { $0.earlier * 2 >= $0.points }) == true {
+            said.append("still shown")
+        }
+        guard !said.isEmpty else { return nil }
+        let patches = patchUpMs == nil ? "" : ", patches up \(Self.say(patchUpMs)) and down \(Self.say(patchDownMs))"
+        return "\(mark): \(said.joined(separator: ", ")) (on the screen: gone \(Self.say(goneMs)), came back \(Self.say(cameBackMs))\(patches))"
+    }
+}
+
+/// Draws on a page's own tiles with the GPU, as PencilKit does (EP237), so that the sampler's self-check can have a
+/// frame show what it must catch. It never waits for that work, and nothing but the self-check makes one.
+@MainActor
+final class StressTilePainter {
+    private let queue: MTLCommandQueue
+    private let tiles: [(tile: MTLTexture, kept: MTLTexture)]
+    private let busywork: MTLBuffer
+
+    /// Keeps a copy of `surfaces` as they are now, to draw them again from.
+    init?(_ surfaces: [IOSurface]) {
+        guard !surfaces.isEmpty, let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
+              let busywork = device.makeBuffer(length: 64 << 20, options: .storageModePrivate) else { return nil }
+        var tiles: [(tile: MTLTexture, kept: MTLTexture)] = []
+        for surface in surfaces {
+            let like = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: surface.width, height: surface.height,
+                                                                mipmapped: false)
+            like.usage = [.renderTarget, .shaderRead]
+            like.storageMode = .shared
+            guard let tile = device.makeTexture(descriptor: like, iosurface: surface, plane: 0) else { return nil }
+            like.storageMode = .private
+            guard let kept = device.makeTexture(descriptor: like) else { return nil }
+            tiles.append((tile, kept))
+        }
+        self.queue = queue
+        self.tiles = tiles
+        self.busywork = busywork
+        guard let work = queue.makeCommandBuffer(), let blit = work.makeBlitCommandEncoder() else { return nil }
+        for (tile, kept) in tiles { blit.copy(from: tile, to: kept) }
+        blit.endEncoding()
+        work.commit()
+        work.waitUntilCompleted()
+    }
+
+    /// The tiles drawn without any ink.
+    func wipe() { draw { wipe(in: $0) } }
+
+    /// The tiles drawn with the ink they had.
+    func restore() { draw { restore(in: $0) } }
+
+    /// The tiles wiped, then after several milliseconds of other work drawn with their ink, all in one piece of GPU
+    /// work, still going when this returns.
+    func redrawSlowly() {
+        draw { work in
+            wipe(in: work)
+            if let blit = work.makeBlitCommandEncoder() {
+                for value in 0..<24 { blit.fill(buffer: busywork, range: 0..<busywork.length, value: UInt8(value)) }
+                blit.endEncoding()
+            }
+            restore(in: work)
+        }
+    }
+
+    private func draw(_ body: (MTLCommandBuffer) -> Void) {
+        guard let work = queue.makeCommandBuffer() else { return }
+        body(work)
+        work.commit()
+        work.waitUntilScheduled()
+    }
+
+    private func wipe(in work: MTLCommandBuffer) {
+        for (tile, _) in tiles {
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = tile
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            work.makeRenderCommandEncoder(descriptor: pass)?.endEncoding()
+        }
+    }
+
+    private func restore(in work: MTLCommandBuffer) {
+        guard let blit = work.makeBlitCommandEncoder() else { return }
+        for (tile, kept) in tiles { blit.copy(from: kept, to: tile) }
+        blit.endEncoding()
     }
 }
 
