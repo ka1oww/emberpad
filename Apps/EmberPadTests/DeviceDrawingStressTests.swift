@@ -2120,7 +2120,11 @@ final class StressScenario {
             var times: [Double] = []
             for removal in removals {
                 guard let mark = sampler.mark(removal.id) else { continue }
-                let record = StressRemoval(mark, how: removal.label, lift: removal.lift, began: sampler.scenarioStart, screen: removal.screen)
+                var record = StressRemoval(mark, how: removal.label, lift: removal.lift, began: sampler.scenarioStart, screen: removal.screen)
+                if mark.followed {
+                    record.stalls = sampler.stalls(over: StressBounds.longestFrameGap)
+                        .map { [($0.from - removal.lift) * 1000, ($0.to - removal.lift) * 1000] }
+                }
                 removalRecords.append(record)
                 if let line = record.earlierReading { earlier.append(line) }
                 if let cameBack = mark.leaving.cameBackAt {
