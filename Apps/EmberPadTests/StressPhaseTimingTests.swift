@@ -78,4 +78,22 @@ final class StressPhaseTimingTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(later.worst, 0.18, "gaps \(later.gaps)")
         XCTAssertGreaterThan(later.gaps.count, 2)
     }
+
+    /// Every stall over the limit is listed with when it began and ended, not only the longest (EP237).
+    func testEveryStallOverTheLimitIsListedWithItsTimes() {
+        StressPage.pump(0.3)
+        var busySpells: [(from: CFTimeInterval, to: CFTimeInterval)] = []
+        for seconds in [0.4, 0.25] {
+            let from = CACurrentMediaTime()
+            busy(seconds)
+            busySpells.append((from, CACurrentMediaTime()))
+            StressPage.pump(0.2)
+        }
+        let stalls = sampler.stalls(over: 0.2)
+        for spell in busySpells {
+            XCTAssertTrue(stalls.contains { $0.from <= spell.from && $0.to >= spell.to && $0.to - $0.from >= 0.2 },
+                          "\(spell) is not in \(stalls)")
+        }
+        XCTAssertTrue(sampler.stalls(over: 10).isEmpty)
+    }
 }

@@ -180,6 +180,9 @@ struct StressRemoval: Codable {
     var writtenMs: Double? = nil
     var firstShownMs: Double? = nil
     var sweepMs: Double? = nil
+    /// Followed ink only: every stall of the scenario over `StressBounds.longestFrameGap`, as [from, to] from the lift
+    /// that removed it, so a reading taken across one can be told (the check itself names only the longest).
+    var stalls: [[Double]]? = nil
 }
 
 /// What a frame showed of ink that is meant to go (EP237), kept when it differs from the frame before.
@@ -964,6 +967,12 @@ final class StressFrameSampler {
     /// Starts timing frames afresh (each scenario's own stalls).
     func resetTiming() {
         frameGaps = []; appFrameGaps = []; appFrameTimes = []; costs = []; lastFrame = nil; metalFrames = 0
+    }
+
+    /// Every stall longer than `limit` so far, the sampler's own work taken off as in `appFrameGaps`: the frame before it
+    /// and the frame that ended it.
+    func stalls(over limit: Double) -> [(from: CFTimeInterval, to: CFTimeInterval)] {
+        zip(zip(frameGaps, appFrameGaps), appFrameTimes).filter { $0.0.1 > limit }.map { ($0.1 - $0.0.0, $0.1) }
     }
 
     /// The app's own frame gaps while `body` runs (EP126): each gap a frame ends inside it, and when it ended.
