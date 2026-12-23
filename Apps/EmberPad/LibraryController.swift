@@ -435,6 +435,9 @@ final class LibraryController: ObservableObject {
         #endif
         let session = DocumentSession(record: record, pdf: pdf, originalURL: url, pages: pages, drawings: drawings, store: store)
         sessions[id] = session
+        #if DEBUG
+        UITestLaunch.writeUntilKilledIfRequested(in: session)
+        #endif
         return session
     }
 

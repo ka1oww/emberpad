@@ -117,6 +117,10 @@ struct LibraryView: View {
                 Text("\(pickerCallbacks)").font(.system(size: 1)).opacity(0.01).frame(width: 1, height: 1)
                     .accessibilityIdentifier("UITestPickerCallbacks")
             }
+            if let ink = UITestLaunch.inkAfterKill {
+                Text(ink).font(.system(size: 1)).opacity(0.01).frame(width: 1, height: 1)
+                    .accessibilityIdentifier("UITestInkAfterKill")
+            }
         }
         #endif
         .sheet(isPresented: $showPairing) { PairingScannerSheet(pairing: pairing, presentation: presentation) }

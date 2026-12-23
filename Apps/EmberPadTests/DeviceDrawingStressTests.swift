@@ -1351,15 +1351,7 @@ final class DeviceDrawingStressTests: XCTestCase {
     // MARK: - Summary
 
     func test99_Summary() throws {
-        try StressRun.write()
-        let json = XCTAttachment(data: try StressRun.summaryJSON(), uniformTypeIdentifier: "public.json")
-        json.name = "stress-summary.json"
-        json.lifetime = .keepAlways
-        add(json)
-        let markdown = XCTAttachment(string: StressRun.markdown())
-        markdown.name = "stress-summary.md"
-        markdown.lifetime = .keepAlways
-        add(markdown)
+        try StressRun.attach(to: self)
         print("EP110 STRESS SUMMARY: \(StressRun.directory.path)\n\(StressRun.markdown())")
     }
 }
@@ -1391,14 +1383,16 @@ final class StressScenario {
     private let began = Date()
 
     /// `ink` is more ink on page 0 when the scenario begins, after the handwriting every scenario has there, and
-    /// `otherPages` the ink on the other pages.
-    init(tool: String, title: String, _ testCase: XCTestCase, ink: [PKStroke] = [], otherPages: [Int: [PKStroke]] = [:]) throws {
+    /// `otherPages` the ink on the other pages. `ownPage` is a page made for the scenario instead, whose ink begins with
+    /// that handwriting.
+    init(tool: String, title: String, _ testCase: XCTestCase, ink: [PKStroke] = [], otherPages: [Int: [PKStroke]] = [:],
+         ownPage: StressPage? = nil) throws {
         self.tool = tool
         self.title = title
         self.testCase = testCase
         let bystanders = StressInk.bystanders()
         bystanderCount = bystanders.count
-        page = try StressPage(pages: 3, ink: otherPages.merging([0: bystanders + ink]) { _, first in first })
+        page = try ownPage ?? StressPage(pages: 3, ink: otherPages.merging([0: bystanders + ink]) { _, first in first })
         sampler.scenario = tool
         sampler.scenarioStart = CACurrentMediaTime()
         notes.append(String(format: "began at %.3f (Unix time)", Date().timeIntervalSince1970))
@@ -1682,7 +1676,10 @@ final class StressScenario {
     func settle() { page.settle() }
 
     /// A moment in the scenario, for reading the hidden runs against.
-    func note(_ text: String) { notes.append(String(format: "%@ at %.2f s", text, CACurrentMediaTime() - sampler.scenarioStart)) }
+    func note(_ text: String, timed: Bool = true) {
+        guard timed else { return notes.append(text) }
+        notes.append(String(format: "%@ at %.2f s", text, CACurrentMediaTime() - sampler.scenarioStart))
+    }
 
     /// The sample indices a mark watches: eight spread along the stroke, short of its tips.
     private static func picks(_ count: Int) -> [Int] {
