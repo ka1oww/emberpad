@@ -58,6 +58,27 @@ final class InkSavesWhileWritingTests: XCTestCase {
         XCTAssertLessThanOrEqual(Double(saves.count), ended - began + 1, "at most one save per deadline")
     }
 
+    /// The save starts at the deadline, counted from the first unsaved stroke, not from the latest one. What reaches the
+    /// disk cannot show this: a late save writes the ink of the time it was late as well.
+    func testTheSaveStartsAtTheDeadlineAfterTheFirstUnsavedStroke() async throws {
+        let made = try SavedWorksheet.make(in: root, pdf: StudentMirrorFixture.worksheetPDF(pages: 1, role: .student), pages: 1)
+        let deadline = 2.0
+        made.session.saveTiming = InkSaveTiming(pause: .seconds(60), deadline: .seconds(deadline))
+        var saves: [InkSave] = []
+        made.session.inkDidSave = { saves.append($0) }
+        let first = CACurrentMediaTime()
+        var strokes = 0
+        while saves.isEmpty, CACurrentMediaTime() - first < 10 {
+            strokes += 1
+            made.session.update(Self.ink(strokes), page: 0)
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let save = try XCTUnwrap(saves.first, "the writing was saved as it went on")
+        XCTAssertTrue(save.byDeadline)
+        XCTAssertGreaterThanOrEqual(save.began - first, deadline, "not before the deadline")
+        XCTAssertLessThan(save.began - first, deadline + 1.5, "and not long after it")
+    }
+
     /// Strokes arrive faster than a save takes, on a page heavy enough that each save meets several. One save per
     /// deadline, never back to back, and the file never steps back.
     func testSavesAndStrokesThatOverlapNeverStepBackOrRunBackToBack() async throws {
@@ -70,7 +91,8 @@ final class InkSavesWhileWritingTests: XCTestCase {
         var onDisk = 0
         var duringASave = 0
         let began = CACurrentMediaTime()
-        while CACurrentMediaTime() - began < 3 {
+        // Three seconds, or on a loaded simulator as long as it takes for enough saves to judge.
+        while CACurrentMediaTime() - began < 3 || (saves.count <= 3 && CACurrentMediaTime() - began < 30) {
             strokes.append(InkKeepsEveryStrokeTests.liveStroke(y: 100, at: strokes.count))
             made.session.update(PKDrawing(strokes: strokes), page: 0)
             try await Task.sleep(for: .milliseconds(8))
@@ -102,6 +124,8 @@ final class InkSavesWhileWritingTests: XCTestCase {
         var saves: [InkSave] = []
         made.session.inkDidSave = { saves.append($0) }
         made.session.update(Self.ink(3), page: 0)
+        try await wait { !saves.isEmpty }
+        // Past the deadline: it saves nothing more.
         try await Task.sleep(for: .milliseconds(1500))
         XCTAssertEqual(saves.map(\.byDeadline), [false], "saved once, by the pause")
         XCTAssertEqual(try made.strokesOnDisk("pdf-0"), 3)
@@ -176,16 +200,22 @@ final class InkSavesWhileWritingTests: XCTestCase {
         let blocked = made.inkURL("pdf-0")
         try FileManager.default.createDirectory(at: blocked, withIntermediateDirectories: true)
         made.session.update(Self.ink(2), page: 0)
-        try await Task.sleep(for: .milliseconds(700))
+        try await wait { made.session.saveError != nil }
         XCTAssertNotNil(made.session.saveError, "the failure shows")
         XCTAssertTrue(made.session.hasUnsavedInk, "the page stays unsaved")
 
         try FileManager.default.removeItem(at: blocked)
         made.session.update(Self.ink(3), page: 0)
-        try await Task.sleep(for: .milliseconds(700))
+        try await wait { !made.session.hasUnsavedInk && made.session.saveError == nil }
         XCTAssertEqual(try made.strokesOnDisk("pdf-0"), 3)
         XCTAssertNil(made.session.saveError)
         XCTAssertFalse(made.session.hasUnsavedInk)
+    }
+
+    /// Waits for a save to end, however long a loaded simulator takes over it, up to ten seconds.
+    private func wait(until done: () -> Bool) async throws {
+        let began = CACurrentMediaTime()
+        while !done(), CACurrentMediaTime() - began < 10 { try await Task.sleep(for: .milliseconds(20)) }
     }
 
     private static func ink(_ count: Int) -> PKDrawing {
