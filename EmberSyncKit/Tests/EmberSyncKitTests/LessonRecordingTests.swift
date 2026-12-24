@@ -82,6 +82,24 @@ struct LessonRecordingTests {
         #expect(decoded.readiness?.camera == nil && decoded.cameraName == nil)
     }
 
+    /// EP230: whether the lesson records with no camera travels as the Mac says it. A Companion that says nothing about
+    /// it, whether or not it names a camera, decodes as not said, never as missing.
+    @Test func aMissingCameraIsOnlyWhatTheMacSays() throws {
+        for missing in [true, false, nil] as [Bool?] {
+            for name in ["iPhone Camera", nil] as [String?] {
+                let status = PresentLessonStatus(state: .recording, micName: "BOYA BY-M1", cameraName: name, cameraMissing: missing)
+                #expect(try PresentCodec.decodeReply(PresentCodec.encode(.lesson(status))) == .lesson(status))
+            }
+        }
+        let older = EP194Reply.lesson(EP194Status(state: "recording", startedAt: Date(timeIntervalSince1970: 1_794_700_000),
+                                                  micIsFallback: false, kind: "lesson", offersClips: false))
+        guard case .lesson(let decoded) = try PresentCodec.decodeReply(PropertyListEncoder().encode(older)) else {
+            Issue.record("not a lesson reply")
+            return
+        }
+        #expect(decoded.state == .recording && decoded.cameraMissing == nil)
+    }
+
     /// EP208: the upright clip (EP194) is gone. A status from an EP194 Companion, which says it offers clips and is
     /// recording one, still decodes here as a plain recording; and an EP194 iPad's `startClip` is dropped from its
     /// update, the rest of the update kept, so the Mac never starts anything from it and the link stays open.

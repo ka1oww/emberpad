@@ -422,6 +422,8 @@ final class FakeCameras: LessonCameraSystem {
     var deliversFrames = true
     /// The camera cannot be opened at all.
     var failsToOpen = false
+    /// How long the camera takes to send its first frame after opening, as a real one does.
+    var firstFrameDelay: TimeInterval = 0
     private(set) var requests = 0
     /// How many times the cameras were listed.
     private(set) var searches = 0
@@ -452,7 +454,8 @@ final class FakeCameras: LessonCameraSystem {
 
     func makeSource(_ candidate: LessonCamera.Candidate) throws -> LessonVideoSource {
         guard available.contains(candidate) else { throw LessonCameraFailure.deviceGone(candidate.name) }
-        let source = SyntheticVideoSource(candidate: candidate, delivers: deliversFrames, failsToOpen: failsToOpen)
+        let source = SyntheticVideoSource(candidate: candidate, delivers: deliversFrames, failsToOpen: failsToOpen,
+                                          firstFrameDelay: firstFrameDelay)
         sources.append(source)
         return source
     }
@@ -464,6 +467,7 @@ final class SyntheticVideoSource: LessonVideoSource, @unchecked Sendable {
     let candidate: LessonCamera.Candidate
     private var delivers: Bool
     private let failsToOpen: Bool
+    private let firstFrameDelay: TimeInterval
     private let queue = DispatchQueue(label: "EmberPadCompanion.lesson.fake-camera")
     private let lock = NSLock()
     private var timer: DispatchSourceTimer?
@@ -471,10 +475,11 @@ final class SyntheticVideoSource: LessonVideoSource, @unchecked Sendable {
     private(set) var isRunning = false
     private(set) var framesSent = 0
 
-    init(candidate: LessonCamera.Candidate, delivers: Bool, failsToOpen: Bool) {
+    init(candidate: LessonCamera.Candidate, delivers: Bool, failsToOpen: Bool, firstFrameDelay: TimeInterval = 0) {
         self.candidate = candidate
         self.delivers = delivers
         self.failsToOpen = failsToOpen
+        self.firstFrameDelay = firstFrameDelay
     }
 
     var name: String { candidate.name }
@@ -505,7 +510,7 @@ final class SyntheticVideoSource: LessonVideoSource, @unchecked Sendable {
         nonisolated(unsafe) let picture = buffer
         let duration = settings.frameDuration
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: .nanoseconds(Int(1_000_000_000 / max(1, settings.frameRate))))
+        timer.schedule(deadline: .now() + firstFrameDelay, repeating: .nanoseconds(Int(1_000_000_000 / max(1, settings.frameRate))))
         timer.setEventHandler { [weak self] in
             guard let self, self.lock.withLock({ self.delivers }) else { return }
             var timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: CMClockGetTime(CMClockGetHostTimeClock()),

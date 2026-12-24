@@ -392,6 +392,215 @@ final class LessonCameraTests: XCTestCase {
         await lesson.finish()
     }
 
+    // MARK: Saying the camera is missing (EP230)
+
+    /// No iPhone at the start, plugged in, pulled out and plugged in again: "No camera" is there at once each time the
+    /// lesson has none, goes with the camera's first frame, and the lesson is one file that plays to its end.
+    func testNoCameraIsSaidFromTheStartAndEachTimeTheCableIsPulled() async throws {
+        let cameras = FakeCameras(available: [])
+        let (lesson, statuses, folder) = try await recording(cameras)
+        try await waitUntil(timeout: 1) { lesson.status.cameraMissing == true }
+        try await pause(1.2)
+
+        cameras.available = [FakeCameras.iPhone]
+        cameras.onChange?()
+        try await waitUntil { lesson.status.cameraName != nil }
+        XCTAssertEqual(lesson.status.cameraMissing, false, "gone with the camera's first frame")
+        try await pause(1.2)
+
+        cameras.available = []
+        try XCTUnwrap(cameras.sources.last).unplug()
+        try await waitUntil(timeout: 1) { lesson.status.cameraMissing == true }
+        XCTAssertNil(lesson.status.cameraName)
+        try await pause(1.2)
+
+        cameras.available = [FakeCameras.iPhone]
+        cameras.onChange?()
+        try await waitUntil { lesson.status.cameraName != nil }
+        try await pause(1.2)
+        await lesson.finish()
+
+        XCTAssertEqual(changes(statuses), [false, true, false, true, false, nil], "each once, and nothing once the lesson ended")
+        checkTheWordsAgree(statuses)
+        XCTAssertTrue(statuses.all.allSatisfy { $0.warning == nil }, "never a warning")
+        let record = try await checkOneFilePlaysToItsEnd(folder)
+        XCTAssertEqual(record.camera?.files.map(\.name), ["camera.mp4", "camera-2.mp4"])
+    }
+
+    /// The camera freezes without macOS saying so: "No camera" from when it is closed until a retry's first frame. The
+    /// retries that find it still frozen do not make the words blink.
+    func testNoCameraIsSaidWhileAFrozenCameraIsRetriedAndGoesWhenItComesBack() async throws {
+        var options = options()
+        options.cameraRetryInterval = 1
+        options.cameraStartupLimit = 1
+        let cameras = FakeCameras(available: [FakeCameras.iPhone])
+        let (lesson, statuses, folder) = try await recording(cameras, options: options)
+        try await waitUntil { lesson.status.cameraName != nil }
+        try await pause(1.2)
+        cameras.deliversFrames = false
+        try XCTUnwrap(cameras.sources.first).stall()
+        try await waitUntil(timeout: 6) { lesson.status.cameraMissing == true }
+        try await waitUntil(timeout: 15) { cameras.sources.count >= 3 }
+        cameras.deliversFrames = true
+        try await waitUntil(timeout: 10) { lesson.status.cameraName != nil }
+        try await pause(1.2)
+        await lesson.finish()
+
+        XCTAssertEqual(changes(statuses), [false, true, false, nil], "said once, through every retry")
+        checkTheWordsAgree(statuses)
+        XCTAssertTrue(statuses.all.allSatisfy { $0.warning == nil })
+        _ = try await checkOneFilePlaysToItsEnd(folder)
+    }
+
+    /// Camera access off, or never asked: said as soon as the lesson records.
+    func testNoCameraIsSaidWhenAccessIsOff() async throws {
+        for access in [PresentCameraReadiness.Access.off, .notAsked] {
+            let cameras = FakeCameras(available: [FakeCameras.iPhone])
+            cameras.access = access
+            let (lesson, statuses, folder) = try await recording(cameras)
+            XCTAssertEqual(lesson.status.cameraMissing, true, "\(access)")
+            try await pause(1.5)
+            await lesson.finish()
+            XCTAssertEqual(changes(statuses), [false, true, nil], "\(access)")
+            checkTheWordsAgree(statuses)
+            _ = try await checkOneFilePlaysToItsEnd(folder)
+        }
+    }
+
+    /// A camera slow to be listed and to send its first frame (a real iPhone took 2.7 s) never makes "No camera" show at
+    /// the start; the Mac's menu says it is looking.
+    func testNoCameraIsNeverSaidWhileTheCameraIsStillOpening() async throws {
+        let cameras = FakeCameras(available: [FakeCameras.iPhone])
+        cameras.answerDelay = 2
+        cameras.firstFrameDelay = 2.5
+        let (lesson, statuses, folder) = try await recording(cameras)
+        XCTAssertEqual(CompanionLessonSection.cameraLine(lesson.status), "Looking for the camera…")
+        try await waitUntil(timeout: 8) { lesson.status.cameraName != nil }
+        try await pause(1.2)
+        await lesson.finish()
+        XCTAssertEqual(changes(statuses), [false, nil], "never said")
+        _ = try await checkOneFilePlaysToItsEnd(folder)
+    }
+
+    /// A camera that opens and never sends a frame, one that cannot be opened, and a camera search macOS never answers:
+    /// said once the recorder gives up on it, not before.
+    func testNoCameraIsSaidOnceTheRecorderGivesUpOnTheFirstCamera() async throws {
+        for reason in ["silent", "cannot open", "never listed"] {
+            var options = options()
+            options.cameraStartupLimit = 1.5
+            options.cameraTimeout = 1
+            let cameras = FakeCameras(available: [FakeCameras.iPhone])
+            cameras.deliversFrames = reason != "silent"
+            cameras.failsToOpen = reason == "cannot open"
+            cameras.answerDelay = reason == "never listed" ? 10 : 0
+            let (lesson, statuses, folder) = try await recording(cameras, options: options)
+            if reason != "cannot open" {
+                try await pause(0.4)
+                XCTAssertEqual(lesson.status.cameraMissing, false, "\(reason): not given up on yet")
+            }
+            try await waitUntil(timeout: 5) { lesson.status.cameraMissing == true }
+            try await pause(1)
+            await lesson.finish()
+            XCTAssertEqual(changes(statuses), [false, true, nil], reason)
+            checkTheWordsAgree(statuses)
+            _ = try await checkOneFilePlaysToItsEnd(folder)
+        }
+    }
+
+    /// The Mac sleeping closes the camera and waking opens it again: not a missing camera.
+    func testNoCameraIsNotSaidForTheMacsSleep() async throws {
+        var options = options()
+        options.watchSleep = true
+        let cameras = FakeCameras(available: [FakeCameras.iPhone])
+        let (lesson, statuses, folder) = try await recording(cameras, options: options)
+        try await waitUntil { lesson.status.cameraName != nil }
+        try await pause(1.2)
+        let center = NSWorkspace.shared.notificationCenter
+        center.post(name: NSWorkspace.willSleepNotification, object: nil)
+        try await waitUntil { lesson.status.cameraName == nil }
+        try await pause(0.5)
+        center.post(name: NSWorkspace.didWakeNotification, object: nil)
+        try await waitUntil { lesson.status.cameraName != nil }
+        try await pause(1.2)
+        await lesson.finish()
+        XCTAssertEqual(changes(statuses), [false, nil])
+        let record = try LessonRecord.read(from: folder)
+        XCTAssertEqual(record.status, .complete)
+        XCTAssertEqual(record.camera?.files.count, 2)
+    }
+
+    /// No camera and a silent microphone together: the microphone's warning is exactly what it is with a camera, and
+    /// both are said until the sound comes back.
+    func testNoCameraLeavesTheMicrophonesWarningAsItIs() async throws {
+        var options = options()
+        options.warnAfter = 2
+        let microphones = FakeMicrophones(available: [FakeMicrophones.boya])
+        microphones.silences = [1..<5]
+        let (lesson, statuses, folder) = try await recording(FakeCameras(available: []), options: options, microphones: microphones)
+        try await waitUntil(timeout: 6) { lesson.status.warning != nil }
+        XCTAssertEqual(lesson.status.warning, "Microphone silent")
+        XCTAssertEqual(lesson.status.cameraMissing, true)
+        try await waitUntil(timeout: 6) { lesson.status.warning == nil }
+        XCTAssertEqual(lesson.status.cameraMissing, true, "the sound is back, the camera is not")
+        try await pause(1)
+        await lesson.finish()
+        checkTheWordsAgree(statuses)
+        _ = try await checkOneFilePlaysToItsEnd(folder)
+    }
+
+    /// Starts a lesson with `cameras`, keeping every status it sends from the start.
+    private func recording(_ cameras: FakeCameras, options custom: CompanionLessonModel.Options? = nil,
+                           microphones: FakeMicrophones? = nil) async throws -> (CompanionLessonModel, Statuses, URL) {
+        let lesson = CompanionLessonModel(options: custom ?? options(),
+                                          microphones: microphones ?? FakeMicrophones(available: [FakeMicrophones.boya]), cameras: cameras)
+        let statuses = Statuses()
+        lesson.onStatus = { statuses.all.append($0) }
+        lesson.start()
+        try await waitUntil { lesson.status.state == .recording }
+        return (lesson, statuses, try XCTUnwrap(lesson.folder))
+    }
+
+    /// What `cameraMissing` said from when the lesson recorded, each change once.
+    private func changes(_ statuses: Statuses) -> [Bool?] {
+        statuses.all.drop { $0.state != .recording }.map(\.cameraMissing).reduce(into: []) { found, next in
+            if found.isEmpty || found.last! != next { found.append(next) }
+        }
+    }
+
+    /// The Mac's menu says "No camera" in exactly the statuses that make the iPad say it, and never beside a camera's name.
+    private func checkTheWordsAgree(_ statuses: Statuses, line: UInt = #line) {
+        for status in statuses.all where status.state == .recording {
+            XCTAssertEqual(CompanionLessonSection.cameraLine(status).hasPrefix("No camera"), status.cameraMissing == true, line: line)
+            XCTAssertFalse(status.cameraName != nil && status.cameraMissing == true, line: line)
+        }
+    }
+
+    /// The lesson was never stopped, paused or restarted: one `lesson.mp4`, as long as the lesson, whose picture and
+    /// sound both decode to their end.
+    private func checkOneFilePlaysToItsEnd(_ folder: URL, line: UInt = #line) async throws -> LessonRecord {
+        let record = try LessonRecord.read(from: folder)
+        XCTAssertEqual(record.status, .complete, line: line)
+        XCTAssertEqual(record.files.map(\.name), ["lesson.mp4"], "one file", line: line)
+        let file = try XCTUnwrap(record.files.first)
+        let length = try XCTUnwrap(file.endOffset) - file.startOffset
+        let asset = AVURLAsset(url: folder.appendingPathComponent("lesson.mp4"))
+        let reader = try AVAssetReader(asset: asset)
+        for type in [AVMediaType.video, .audio] {
+            let tracks = try await asset.loadTracks(withMediaType: type)
+            let track = try XCTUnwrap(tracks.first, "\(type.rawValue)", line: line)
+            let range = try await track.load(.timeRange)
+            XCTAssertEqual(range.end.seconds, length, accuracy: 0.3, "\(type.rawValue) runs to the lesson's end", line: line)
+            let settings: [String: Any] = type == .video
+                ? [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA] : [AVFormatIDKey: kAudioFormatLinearPCM]
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: settings)
+            reader.add(output)
+        }
+        XCTAssertTrue(reader.startReading(), line: line)
+        for output in reader.outputs { while output.copyNextSampleBuffer() != nil {} }
+        XCTAssertEqual(reader.status, .completed, "every frame and sound decodes", line: line)
+        return record
+    }
+
     // MARK: Ready to teach
 
     /// Ready to teach hears which camera a lesson would record, whether macOS allows it, and the room an hour takes

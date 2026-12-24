@@ -83,10 +83,14 @@ public struct PresentLessonStatus: Equatable, Codable, Sendable {
     /// EP213: the camera being recorded beside the presentation, while it records; nil while none is (the camera is
     /// optional, so a lesson without one is not a problem). Always nil from a Companion older than this.
     public var cameraName: String?
+    /// EP230: the lesson records with no camera: none found, unplugged, closed for sending nothing, or access off.
+    /// False while a camera records, and while the first one is still being found and opened. Nil when no lesson
+    /// records, and always from a Companion older than this, so the iPad never guesses.
+    public var cameraMissing: Bool?
 
     public init(state: State, startedAt: Date? = nil, micName: String? = nil, micIsFallback: Bool = false,
                 warning: String? = nil, message: String? = nil, handledCommand: UUID? = nil,
-                readiness: PresentLessonReadiness? = nil, cameraName: String? = nil) {
+                readiness: PresentLessonReadiness? = nil, cameraName: String? = nil, cameraMissing: Bool? = nil) {
         self.state = state
         self.startedAt = startedAt
         self.micName = micName
@@ -96,6 +100,7 @@ public struct PresentLessonStatus: Equatable, Codable, Sendable {
         self.handledCommand = handledCommand
         self.readiness = readiness
         self.cameraName = cameraName
+        self.cameraMissing = cameraMissing
     }
 
     public static let idle = PresentLessonStatus(state: .idle)
