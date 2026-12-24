@@ -86,31 +86,146 @@ final class PageInkView: UIView {
     private func removeSetAsideInk(_ layer: PKCanvasView, showing strokes: [PKStroke], done: @escaping (PKCanvasView) -> Void) {
         let points = Self.checkPoints(of: strokes)
         guard window != nil, !points.isEmpty else { return done(layer) }
-        setAsideLeaving.append((layer, points, CACurrentMediaTime(), done))
+        setAsideLeaving.append(SetAsideLeaving(view: layer, strokes: strokes.map { ($0, $0.renderBounds, false) }, points: points,
+                                               since: CACurrentMediaTime(), done: done))
         if handoverWatch == nil { handoverWatch = HandoverWatch(self) }
         checkHandovers()
     }
 
-    private var setAsideLeaving: [(view: PKCanvasView, points: [CGPoint], since: CFTimeInterval,
-                                   done: (PKCanvasView) -> Void)] = []
+    private struct SetAsideLeaving {
+        let view: PKCanvasView
+        /// The strokes it leaves by that the page has not lost since, where each draws, and whether a patch shows it erased
+        /// while the page still holds it.
+        var strokes: [(stroke: PKStroke, bounds: CGRect, taken: Bool)]
+        var points: [CGPoint]
+        let since: CFTimeInterval
+        let done: (PKCanvasView) -> Void
+        /// The tiles it is masked off, which show its ink.
+        var drawn: [CGRect] = []
+        /// Where strokes erased or undone since drew (EP236): it never shows there again, but for the strokes still kept.
+        var gone: [CGRect] = []
+        /// The same for strokes a patch shows erased, in its square, until the page's drawing next changes: with the erase,
+        /// or, should an undo come first, still with the stroke.
+        var takenParts: [CGRect] = []
+        /// The strokes the page's drawing has held, by creation date, as of its change number `looked`.
+        var landed: Set<Date> = []
+        var looked: Int?
+        /// The mask it wears for an erase, to be made again only when it changes.
+        var masked: (off: [CGRect], gone: [CGRect], kept: [CGRect])?
+    }
 
-    private func checkSetAsideLeaving(_ tiles: [Tile]) {
+    private var setAsideLeaving: [SetAsideLeaving] = []
+
+    /// EP236: a leaving layer lies above the page and above an erase's patches, and the tiles under a patch are not
+    /// among `tiles`. So one still up over a tile when a patch took that tile's place stayed there, and an erased highlight
+    /// showed in part until `handoverPatience` ran out. Now it shows nothing over a patch drawn since its ink landed, which
+    /// shows all the page keeps there, nor a stroke that was erased or undone. Over a patch drawn before its ink landed
+    /// it stays, as nothing else shows that ink.
+    ///
+    /// Without `mayLeave` layers are only masked: a leaving one is given a blank drawing, which must not happen inside
+    /// PencilKit's report that a patch is drawn.
+    private func checkSetAsideLeaving(_ tiles: [Tile], mayLeave: Bool = true) {
         guard !setAsideLeaving.isEmpty else { return }
         let now = CACurrentMediaTime()
-        var left: [(view: PKCanvasView, done: (PKCanvasView) -> Void)] = []
-        setAsideLeaving.removeAll { item in
-            if now - item.since > Self.handoverPatience || showsInk(at: item.points, tiles: tiles, unreadable: Self.cannotBeRead) {
-                left.append((item.view, item.done))
-                return true
+        let patches = erasePatches.values.filter(\.shown)
+        var staying: [SetAsideLeaving] = [], left: [SetAsideLeaving] = []
+        for var item in setAsideLeaving {
+            dropGoneStrokes(from: &item)
+            let over = patches.filter { $0.drawnAsOf >= item.since }
+            for patch in over { takeStrokes(of: patch, from: &item) }
+            if mayLeave, item.strokes.isEmpty || now - item.since > Self.handoverPatience
+                || showsInk(at: item.points, tiles: tiles, unreadable: Self.cannotBeRead) {
+                left.append(item)
+                continue
             }
             let drawn = tiles.filter { tile in
                 let inside = item.points.filter { tile.frame.contains($0) }
                 return !inside.isEmpty && inside.allSatisfy { showsInk(at: $0, in: tile) ?? true }
             }
-            if !drawn.isEmpty { mask(item.view, off: drawn.map(\.frame)) }
-            return false
+            if !drawn.isEmpty { item.drawn = drawn.map(\.frame) }
+            if over.isEmpty, item.gone.isEmpty, item.takenParts.isEmpty, item.masked == nil {
+                if !drawn.isEmpty { mask(item.view, off: item.drawn) }
+            } else {
+                maskForErase(&item, holes: over.map { onPixels($0.cell) })
+            }
+            staying.append(item)
         }
+        setAsideLeaving = staying
         for item in left { item.done(item.view) }
+    }
+
+    /// Takes the strokes the page had and has no more, or has moved, out of `item`. One rubbed in part stays: the page may
+    /// not have drawn what is left of it yet. The page's strokes are looked through once for each change to its drawing: a
+    /// full page has thousands.
+    private func dropGoneStrokes(from item: inout SetAsideLeaving) {
+        guard item.looked != pageDrawingChanges else { return }
+        item.looked = pageDrawingChanges
+        item.takenParts = []
+        for index in item.strokes.indices { item.strokes[index].taken = false }
+        let dates = item.strokes.map(\.stroke.path.creationDate)
+        guard let first = dates.min(), let last = dates.max() else { return }
+        // Read back from PencilKit, a stroke's creation date can differ by a little.
+        let slack = LivePenStrokes.sameCreation
+        let onPage = canvas.drawing.strokes.filter {
+            let date = $0.path.creationDate
+            return date >= first.addingTimeInterval(-slack) && date <= last.addingTimeInterval(slack)
+        }
+        let before = item.strokes.count
+        item.strokes.removeAll { stroke, bounds, _ in
+            let date = stroke.path.creationDate
+            let there = onPage.contains { other in
+                abs(other.path.creationDate.timeIntervalSince(date)) <= slack
+                    && abs(other.transform.tx - stroke.transform.tx) < 0.1 && abs(other.transform.ty - stroke.transform.ty) < 0.1
+                    && abs(other.transform.a - stroke.transform.a) < 0.001 && abs(other.transform.b - stroke.transform.b) < 0.001
+            }
+            if there { item.landed.insert(date) }
+            // Never on the page yet: it has not been taken off it.
+            guard !there, item.landed.contains(date) else { return false }
+            item.gone.append(bounds.insetBy(dx: -Self.erasePatchMargin, dy: -Self.erasePatchMargin))
+            return true
+        }
+        if item.strokes.count != before { item.points = Self.checkPoints(of: item.strokes.map(\.stroke)) }
+    }
+
+    /// The strokes of `item` that cross `patch` and that the page does not keep there have been erased, though the page
+    /// holds them until the Pencil lifts: they stay off its square when the patch goes.
+    private func takeStrokes(of patch: ErasePatch, from item: inout SetAsideLeaving) {
+        let square = patch.cell.insetBy(dx: -Self.erasePatchMargin, dy: -Self.erasePatchMargin)
+        for index in item.strokes.indices where WholeStrokeErase.overlap(item.strokes[index].bounds, square) {
+            let date = item.strokes[index].stroke.path.creationDate
+            guard !patch.strokes.contains(where: {
+                abs($0.path.creationDate.timeIntervalSince(date)) <= LivePenStrokes.sameCreation
+            }) else { continue }
+            item.strokes[index].taken = true
+            let part = item.strokes[index].bounds.insetBy(dx: -Self.erasePatchMargin, dy: -Self.erasePatchMargin).intersection(square)
+            if !part.isNull, !item.takenParts.contains(part) { item.takenParts.append(part) }
+        }
+    }
+
+    /// Masks `item`'s layer off the tiles that show its ink, off `holes`, where patches show instead of the page, and off
+    /// its strokes that are gone, but never off a stroke the page keeps and has not drawn yet.
+    private func maskForErase(_ item: inout SetAsideLeaving, holes: [CGRect]) {
+        let off = item.drawn + holes, gone = item.gone + item.takenParts, kept = item.strokes.filter { !$0.taken }.map(\.bounds)
+        if let masked = item.masked, masked.off == off, masked.gone == gone, masked.kept == kept { return }
+        item.masked = (off, gone, kept)
+        let toLayer = Self.transform(from: layer, to: item.view.layer)
+        func path(_ rects: [CGRect]) -> CGPath {
+            let path = CGMutablePath()
+            for rect in rects { path.addRect(rect, transform: toLayer) }
+            return path
+        }
+        let bounds = item.view.layer.bounds
+        var shown = CGPath(rect: bounds, transform: nil).subtracting(path(off))
+        if !gone.isEmpty { shown = shown.subtracting(path(gone).subtracting(path(kept))) }
+        var toMask = CGAffineTransform(translationX: -bounds.minX, y: -bounds.minY)
+        let mask = item.view.layer.mask as? CAShapeLayer ?? CAShapeLayer()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mask.fillRule = .evenOdd
+        mask.frame = bounds
+        mask.path = shown.copy(using: &toMask) ?? shown
+        item.view.layer.mask = mask
+        CATransaction.commit()
     }
 
     // MARK: The Pencil's capture canvas (EP217)
@@ -836,7 +951,7 @@ final class PageInkView: UIView {
     /// The tiles' seeds when the page's drawing or zoom last changed; nil before it first changed.
     private var seedsAtChange: [ObjectIdentifier: UInt64]?
 
-    /// How many times the page canvas has been redrawn whole, for a change to its drawing or zoom (EP217). For tests.
+    /// How many times the page canvas has been redrawn whole, for a change to its drawing or zoom (EP217).
     private(set) var pageDrawingChanges = 0
 
     /// The page's drawing has just changed, so PencilKit will redraw its tiles.
@@ -1615,6 +1730,11 @@ final class PageInkView: UIView {
         /// reports it has: one at a time, as for the live pen (EP103).
         var making: Int?
         var rendering: Int?
+        /// When `strokes` last changed, and the same for the drawing being made or drawn, and for the one the patch shows:
+        /// it shows no ink that landed after that (EP236).
+        var changedAt: CFTimeInterval = 0
+        var drawingAsOf: CFTimeInterval = 0
+        var drawnAsOf: CFTimeInterval = -.infinity
         /// The page's square is hidden and the patch shows in its place.
         var shown = false
         /// Once the page has been given the erase: its tiles' seeds then, whether it had drawn its last change by
@@ -1727,6 +1847,7 @@ final class PageInkView: UIView {
         let nearby = kept.filter { WholeStrokeErase.overlap($0.bounds, reach) }
         for (patch, square) in squares {
             patch.strokes = nearby.filter { WholeStrokeErase.overlap($0.bounds, square) }.map(\.stroke)
+            patch.changedAt = CACurrentMediaTime()
             drawErasePatch(patch)
         }
         if handoverWatch == nil { handoverWatch = HandoverWatch(self) }
@@ -1771,6 +1892,7 @@ final class PageInkView: UIView {
             // Nothing the page keeps crosses the square: it shows blank at once.
             patch.view.isHidden = true
             patch.view.drawing = PKDrawing()
+            patch.drawnAsOf = patch.changedAt
             if !patch.shown {
                 patch.shown = true
                 maskErasePatches()
@@ -1779,6 +1901,7 @@ final class PageInkView: UIView {
         }
         let strokes = patch.strokes
         patch.making = generation
+        patch.drawingAsOf = patch.changedAt
         Self.livePenDrawings.async { [weak self, weak patch] in
             let made = MadeDrawing(PKDrawing(strokes: strokes))
             DispatchQueue.main.async {
@@ -1807,6 +1930,7 @@ final class PageInkView: UIView {
     private func erasePatchDidRender(_ patch: ErasePatch) {
         guard let generation = patch.rendering, erasePatches.values.contains(where: { $0 === patch }) else { return }
         patch.rendering = nil
+        patch.drawnAsOf = patch.drawingAsOf
         if !patch.shown {
             patch.shown = true
             CATransaction.begin()
@@ -1899,6 +2023,8 @@ final class PageInkView: UIView {
             mask.path = path
             host.mask = mask
         }
+        // In the same frame: a leaving layer goes off a patch as it shows (EP236).
+        if !setAsideLeaving.isEmpty { checkSetAsideLeaving(tilesOutsideErasePatches(tileLayers()), mayLeave: false) }
     }
 
     /// `cell` (page points) with its edges on the nearest whole pixels of the screen. A patch and the page's hole for it
