@@ -90,6 +90,7 @@ jobs:
               -only-testing:EmberPadUITests/ToolbarFreeDragUITests
               -only-testing:EmberPadTests/MemoryStaysBoundedTests
               -only-testing:EmberPadTests/InkEngineFinishedInkTests
+              -only-testing:EmberPadTests/InkEngineSurfaceTests
               -only-testing:EmberPadTests/InkSavesWhileWritingTests
           - shard: 3
             selection: >-
@@ -123,6 +124,7 @@ jobs:
               -skip-testing:EmberPadUITests/ToolbarFreeDragUITests
               -skip-testing:EmberPadTests/MemoryStaysBoundedTests
               -skip-testing:EmberPadTests/InkEngineFinishedInkTests
+              -skip-testing:EmberPadTests/InkEngineSurfaceTests
               -skip-testing:EmberPadUITests/NotebookTabsUITests
               -skip-testing:EmberPadTests/DeviceDrawingStressTests
               -skip-testing:EmberPadTests/DevicePresentLatencyTests

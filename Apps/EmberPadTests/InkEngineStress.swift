@@ -302,6 +302,64 @@ extension DeviceDrawingStressTests {
         result.record()
         stage.close()
     }
+
+    /// EP228: the main thread's time for the class view to take each stroke that lands on a full page, how long until the picture
+    /// that holds it shows, and the memory it keeps, with New ink on and off.
+    func test37_InkEngineSurfaces() throws {
+        let was = NewInkSetting.isOn()
+        defer { UserDefaults.standard.set(was, forKey: NewInkSetting.defaultsKey) }
+        let host = try StressWindow()
+        var result = InkEngineResult(tool: "engine.surfaces", title: "Ink engine, class view", began: Date())
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ep228-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let size = StudentMirrorFixture.pageSize
+        let session = try StudentMirrorFixture.session(.student, pages: 1, root: root)
+        let ink = PKDrawing(strokes: InkEngineSynthetic.page(strokes: 300, size: size))
+        let added = InkEngineSynthetic.page(strokes: 24, size: size)
+        for newInk in [false, true, false, true] {
+            UserDefaults.standard.set(newInk, forKey: NewInkSetting.defaultsKey)
+            let name = newInk ? "newInk" : "pencilKit", before = InkEngineMemory.footprintBytes() ?? 0
+            let view = StudentPageDrawingView(frame: CGRect(origin: .zero, size: StressGate.projector))
+            view.traitOverrides.displayScale = 1
+            host.view.addSubview(view)
+            // The main thread's own time, and how long the class waits for the picture.
+            var landing = InkEngineSeries(), ready = InkEngineSeries(), late = 0
+            session.update(ink, page: 0)
+            for n in 0...added.count {
+                if n > 0 { session.update(PKDrawing(strokes: ink.strokes + added.prefix(n)), page: 0) }
+                let snapshot = try StudentPageSnapshot(session: session, pageIndex: 0, canvasSize: size)
+                let began = CACurrentMediaTime()
+                view.update(snapshot, framing: .fullPage)
+                view.layoutIfNeeded()
+                CATransaction.flush()
+                // The first also draws the page's paper.
+                if n > 0 { landing.add((CACurrentMediaTime() - began) * 1000) }
+                while !view.showsNewestInk, CACurrentMediaTime() - began < 5 { StressPage.pump(0.001); view.layoutIfNeeded() }
+                if !view.showsNewestInk { late += 1 }
+                if n > 0 { ready.add((CACurrentMediaTime() - began) * 1000) }
+                StressPage.pump(0.02)
+            }
+            let shown = InkEngineMemory.footprintBytes() ?? 0
+            view.removeFromSuperview()
+            result.check("every picture came, \(name)", late == 0, "\(late) of \(added.count + 1) did not")
+            // The first round of each also warms up what the second finds ready; the second is reported.
+            result.metrics["classView_\(name)_P50Ms"] = landing.p50
+            result.metrics["classView_\(name)_MaxMs"] = landing.max
+            result.metrics["classViewReady_\(name)_P50Ms"] = ready.p50
+            result.metrics["classViewReady_\(name)_MaxMs"] = ready.max
+            result.metrics["classView_\(name)_MB"] = InkEngineMemory.megabytes(shown > before ? shown - before : 0)
+        }
+        for (name, title) in [("newInk", "new ink"), ("pencilKit", "today's")] {
+            result.report("class view after a stroke, main thread, median, \(title)", result.metrics["classView_\(name)_P50Ms"], unit: "ms")
+            result.report("class view after a stroke, main thread, longest, \(title)", result.metrics["classView_\(name)_MaxMs"], unit: "ms")
+            result.report("class view after a stroke, picture shown, median, \(title)", result.metrics["classViewReady_\(name)_P50Ms"], unit: "ms")
+            result.report("class view after a stroke, picture shown, longest, \(title)", result.metrics["classViewReady_\(name)_MaxMs"], unit: "ms")
+            result.report("memory for the class view, \(title)", result.metrics["classView_\(name)_MB"], unit: "MB")
+        }
+        result.notes.append("the page held \(ink.strokes.count) strokes; the class view was \(Int(StressGate.projector.width)) by \(Int(StressGate.projector.height)) pixels")
+        result.record()
+        host.close()
+    }
 }
 
 // MARK: - The engine's page on screen

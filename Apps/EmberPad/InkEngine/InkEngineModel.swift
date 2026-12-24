@@ -11,7 +11,8 @@ import AppKit
 // EmberPad's own Metal ink engine (EP222 report, sections 4 and 7). EP223 built it as a Debug-only spike of the writing
 // surface: the canvas, the Device checks screen and the stress test beside this file, still Debug-only. EP227, stage 1,
 // draws finished ink with it in Release builds, only while "New ink (beta)" is on (`NewInkSetting`): PDF export
-// (`InkEngineExport`). It only ever reads a drawing: PencilKit stays the writing surface and the file format.
+// (`InkEngineExport`), and since EP228 the class view (`InkEnginePicture`). It only ever reads a drawing: PencilKit stays
+// the writing surface and the file format.
 //
 // The model. A stroke is read from a `PKStroke` (the file format stays PencilKit's) and cut into pieces: a straight
 // segment swept by the stroke's nib, with a radius at each end. The renderer draws each piece as a small quad whose
@@ -159,6 +160,8 @@ struct InkEngineStroke {
     var bounds: CGRect
     var cuts: [InkEngineCut] = []
     private(set) var mask: InkEngineMask?
+    /// The sharing window asked for, nil for the engine's own (`InkEngineTuning.penWindow`).
+    private var sharing: UInt32?
 
     init(kind: InkEngineInkKind, color: SIMD4<Float>, pieces: [InkEnginePiece]) {
         self.kind = kind
@@ -169,11 +172,12 @@ struct InkEngineStroke {
 
     /// The stroke PencilKit would draw for `stroke`: its curve (PencilKit's uniform cubic B-spline) sampled every
     /// `spacing` points with its sizes and azimuths, through its transform, and clipped to its mask.
-    init(_ stroke: PKStroke) {
+    init(_ stroke: PKStroke, window: UInt32? = nil) {
         let kind = InkEngineInkKind(stroke.ink.inkType)
         self.init(kind: kind, color: InkEngineColor.rgba(stroke.ink.color),
                   pieces: Self.pieces(Self.simplified(Self.samples(stroke), tolerance: InkEngineTuning.tolerance), kind: kind,
                                       transform: stroke.transform))
+        sharing = window
         mask = Self.mask(stroke)
         if let mask { bounds = bounds.intersection(mask.path.boundingBoxOfPath) }
     }
@@ -345,7 +349,7 @@ struct InkEngineStroke {
     /// The window of neighbouring pieces a pixel is shared with (see `InkEngineStrokeInfo.window`).
     var window: UInt32 {
         guard kind != .ring, kind != .highlighter, pieces.count > 1 else { return 0 }
-        return InkEngineTuning.penWindow
+        return sharing ?? InkEngineTuning.penWindow
     }
 
     /// Whether the eraser's capsule from `a` to `b` of `radius` touches ink of this stroke that one earlier cut has not

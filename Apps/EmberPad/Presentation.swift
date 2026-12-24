@@ -719,6 +719,27 @@ final class StudentPageDrawingView: UIView {
     private var laserTrail: StudentLaserTrail?
     let cache = StudentPageImageCache()
 
+    /// A picture of a page's ink for the engine to draw in the background, with New ink on (EP228).
+    private struct InkRequest {
+        let key: StudentPageImageCache.Key
+        let session: UUID
+        let revision: UInt64
+        let drawing: PKDrawing
+        let size: CGSize
+    }
+    /// Draws them. Replaced by tests.
+    var inkPictures = InkEnginePictureQueue.shared
+    /// The pages laid out with an older picture of their ink, and the picture each waits for.
+    private var awaitedInk: [InkRequest] = []
+    /// The one being drawn. The rest wait here, not on the queue, so a page's newest ink is always the next drawn.
+    private var inkBeingDrawn: InkRequest?
+    /// The page drawn last: another that waits goes before it, so steady writing on one does not keep the other's waiting.
+    private var lastInkPage: Int?
+    /// Live strokes that have left `liveInk` for a drawing (of `revision`) whose picture is not here yet: they stay until it is.
+    private var heldStrokes: [(stroke: LiveInkStrokes.Stroke, revision: UInt64)] = []
+    /// Whether every page shows its newest ink, for tests.
+    var showsNewestInk: Bool { awaitedInk.isEmpty }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
@@ -733,12 +754,18 @@ final class StudentPageDrawingView: UIView {
         laserLayer.isHidden = true
         liveLayer.addSublayer(laserLayer)
         layer.addSublayer(viewport)
+        if NewInkSetting.isOn() { inkPictures.prepare() }
     }
     required init?(coder: NSCoder) { nil }
 
     func update(_ value: StudentPageSnapshot, framing: StudentFraming, liveInk: StudentLiveInk? = nil,
                 laser: StudentLaserPointer? = nil, laserTrail: StudentLaserTrail? = nil) {
-        if snapshot?.documentID != value.documentID || snapshot?.sessionID != value.sessionID { cache.removeAll() }
+        if snapshot?.documentID != value.documentID || snapshot?.sessionID != value.sessionID {
+            cache.removeAll()
+            awaitedInk = []; heldStrokes = []
+        } else if NewInkSetting.isOn() {
+            holdStrokes(leaving: self.liveInk, for: liveInk, in: value.framed(framing)?.slices ?? [])
+        }
         let sameFrame = snapshot.map { $0.showsSameFrame(as: value) } == true && self.framing == framing
         snapshot = value
         self.framing = framing
@@ -748,6 +775,58 @@ final class StudentPageDrawingView: UIView {
         // A Pencil move changes only the live paths. A new page frame lays everything out in one pass, so a stroke's
         // committed bitmap and the removal of its provisional copy land in the same frame.
         if sameFrame { layoutLiveInk() } else { setNeedsLayout() }
+    }
+
+    /// Keeps the strokes of `old` that are not in `new` until a picture of their page's ink in `slices` is shown (EP228).
+    private func holdStrokes(leaving old: StudentLiveInk?, for new: StudentLiveInk?, in slices: [StudentPageSlice]) {
+        let staying = Set((new?.strokes.strokes ?? []).map(\.id) + heldStrokes.map(\.stroke.id))
+        for stroke in old?.strokes.strokes ?? [] where !staying.contains(stroke.id) {
+            guard let slice = slices.first(where: { $0.pageIndex == stroke.pageIndex }) else { continue }
+            heldStrokes.append((stroke, slice.inkRevision))
+        }
+        letGoOfHeldStrokes()
+    }
+
+    /// Lets go of the held strokes whose page shows them in its picture now, or waits for none.
+    private func letGoOfHeldStrokes() {
+        heldStrokes.removeAll { held in
+            guard let snapshot, let shown = cache.latestInk(document: snapshot.documentID, session: snapshot.sessionID, page: held.stroke.pageIndex)
+            else { return true }
+            return shown.revision >= held.revision
+        }
+    }
+
+    /// Asks for the next awaited picture, one at a time.
+    private func drawNextInk() {
+        guard inkBeingDrawn == nil, let next = awaitedInk.first(where: { $0.key.pageIndex != lastInkPage }) ?? awaitedInk.first else { return }
+        inkBeingDrawn = next
+        lastInkPage = next.key.pageIndex
+        inkPictures.picture(of: next.drawing, size: next.size, scale: next.key.scale) { [weak self] in self?.inkDrawn($0, for: next) }
+    }
+
+    /// The engine has drawn `request`, or cannot (nil): then PencilKit does, here, as today. A picture of a page that no longer
+    /// waits for one is dropped, and so is one older than what the page shows. One with newer ink already on the way is
+    /// shown meanwhile, so the class view keeps up with steady writing.
+    private func inkDrawn(_ picture: CGImage?, for request: InkRequest) {
+        inkBeingDrawn = nil
+        let awaited = awaitedInk.first { $0.key.pageIndex == request.key.pageIndex && $0.session == request.session && $0.key.documentID == request.key.documentID }
+        if NewInkSetting.isOn(), let awaited,
+           let shown = cache.latestInk(document: request.key.documentID, session: request.session, page: request.key.pageIndex), shown.revision <= request.revision {
+            if let image = picture ?? (awaited.key == request.key ? Self.pencilKitInk(request.drawing, size: request.size, scale: request.key.scale) : nil) {
+                cache.replaceInk(with: image, for: request.key)
+            }
+        }
+        // The layout shows it, lets go of the strokes it holds and asks for the next, all in one frame.
+        setNeedsLayout()
+    }
+
+    private static func pencilKitInk(_ drawing: PKDrawing, size: CGSize, scale: CGFloat) -> CGImage? {
+        // Ink stays light in both themes, as on the iPad's page canvases.
+        var image: CGImage?
+        light.performAsCurrent {
+            image = drawing.image(from: CGRect(origin: .zero, size: size), scale: scale).cgImage
+        }
+        return image
     }
 
     /// The live stroke layers currently drawn, for tests.
@@ -780,8 +859,11 @@ final class StudentPageDrawingView: UIView {
         viewport.isHidden = target.isEmpty
         viewport.frame = target
         let local = CGRect(origin: .zero, size: target.size)
+        let newInk = NewInkSetting.isOn()
         liveLayer.frame = local
         placedPages = [:]
+        let asked = awaitedInk
+        awaitedInk = []
         while pageLayers.count < scene.pages.count {
             let page = CALayer(); page.backgroundColor = UIColor.white.cgColor
             let ink = CALayer()
@@ -805,18 +887,24 @@ final class StudentPageDrawingView: UIView {
                 Self.rasterise(item.page, size: pageSize, scale: scale)
             }
             let drawing = item.drawing
-            ink.contents = cache.image(for: .init(documentID: scene.documentID, pageIndex: item.pageIndex,
-                                                  kind: .ink(session: scene.sessionID, revision: item.inkRevision), scale: scale)) {
+            let key = StudentPageImageCache.Key(documentID: scene.documentID, pageIndex: item.pageIndex,
+                                                kind: .ink(session: scene.sessionID, revision: item.inkRevision, newInk: newInk), scale: scale)
+            // EP228: with New ink on, a page that shows ink already keeps that picture while the engine draws the next in the
+            // background, so the main thread, which the Pencil needs, never waits for it. A page's first picture, and one with no
+            // ink left, are drawn here as today: a page never shows without its ink.
+            if newInk, cache.images[key] == nil, let shown = cache.latestInk(document: scene.documentID, session: scene.sessionID, page: item.pageIndex),
+               asked.contains(where: { $0.key == key }) || !drawing.strokes.isEmpty {
+                awaitedInk.append(InkRequest(key: key, session: scene.sessionID, revision: item.inkRevision, drawing: drawing, size: pageSize))
+                ink.contents = shown.image
+                continue
+            }
+            ink.contents = cache.image(for: key) {
                 // An empty page caches a one-pixel clear bitmap, so blank pages are not re-checked every frame.
-                guard !drawing.strokes.isEmpty else { return Self.clearPixel }
-                // Ink stays light in both themes, as on the iPad's page canvases.
-                var image: CGImage?
-                Self.light.performAsCurrent {
-                    image = drawing.image(from: CGRect(origin: .zero, size: pageSize), scale: scale).cgImage
-                }
-                return image
+                drawing.strokes.isEmpty ? Self.clearPixel : Self.pencilKitInk(drawing, size: pageSize, scale: scale)
             }
         }
+        letGoOfHeldStrokes()
+        drawNextInk()
         layoutLiveInk()
     }
 
@@ -853,7 +941,7 @@ final class StudentPageDrawingView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        let strokes = (snapshot.flatMap { snapshot in liveInk.flatMap { $0.belongs(to: snapshot) ? $0 : nil } })?.strokes.strokes ?? []
+        let strokes = heldStrokes.map(\.stroke) + ((snapshot.flatMap { snapshot in liveInk.flatMap { $0.belongs(to: snapshot) ? $0 : nil } })?.strokes.strokes ?? [])
         while liveStrokeLayers.count < strokes.count {
             let shape = CAShapeLayer()
             shape.fillColor = nil

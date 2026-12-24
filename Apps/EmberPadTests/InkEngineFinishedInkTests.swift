@@ -158,6 +158,28 @@ final class InkEngineFinishedInkTests: XCTestCase {
         XCTAssertThrowsError(try InkEngineRenderer(library: other))
     }
 
+    /// EP232: no pixel is lost where two pieces of a stroke meet. Each piece leaves such a pixel to the nearer one; when two
+    /// placed it differently, by a rounding, each could leave it to the other. Which pixels fell out changed with the
+    /// picture's corner, so the same ink drawn from two corners shows them.
+    func testInkHasNoPinholesWherePiecesMeet() throws {
+        let renderer = try InkEngineRenderer()
+        let strokes = InkEngineSynthetic.page(strokes: 1600).filter { $0.ink.inkType != .marker }.map { InkEngineStroke($0) }
+        let width = 900, height = 700, shift = 37
+        for (scale, corner) in [(1.4, CGPoint(x: 30, y: 20)), (2, CGPoint(x: 400, y: 620)), (7.37, CGPoint(x: 2454, y: 3774))] as [(CGFloat, CGPoint)] {
+            /// The ink in the same `width` by `height` pixels, drawn as part of a picture that starts `by` pixels further out.
+            func alpha(startingOut by: Int) throws -> [UInt8] {
+                let view = InkEngineRenderer.View(origin: CGPoint(x: (corner.x - CGFloat(by)) / scale, y: (corner.y - CGFloat(by)) / scale), scale: scale,
+                                                  pixels: CGSize(width: width + by, height: height + by))
+                let pixels = try XCTUnwrap(renderer.image(strokes, view: view)).pixels
+                return (0..<height).flatMap { y in (0..<width).map { x in pixels[((y + by) * (width + by) + x + by) * 4 + 3] } }
+            }
+            let one = try alpha(startingOut: 0), two = try alpha(startingOut: shift)
+            XCTAssertGreaterThan(one.lazy.filter { $0 > 200 }.count, 5000, "the picture at \(scale) shows ink")
+            let lost = zip(one, two).lazy.filter { abs(Int($0) - Int($1)) > 2 }.count
+            XCTAssertEqual(lost, 0, "\(lost) pixels at \(scale) have ink in one picture and not in the other")
+        }
+    }
+
     /// The shaders the app carries draw what their source draws, pixel for pixel.
     func testThePrebuiltShadersDrawWhatTheirSourceDraws() throws {
         let source = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
