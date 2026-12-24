@@ -203,9 +203,16 @@ struct StressRemovalStep: Codable {
     var twice = 0
     /// Where any of it is bare: what the canvas it was written on does there (`StressFrameSampler.copyState`).
     var copy: String? = nil
+    /// Followed ink only, at each of its points (EP236): how strong it is on the page's own tiles (the highest alpha, 0
+    /// under a patch), how many of those tiles lie over the point, and how strong it is on the canvas it was written on
+    /// (0 where that is hidden or masked). A highlight the page draws twice reads darker than it settles at; one the
+    /// page and the canvas both draw reads in both.
+    var pageAlpha: [Int]? = nil
+    var pageTiles: [Int]? = nil
+    var copyAlpha: [Int]? = nil
 
     func isSame(as other: StressRemovalStep) -> Bool {
-        shown == other.shown && earlier == other.earlier && patched == other.patched && points == other.points && why == other.why
+        pageAlpha == other.pageAlpha && pageTiles == other.pageTiles && copyAlpha == other.copyAlpha && shown == other.shown && earlier == other.earlier && patched == other.patched && points == other.points && why == other.why
             && modelled == other.modelled && twice == other.twice && copy == other.copy
     }
 }
@@ -1051,6 +1058,24 @@ final class StressFrameSampler {
         return page && above
     }
 
+    /// How strong the ink at `point` is on the page's own tiles, how many of them lie over it, and how strong it is on the
+    /// canvases above the page, on tiles the GPU has finished (EP236).
+    private func strength(at point: CGPoint, tiles shown: PageFrame) -> (page: Int, over: Int, copy: Int) {
+        var page = 0, over = 0, copy = 0
+        for n in shown.candidates(point) {
+            let tile = shown.tiles[n]
+            guard tile.frame.contains(point) else { continue }
+            let alpha = Int(finishedAlpha(at: point, in: tile) ?? 0)
+            if let live = tile.live {
+                if !shown.isMasked(point, on: live) { copy = max(copy, alpha) }
+            } else {
+                over += 1
+                if !shown.isPatched(point, on: tile) { page = max(page, alpha) }
+            }
+        }
+        return (page, over, copy)
+    }
+
     /// What the canvases ink is written on do at `points`: PencilKit can show ink there in its live Metal view, which
     /// cannot be read, so ink bare on the page is off the screen for certain only where no such view stands over it.
     private func copyState(at points: [CGPoint], tiles: PageFrame, page index: Int) -> String {
@@ -1322,11 +1347,17 @@ final class StressFrameSampler {
         } else if mark.patchUpAt != nil, mark.patchDownAt == nil {
             mark.patchDownAt = now
         }
-        let step = StressRemovalStep(ms: (now - scenarioStart) * 1000, shown: shown, earlier: earlier.values.filter { $0 }.count,
+        var step = StressRemovalStep(ms: (now - scenarioStart) * 1000, shown: shown, earlier: earlier.values.filter { $0 }.count,
                                      patched: patched, points: earlier.count,
                                      why: why.isEmpty ? nil : why.sorted().joined(separator: ", "), modelled: modelled, twice: twice,
                                      copy: mark.followed && !bare.isEmpty && patched == 0
                                          ? copyState(at: bare, tiles: tiles, page: mark.page) : nil)
+        if mark.followed {
+            let strengths = earlier.keys.sorted().map { strength(at: mark.points[$0], tiles: tiles) }
+            step.pageAlpha = strengths.map(\.page)
+            step.pageTiles = strengths.map(\.over)
+            step.copyAlpha = strengths.map(\.copy)
+        }
         if mark.steps.count < 200, mark.steps.last?.isSame(as: step) != true { mark.steps.append(step) }
     }
 

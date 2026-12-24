@@ -606,6 +606,167 @@ final class InkStaysDrawnTests: XCTestCase {
         XCTAssertGreaterThan(Self.inkAlpha(of: inkView, at: CGPoint(x: 200, y: 500)), 24, "which the page draws itself")
     }
 
+    /// A layer leaving the page over ink of its own, `stroke` and `others`, on a page that shows it, and the page's tiles
+    /// under `stroke`, left and right. `shows` says whether the layer shows its ink at a point.
+    private func leavingLayer(_ stroke: PKStroke, and others: [PKStroke] = []) throws
+        -> (page: HoldPage, inkView: PageInkView, layer: PKCanvasView, tiles: [[CALayer]], shows: (CGPoint) -> Bool) {
+        let page = try page(baseStrokes: 0)
+        let inkView = try XCTUnwrap(page.canvas.superview as? PageInkView)
+        page.canvas.drawing = PKDrawing(strokes: [stroke] + others)
+        let ends = [stroke.renderBounds.minX + 25, stroke.renderBounds.maxX - 25].map { CGPoint(x: $0, y: stroke.renderBounds.midY) }
+        Self.wait(until: { ends.allSatisfy { Self.inkAlpha(of: inkView, at: $0) > 24 } }, timeout: 5)
+        let layer = PKCanvasView(frame: page.canvas.bounds)
+        layer.isUserInteractionEnabled = false
+        layer.drawing = PKDrawing(strokes: [stroke] + others)
+        inkView.addSetAsideInk(layer)
+        HoldPage.turn(0.3)
+        let tiles = ends.map { Self.tileLayers(of: inkView, under: $0) }
+        XCTAssertTrue(tiles.allSatisfy { !$0.isEmpty }, "the page draws both ends")
+        XCTAssertTrue(tiles[0].allSatisfy { !tiles[1].contains($0) }, "on tiles of their own")
+        return (page, inkView, layer, tiles, { point in
+            guard layer.superview != nil, !layer.isHidden else { return false }
+            guard let mask = layer.layer.mask as? CAShapeLayer else { return layer.layer.mask == nil }
+            let local = inkView.layer.convert(point, to: layer.layer)
+            return mask.path?.contains(CGPoint(x: local.x - layer.bounds.minX, y: local.y - layer.bounds.minY), using: .evenOdd) ?? false
+        })
+    }
+
+    private func show(_ contents: [Any?], on tiles: [CALayer]) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        zip(tiles, contents).forEach { $0.contents = $1 }
+        CATransaction.commit()
+    }
+
+    /// `written` is how long ago, in seconds.
+    private static func wideLine(_ ink: PKInk, from start: CGPoint = CGPoint(x: 80, y: 500), to end: CGPoint = CGPoint(x: 560, y: 500),
+                                 written: TimeInterval = 0) -> PKStroke {
+        let points = (0...120).map { n in
+            let along = CGFloat(n) / 120
+            return PKStrokePoint(location: CGPoint(x: start.x + (end.x - start.x) * along, y: start.y + (end.y - start.y) * along),
+                                 timeOffset: Double(n) * 0.004, size: CGSize(width: 8, height: 8), opacity: 1, force: 1, azimuth: 0,
+                                 altitude: .pi / 2)
+        }
+        return PKStroke(ink: ink, path: PKStrokePath(controlPoints: points, creationDate: Date(timeIntervalSinceNow: -written)))
+    }
+
+    /// EP236: ink erased since does not come back by the copy it was leaving the page by, though its tiles are bare.
+    func testALeavingLayerNeverShowsErasedInkAgain() throws {
+        let stroke = Self.wideLine(PKInk(.marker, color: .yellow))
+        let (page, inkView, layer, tiles, shows) = try leavingLayer(stroke)
+        let left = CGPoint(x: stroke.renderBounds.minX + 25, y: 500), right = CGPoint(x: stroke.renderBounds.maxX - 25, y: 500)
+        let blank = try tiles.map { try $0.map { try XCTUnwrap(Self.blankSurface(like: $0.contents)) as Any? } }
+        show(blank[1], on: tiles[1])
+        inkView.removeSetAsideInk(layer)
+        HoldPage.turn(0.03)
+        XCTAssertFalse(shows(left), "the page shows it there")
+        page.canvas.drawing = PKDrawing()
+        show(blank[0], on: tiles[0])
+        for _ in 0..<10 {
+            HoldPage.turn(0.02)
+            XCTAssertFalse(shows(left), "erased, it stays off")
+            XCTAssertFalse(shows(right), "also where the page had not drawn it yet")
+        }
+    }
+
+    /// EP236: while the whole-stroke eraser's patches stand in for the page, whose drawing still has the stroke, the copy
+    /// it was leaving by shows nothing over them, nor once they go; beside them it goes on as before.
+    func testALeavingLayerNeverShowsOverAnErasePatch() throws {
+        let stroke = Self.wideLine(PKInk(.marker, color: .yellow))
+        let (_, inkView, layer, tiles, shows) = try leavingLayer(stroke)
+        let left = CGPoint(x: stroke.renderBounds.minX + 25, y: 500), right = CGPoint(x: stroke.renderBounds.maxX - 25, y: 500)
+        for side in tiles { show(try side.map { try XCTUnwrap(Self.blankSurface(like: $0.contents)) as Any? }, on: side) }
+        inkView.removeSetAsideInk(layer)
+        HoldPage.turn(0.03)
+        XCTAssertTrue(shows(left) && shows(right), "the page has drawn neither end, so the layer shows both")
+        XCTAssertTrue(inkView.patchErase(removed: [CGRect(x: left.x - 10, y: left.y - 10, width: 20, height: 20)], kept: []))
+        Self.wait(until: { inkView.erasePatchCells.contains { $0.contains(left) } }, timeout: 2)
+        HoldPage.turn(0.03)
+        XCTAssertFalse(shows(left), "the patch shows the erase, not the layer above it")
+        XCTAssertTrue(shows(right), "past the patch the stroke is not on the page yet, so the layer still shows it")
+        inkView.dropErasePatches()
+        HoldPage.turn(0.05)
+        XCTAssertFalse(shows(left), "and it stays off once the patch goes")
+    }
+
+    /// EP236: a patch still up from an earlier erase was drawn before this ink landed, and hides the page there. Nothing
+    /// else shows the new ink, so the copy it leaves by stays over that patch.
+    func testALeavingLayerStaysOverAPatchDrawnBeforeItsInkLanded() throws {
+        let stroke = Self.wideLine(PKInk(.marker, color: .yellow))
+        let (_, inkView, layer, _, shows) = try leavingLayer(stroke)
+        let left = CGPoint(x: stroke.renderBounds.minX + 25, y: 500)
+        XCTAssertTrue(inkView.patchErase(removed: [CGRect(x: left.x - 10, y: left.y - 10, width: 20, height: 20)], kept: []))
+        Self.wait(until: { inkView.erasePatchCells.contains { $0.contains(left) } }, timeout: 2)
+        inkView.removeSetAsideInk(layer)
+        for _ in 0..<5 {
+            HoldPage.turn(0.02)
+            XCTAssertTrue(shows(left), "the patch does not have the new ink, so the copy shows it")
+        }
+    }
+
+    /// EP236: of two highlights that landed together, erasing one leaves the other drawn: by the patch while it is up, and
+    /// by the copy again, also where they crossed, should the patch go (an undo) before the page has drawn it.
+    func testALeavingLayerStillShowsAKeptStrokeAcrossAnErasedOne() throws {
+        let ink = PKInk(.marker, color: .yellow)
+        let erased = Self.wideLine(ink, written: 2), kept = Self.wideLine(ink, from: CGPoint(x: 200, y: 400), to: CGPoint(x: 200, y: 505))
+        let (_, inkView, layer, tiles, shows) = try leavingLayer(erased, and: [kept])
+        for side in tiles { show(try side.map { try XCTUnwrap(Self.blankSurface(like: $0.contents)) as Any? }, on: side) }
+        inkView.removeSetAsideInk(layer)
+        HoldPage.turn(0.03)
+        let left = CGPoint(x: erased.renderBounds.minX + 25, y: 500), crossing = CGPoint(x: 200, y: 500), above = CGPoint(x: 200, y: 440)
+        XCTAssertTrue(inkView.patchErase(removed: [erased.renderBounds], kept: [(kept, kept.renderBounds)]))
+        Self.wait(until: { inkView.erasePatchCells.contains { $0.contains(crossing) } }, timeout: 2)
+        HoldPage.turn(0.03)
+        XCTAssertFalse(shows(left), "erased")
+        XCTAssertFalse(shows(crossing), "the patch draws the one kept, so the copy does not draw it a second time")
+        XCTAssertTrue(inkView.erasePatchStrokes.contains { $0.count == 1 }, "the patch does draw it")
+        inkView.dropErasePatches()
+        HoldPage.turn(0.05)
+        XCTAssertFalse(shows(left), "erased, it stays off")
+        XCTAssertTrue(shows(above) && shows(crossing), "the one kept shows by the copy until the page draws it")
+    }
+
+    /// EP236: an undo in the middle of an erase gives the page its drawing back and takes the patches away. The page may not
+    /// have drawn the stroke yet, so the copy shows it again, where the patch had been too.
+    func testALeavingLayerShowsAStrokeAgainWhenItsEraseIsUndone() throws {
+        let stroke = Self.wideLine(PKInk(.marker, color: .yellow))
+        let (page, inkView, layer, tiles, shows) = try leavingLayer(stroke)
+        let left = CGPoint(x: stroke.renderBounds.minX + 25, y: 500)
+        let blank = try tiles.map { try $0.map { try XCTUnwrap(Self.blankSurface(like: $0.contents)) as Any? } }
+        zip(tiles, blank).forEach { show($1, on: $0) }
+        inkView.removeSetAsideInk(layer)
+        HoldPage.turn(0.03)
+        XCTAssertTrue(inkView.patchErase(removed: [stroke.renderBounds], kept: []))
+        Self.wait(until: { inkView.erasePatchCells.contains { $0.contains(left) } }, timeout: 2)
+        HoldPage.turn(0.03)
+        XCTAssertFalse(shows(left), "erased")
+        page.canvas.drawing = PKDrawing(strokes: [stroke])
+        inkView.dropErasePatches()
+        zip(tiles, blank).forEach { show($1, on: $0) }
+        for _ in 0..<10 {
+            HoldPage.turn(0.02)
+            XCTAssertTrue(shows(left) || Self.inkAlpha(of: inkView, at: left) > 24, "the page holds it: the copy shows it until the page does")
+        }
+    }
+
+    /// EP236: a stroke the partial eraser cut is still partly on the page, which may not have drawn what is left of it.
+    func testALeavingLayerStaysForWhatIsLeftOfACutStroke() throws {
+        let stroke = Self.wideLine(PKInk(.marker, color: .yellow))
+        let (page, inkView, layer, tiles, shows) = try leavingLayer(stroke)
+        let right = CGPoint(x: stroke.renderBounds.maxX - 25, y: 500)
+        let blank = try tiles.map { try $0.map { try XCTUnwrap(Self.blankSurface(like: $0.contents)) as Any? } }
+        zip(tiles, blank).forEach { show($1, on: $0) }
+        inkView.removeSetAsideInk(layer)
+        HoldPage.turn(0.03)
+        let half = PKStrokePath(controlPoints: Array(Array(stroke.path).suffix(60)), creationDate: stroke.path.creationDate)
+        page.canvas.drawing = PKDrawing(strokes: [PKStroke(ink: stroke.ink, path: half)])
+        zip(tiles, blank).forEach { show($1, on: $0) }
+        for _ in 0..<10 {
+            HoldPage.turn(0.02)
+            XCTAssertTrue(shows(right) || Self.inkAlpha(of: inkView, at: right) > 24, "the page holds what is left: the copy shows it until the page does")
+        }
+    }
+
     /// A new pen colour or width in the middle of writing lands nothing: each stroke lands in its own time, in the
     /// colour and width it was written in, in the order written. Landing on every change set the drawing within a
     /// frame of PencilKit's commits, PencilKit threw away the strokes begun just after, and put back later they went
