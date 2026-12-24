@@ -92,12 +92,15 @@ public struct LessonAudioHealth: Equatable, Sendable {
         }
     }
 
-    public static let warnAfter: TimeInterval = 60
+    /// EP229: 15 s, for a silent and for a disconnected microphone (60 s before). In two hours of BOYA takes a working
+    /// microphone, once it had started, never stayed under `silenceThreshold` for 0.2 s, the 26 Nov dropouts aside.
+    public static let warnAfter: TimeInterval = 15
     /// A microphone that has sent no audio at all since recording started is warned about after this, not `warnAfter`.
     /// The BOYA takes about 3 s to start.
     public static let startupLimit: TimeInterval = 6
-    /// A buffer whose loudest sample is below this (-80 dBFS) carries no sound. A live microphone in a quiet room
-    /// stays well above it; a dead one reads zero.
+    /// A buffer whose loudest sample is below this (-80 dBFS) carries no sound. A dead microphone reads zero. A live one
+    /// in a quiet room dips below it for a few hundredths of a second at a time, never for seconds: the quietest 15 s of
+    /// the BOYA takes still peaked at -69.5 dBFS (EP229).
     public static let silenceThreshold: Float = 0.0001
     /// No buffer for this long counts as disconnected.
     public static let stallLimit: TimeInterval = 2
@@ -159,6 +162,11 @@ public struct LessonAudioHealth: Equatable, Sendable {
         return before != warning
     }
 
+    /// Whether a warning covers the silence from `from` to `to`: that silence is in `episodes`, so it is no dropout.
+    public func warned(from: TimeInterval, to: TimeInterval) -> Bool {
+        episodes.contains { $0.from < to && $0.warnedAt > from }
+    }
+
     private func currentProblem(at time: TimeInterval) -> (kind: Problem, since: TimeInterval)? {
         if let disconnectedAt { return (.disconnected, min(disconnectedAt, lastSound)) }
         if time - lastBuffer >= Self.stallLimit { return (.disconnected, lastSound) }
@@ -179,6 +187,58 @@ public struct LessonAudioHealth: Equatable, Sendable {
             let stopped = minutes < 1 ? "Recording stopped" : "Recording stopped for \(length)"
             return "\(stopped): the video is not being saved. Trying again."
         }
+    }
+}
+
+/// Finds the microphone's short dropouts (EP229): it was sending sound, sent digital silence (below
+/// `LessonAudioHealth.silenceThreshold`) for `shortest` or longer, and sound came back. Only silence the microphone sent
+/// counts. Where no buffers arrive the recorder fills the file with silence, and that time is never part of a dropout.
+/// Nor is the silence before a microphone's first sound, nor silence that lasts until the lesson ends or the microphone
+/// is unplugged. Times are seconds on one monotonic clock.
+public struct LessonDropoutFinder: Equatable, Sendable {
+    public struct Dropout: Equatable, Sendable {
+        public var from: TimeInterval
+        public var to: TimeInterval
+        public var length: TimeInterval { to - from }
+
+        public init(from: TimeInterval, to: TimeInterval) {
+            self.from = from
+            self.to = to
+        }
+    }
+
+    /// The shortest silence counted. The runs in the faulty take of 26 Nov were either 0.16 s and under or 0.3 s and
+    /// over, and the 9 of 0.3 s and over held nine tenths of the lost sound. Takes and lessons that sound clean have
+    /// runs too, all under 0.3 s.
+    public static let shortest: TimeInterval = 0.3
+    /// A longer hole than this between two buffers is filled by the recorder (`LessonSegmentWriter.appendAudio`).
+    public static let hole: TimeInterval = 0.02
+
+    /// Since when the microphone has sent only silence; nil until it has sent sound.
+    private var quietSince: TimeInterval?
+    /// When the last buffer ended.
+    private var lastEnd: TimeInterval?
+
+    public init() {}
+
+    /// One buffer covers `start` to `end`; `sound` runs from its first to its last sample with sound, nil when it has
+    /// none. Returns the dropout that just ended, if one did.
+    public mutating func heard(from start: TimeInterval, to end: TimeInterval, sound: ClosedRange<TimeInterval>?) -> Dropout? {
+        var ended: Dropout?
+        if let since = quietSince, let lastEnd, start - lastEnd > Self.hole {
+            ended = Self.dropout(from: since, to: lastEnd)
+            quietSince = start
+        }
+        if let sound {
+            if let since = quietSince, let dropout = Self.dropout(from: since, to: sound.lowerBound) { ended = dropout }
+            quietSince = sound.upperBound
+        }
+        lastEnd = end
+        return ended
+    }
+
+    private static func dropout(from: TimeInterval, to: TimeInterval) -> Dropout? {
+        to - from >= shortest ? Dropout(from: from, to: to) : nil
     }
 }
 
@@ -406,6 +466,19 @@ public struct LessonRecord: Codable, Equatable, Sendable {
         public var endOffset: Double?
     }
 
+    /// EP229: the microphone's short dropouts, too short for a warning (`LessonDropoutFinder`).
+    public struct Dropouts: Codable, Equatable, Sendable {
+        public var count: Int
+        public var totalSeconds: Double
+        public var longestSeconds: Double
+
+        public init(count: Int = 0, totalSeconds: Double = 0, longestSeconds: Double = 0) {
+            self.count = count
+            self.totalSeconds = totalSeconds
+            self.longestSeconds = longestSeconds
+        }
+    }
+
     /// EP213: the camera recorded beside the presentation (the tutor teaching), video only. Each of its files starts at
     /// its own first frame, at `startOffset` on the lesson's timeline, the same clock as `files`.
     public struct Camera: Codable, Equatable, Sendable {
@@ -446,6 +519,8 @@ public struct LessonRecord: Codable, Equatable, Sendable {
     public var files: [File]
     public var documents: [Document]
     public var audioWarnings: [Warning]
+    /// EP229: absent in a lesson recorded before dropouts were counted; zeros when there were none.
+    public var audioDropouts: Dropouts? = nil
     /// EP213: absent when no camera frame was recorded, so a lesson without a camera reads as before.
     public var camera: Camera? = nil
 
@@ -552,7 +627,7 @@ public struct LessonLog: Sendable {
         record = LessonRecord(status: .recording, startedAt: start, endedAt: nil, updatedAt: start,
                               timeZone: timeZone.identifier, utcOffset: LessonRecord.utcOffset(timeZone, at: start),
                               startedFrom: origin, microphone: microphone, video: video, audio: audio, files: [], documents: [],
-                              audioWarnings: [])
+                              audioWarnings: [], audioDropouts: .init())
     }
 
     public var start: Date { record.startedAt }
@@ -605,6 +680,16 @@ public struct LessonLog: Sendable {
             return .init(kind: episode.problem, from: from, to: to, warnedAt: record.startedAt.addingTimeInterval(episode.warnedAt),
                          startOffset: offset(from), endOffset: to.map(offset))
         }
+    }
+
+    /// EP229: the microphone dropped out for `seconds`, too short for a warning.
+    public mutating func addDropout(seconds: TimeInterval) {
+        func milliseconds(_ value: Double) -> Double { (value * 1_000).rounded() / 1_000 }
+        var dropouts = record.audioDropouts ?? .init()
+        dropouts.count += 1
+        dropouts.totalSeconds = milliseconds(dropouts.totalSeconds + seconds)
+        dropouts.longestSeconds = max(dropouts.longestSeconds, milliseconds(seconds))
+        record.audioDropouts = dropouts
     }
 
     /// The audio is encoded at `bitRate` from the next file on: the encoder refused the lesson's rate before any file
