@@ -383,7 +383,7 @@ final class LessonRecorderTests: XCTestCase {
     // MARK: Audio health
 
     /// The microphone goes digitally silent, then is unplugged: both warn on the Mac and the iPad after `warnAfter`
-    /// (2 s here, about 60 s in a lesson), both land in lesson.json, and the audio track stays as long as the video.
+    /// (2 s here, 15 s in a lesson), both land in lesson.json, and the audio track stays as long as the video.
     func testASilentThenUnpluggedMicrophoneWarnsAndIsRecorded() async throws {
         let microphones = FakeMicrophones(available: [FakeMicrophones.boya], silenceAfter: 0.5)
         let (model, iPad, _) = presenting(microphones, warnAfter: 2)
@@ -416,6 +416,105 @@ final class LessonRecorderTests: XCTestCase {
         let audioLength = try await audio.load(.timeRange).duration.seconds
         XCTAssertGreaterThan(audioLength, duration - 1,
                              "silence fills the audio while the microphone is unplugged")
+    }
+
+    /// EP229, with the real limit: 18 s of digital silence warns on the Mac and the iPad about 15 s in, the warning
+    /// clears when sound returns, the recording runs on through both, and the warned silence is not counted as a
+    /// dropout too. The half second lost after it is.
+    func testSilenceWarnsAfter15SecondsAndClearsWhileTheLessonRecordsOn() async throws {
+        let microphones = FakeMicrophones(available: [FakeMicrophones.boya])
+        microphones.silences = [1..<19, 20.5..<21]
+        let (model, iPad, _) = presenting(microphones, warnAfter: CompanionLessonModel.Options().warnAfter)
+        let lesson = model.lesson
+        iPad.present(.student)
+        iPad.send(command: PresentLessonCommand(action: .start))
+        try await waitUntil { lesson.status.state == .recording }
+        let folder = try XCTUnwrap(lesson.folder)
+
+        try await waitUntil(timeout: 20) { iPad.statuses.last?.warning != nil }
+        XCTAssertEqual(iPad.statuses.last?.warning, "Microphone silent")
+        XCTAssertEqual(lesson.status.warning, "Microphone silent")
+        XCTAssertEqual(lesson.status.state, .recording, "a warning never stops the lesson")
+        try await waitUntil(timeout: 6) { iPad.statuses.last?.warning == nil }
+        XCTAssertNil(lesson.status.warning)
+        XCTAssertEqual(lesson.status.state, .recording)
+        try await pause(3)
+
+        await lesson.finish()
+        let record = try LessonRecord.read(from: folder)
+        XCTAssertEqual(record.status, .complete)
+        XCTAssertEqual(record.audioWarnings.map(\.kind), [.silent])
+        let warning = try XCTUnwrap(record.audioWarnings.first)
+        let after = warning.warnedAt.timeIntervalSince(warning.from)
+        XCTAssertGreaterThanOrEqual(after, 14.99)
+        XCTAssertLessThan(after, 17)
+        XCTAssertEqual(record.audioDropouts?.count, 1)
+        XCTAssertEqual(record.audioDropouts?.totalSeconds ?? 0, 0.5, accuracy: 0.05)
+        try await assertPlaysThroughout(record, in: folder)
+    }
+
+    /// EP229: dropouts of 0.5 and 0.8 s are counted, and raise no warning. Not counted: silence before the first sound,
+    /// 0.1 s of it, 0.8 s in which the microphone sent nothing (the recorder fills that) and silence up to End lesson.
+    func testShortDropoutsAreCountedInTheRecord() async throws {
+        let microphones = FakeMicrophones(available: [FakeMicrophones.boya])
+        microphones.channels = 2
+        microphones.silences = [0..<0.4, 1..<1.5, 2.2..<3, 3.5..<3.6, 5.4..<60]
+        microphones.holes = [4..<4.8]
+        let (model, iPad, _) = presenting(microphones, warnAfter: 15)
+        let lesson = model.lesson
+        iPad.present(.student)
+        iPad.send(command: PresentLessonCommand(action: .start))
+        try await waitUntil { lesson.status.state == .recording }
+        let folder = try XCTUnwrap(lesson.folder)
+        try await pause(6.2)
+
+        await lesson.finish()
+        let record = try LessonRecord.read(from: folder)
+        let dropouts = try XCTUnwrap(record.audioDropouts)
+        XCTAssertEqual(dropouts.count, 2)
+        XCTAssertEqual(dropouts.totalSeconds, 1.3, accuracy: 0.08)
+        XCTAssertEqual(dropouts.longestSeconds, 0.8, accuracy: 0.04)
+        XCTAssertTrue(record.audioWarnings.isEmpty)
+        XCTAssertTrue(iPad.statuses.allSatisfy { $0.warning == nil })
+        try await assertPlaysThroughout(record, in: folder)
+    }
+
+    /// EP229: quiet sound that is not zero (-70 dBFS, a quiet room) for three times the limit never warns and is no dropout.
+    func testQuietSoundForLongerThanTheLimitDoesNotWarn() async throws {
+        let microphones = FakeMicrophones(available: [FakeMicrophones.boya])
+        microphones.amplitude = 0.0003
+        let (model, iPad, _) = presenting(microphones, warnAfter: 2)
+        let lesson = model.lesson
+        iPad.present(.student)
+        iPad.send(command: PresentLessonCommand(action: .start))
+        try await waitUntil { lesson.status.state == .recording }
+        let folder = try XCTUnwrap(lesson.folder)
+        try await pause(6)
+        XCTAssertNil(lesson.status.warning)
+
+        await lesson.finish()
+        let record = try LessonRecord.read(from: folder)
+        XCTAssertTrue(iPad.statuses.allSatisfy { $0.warning == nil })
+        XCTAssertTrue(record.audioWarnings.isEmpty)
+        XCTAssertEqual(record.audioDropouts, .init())
+        try await assertPlaysThroughout(record, in: folder)
+    }
+
+    /// The lesson is one complete file that plays, with sound as long as its picture, for as long as it recorded.
+    private func assertPlaysThroughout(_ record: LessonRecord, in folder: URL) async throws {
+        XCTAssertEqual(record.status, .complete)
+        XCTAssertEqual(record.files.map(\.name), ["lesson.mp4"], "the recording never stopped or restarted")
+        let url = folder.appendingPathComponent("lesson.mp4")
+        let playable = await CompanionLessonModel.playable([url])
+        XCTAssertTrue(playable)
+        let recorded = try XCTUnwrap(record.endedAt).timeIntervalSince(record.startedAt)
+        let asset = AVURLAsset(url: url)
+        let duration = try await asset.load(.duration).seconds
+        XCTAssertGreaterThan(duration, recorded - 1)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        let audio = try XCTUnwrap(audioTracks.first)
+        let audioLength = try await audio.load(.timeRange).duration.seconds
+        XCTAssertGreaterThan(audioLength, duration - 1)
     }
 
     /// An older iPad (protocol version 4) names no documents and cannot start a recording; the Mac still records its
@@ -668,7 +767,7 @@ final class LessonRecorderTests: XCTestCase {
     }
 
     /// A microphone that opens but never sends a buffer (on 16 Nov the BOYA's capture never started): the Mac and the
-    /// iPad say no sound is coming in after `startupLimit` (6 s), not the minute a silent microphone is given. The
+    /// iPad say no sound is coming in after `startupLimit` (6 s), not the 15 s a silent microphone is given. The
     /// picture still records, with silence, and the lesson is complete.
     func testAMicrophoneThatNeverSendsSoundIsWarnedWithinSeconds() async throws {
         let microphones = FakeMicrophones(available: [FakeMicrophones.boya])

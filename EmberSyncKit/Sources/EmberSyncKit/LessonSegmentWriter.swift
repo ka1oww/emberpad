@@ -355,18 +355,28 @@ public enum LessonAudioBitRate {
     }
 }
 
-/// The loudest sample in a buffer of interleaved 32-bit float PCM, for `LessonAudioHealth`.
-public func lessonAudioPeak(_ sample: CMSampleBuffer) -> Float {
-    guard let block = CMSampleBufferGetDataBuffer(sample) else { return 0 }
+/// What a buffer of interleaved 32-bit float PCM holds: its loudest sample, for `LessonAudioHealth`, and its first and
+/// last frame with sound (at `LessonAudioHealth.silenceThreshold` or above), for `LessonDropoutFinder`; nil without any.
+public func lessonAudioLevel(_ sample: CMSampleBuffer) -> (peak: Float, sound: ClosedRange<Int>?) {
+    guard let block = CMSampleBufferGetDataBuffer(sample) else { return (0, nil) }
     var length = 0
     var pointer: UnsafeMutablePointer<CChar>?
     guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length,
-                                      dataPointerOut: &pointer) == noErr, let pointer else { return 0 }
+                                      dataPointerOut: &pointer) == noErr, let pointer else { return (0, nil) }
     let count = length / 4
+    let channels = max(1, count / max(1, CMSampleBufferGetNumSamples(sample)))
     return pointer.withMemoryRebound(to: Float.self, capacity: count) { floats in
         var peak: Float = 0
-        for index in 0..<count { peak = max(peak, abs(floats[index])) }
-        return peak
+        var first: Int?, last = 0
+        for index in 0..<count {
+            let level = abs(floats[index])
+            peak = max(peak, level)
+            if level >= LessonAudioHealth.silenceThreshold {
+                if first == nil { first = index }
+                last = index
+            }
+        }
+        return (peak, first.map { $0 / channels...last / channels })
     }
 }
 #endif

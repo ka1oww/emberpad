@@ -265,17 +265,26 @@ final class LessonAudioSink: @unchecked Sendable {
     private var lastSound: CMTime?
     private var peak: Float = 0
     private var received = false
+    private var finder = LessonDropoutFinder()
+    private var dropouts: [LessonDropoutFinder.Dropout] = []
 
     func use(_ writer: LessonSegmentWriter?) { lock.withLock { self.writer = writer } }
 
     func take(_ sample: CMSampleBuffer) {
-        let level = lessonAudioPeak(sample)
+        let level = lessonAudioLevel(sample)
         let time = CMSampleBufferGetPresentationTimeStamp(sample)
+        let start = time.seconds
+        let rate = CMSampleBufferGetFormatDescription(sample)?.audioStreamBasicDescription?.mSampleRate ?? 0
+        // A buffer without a proper time or rate is still recorded, but no dropout is measured with it.
+        let measurable = time.isNumeric && rate > 0
+        let sound = measurable ? level.sound.map { start + Double($0.lowerBound) / rate...start + Double($0.upperBound + 1) / rate } : nil
+        let end = measurable ? start + Double(CMSampleBufferGetNumSamples(sample)) / rate : start
         let writer = lock.withLock {
             lastBuffer = time
             received = true
-            if level >= LessonAudioHealth.silenceThreshold { lastSound = time }
-            peak = max(peak, level)
+            if level.sound != nil { lastSound = time }
+            peak = max(peak, level.peak)
+            if measurable, let dropout = finder.heard(from: start, to: end, sound: sound) { dropouts.append(dropout) }
             return self.writer
         }
         writer?.appendAudio(sample)
@@ -291,6 +300,18 @@ final class LessonAudioSink: @unchecked Sendable {
             }
             guard received, let lastBuffer else { return nil }
             return (lastBuffer, lastSound, peak)
+        }
+    }
+
+    /// A microphone starts (the lesson's first, one plugged in again, or after a sleep): the time without one, and the
+    /// silence it sends before its first sound, are no dropout.
+    func microphoneStarts() { lock.withLock { finder = LessonDropoutFinder() } }
+
+    /// The dropouts that ended since the last call, in seconds on the host clock.
+    func takeDropouts() -> [LessonDropoutFinder.Dropout] {
+        lock.withLock {
+            defer { dropouts = [] }
+            return dropouts
         }
     }
 
@@ -983,6 +1004,7 @@ final class CompanionLessonModel: ObservableObject {
         do {
             let source = try microphones.makeSource(recording.candidate)
             let sink = recording.sink
+            sink.microphoneStarts()
             try source.start(settings: recording.settings, onSample: { sink.take($0) }, onEvent: { [weak self] event in
                 DispatchQueue.main.async { MainActor.assumeIsolated { self?.audioEvent(event) } }
             })
@@ -1509,9 +1531,19 @@ final class CompanionLessonModel: ObservableObject {
         if changed || (now - recording.lastCheckpoint).seconds >= options.checkpointInterval { checkpoint(recording) }
     }
 
+    /// EP229: counts the microphone's dropouts that ended since the last call, except silence a warning covers.
+    private func countDropouts(_ recording: Recording) {
+        let start = recording.hostStart.seconds
+        for dropout in recording.sink.takeDropouts()
+        where !recording.health.warned(from: dropout.from - start, to: dropout.to - start) {
+            recording.log.addDropout(seconds: dropout.length)
+        }
+    }
+
     private func checkpoint(_ recording: Recording) {
         let now = CMClockGetTime(hostClock)
         recording.lastCheckpoint = now
+        countDropouts(recording)
         recording.log.setWarnings(recording.episodes)
         recording.log.touch(at: date(now, in: recording))
         try? recording.log.record.write(to: recording.folder)
@@ -1599,6 +1631,7 @@ final class CompanionLessonModel: ObservableObject {
         recording.source?.stop()
         recording.source = nil
         recording.sink.use(nil)
+        countDropouts(recording)
         closeCamera(recording, because: "End lesson")
         if let id = recording.powerAssertion { IOPMAssertionRelease(id) }
         folder = nil
@@ -1802,6 +1835,12 @@ final class FakeMicrophones: LessonMicrophoneSystem {
     var answerDelay: TimeInterval = 0
     /// False: the microphone starts but never sends a buffer.
     var deliversAudio = true
+    /// The tone's loudest sample; 0.2 is speech, 0.0003 (-70 dBFS) a quiet room.
+    var amplitude: Float = 0.2
+    /// When the microphone sends digital silence, in seconds since it started, besides `silenceAfter`.
+    var silences: [Range<TimeInterval>] = []
+    /// When it sends no buffers at all, in seconds since it started.
+    var holes: [Range<TimeInterval>] = []
     private(set) var sources: [SyntheticAudioSource] = []
 
     init(available: [LessonMicrophone.Candidate], silenceAfter: TimeInterval? = nil) {
@@ -1830,18 +1869,22 @@ final class FakeMicrophones: LessonMicrophoneSystem {
 
     func makeSource(_ candidate: LessonMicrophone.Candidate) throws -> LessonAudioSource {
         guard available.contains(candidate) else { throw LessonAudioFailure.deviceGone(candidate.name) }
-        let source = SyntheticAudioSource(name: candidate.name, silenceAfter: silenceAfter, delivers: deliversAudio)
+        let source = SyntheticAudioSource(name: candidate.name, silenceAfter: silenceAfter, delivers: deliversAudio, amplitude: amplitude,
+                                          silences: silences, holes: holes)
         sources.append(source)
         return source
     }
 }
 
 /// A 440 Hz tone in the lesson's format (48 kHz, its channels) in 20 ms buffers on the host clock, or digital silence
-/// after `silenceAfter` seconds; nothing at all when it does not deliver.
+/// after `silenceAfter` seconds and during `silences`; nothing at all during `holes`, or when it does not deliver.
 final class SyntheticAudioSource: LessonAudioSource, @unchecked Sendable {
     let name: String
     private let silenceAfter: TimeInterval?
     private let delivers: Bool
+    private let amplitude: Float
+    private let silences: [Range<TimeInterval>]
+    private let holes: [Range<TimeInterval>]
     private let queue = DispatchQueue(label: "EmberPadCompanion.lesson.fake-audio")
     private var timer: DispatchSourceTimer?
     private var onEvent: (@Sendable (LessonAudioEvent) -> Void)?
@@ -1850,10 +1893,14 @@ final class SyntheticAudioSource: LessonAudioSource, @unchecked Sendable {
     private var phase: Double = 0
     private(set) var isRunning = false
 
-    init(name: String, silenceAfter: TimeInterval?, delivers: Bool = true) {
+    init(name: String, silenceAfter: TimeInterval?, delivers: Bool = true, amplitude: Float = 0.2,
+         silences: [Range<TimeInterval>] = [], holes: [Range<TimeInterval>] = []) {
         self.name = name
         self.silenceAfter = silenceAfter
         self.delivers = delivers
+        self.amplitude = amplitude
+        self.silences = silences
+        self.holes = holes
     }
 
     func start(settings: LessonSegmentWriter.Settings, onSample: @escaping @Sendable (CMSampleBuffer) -> Void,
@@ -1880,16 +1927,18 @@ final class SyntheticAudioSource: LessonAudioSource, @unchecked Sendable {
             // Whole 20 ms buffers up to now, as a microphone delivers them.
             while (now - cursor).seconds >= 0.02 {
                 let frames = Int(rate / 50)
-                let silent = self.silenceAfter.map { (cursor - start).seconds >= $0 } ?? false
+                let at = (cursor - start).seconds
+                let silent = self.silenceAfter.map { at >= $0 } ?? false || self.silences.contains { $0.contains(at) }
                 var samples = [Float](repeating: 0, count: frames * channels)
                 if !silent {
                     for frame in 0..<frames {
-                        let value = Float(sin(self.phase) * 0.2)
+                        let value = Float(sin(self.phase)) * self.amplitude
                         self.phase += 2 * .pi * 440 / rate
                         for channel in 0..<channels { samples[frame * channels + channel] = value }
                     }
                 }
-                if let sample = Self.sample(samples, frames: frames, at: cursor, format: format, rate: rate) { onSample(sample) }
+                if !self.holes.contains(where: { $0.contains(at) }),
+                   let sample = Self.sample(samples, frames: frames, at: cursor, format: format, rate: rate) { onSample(sample) }
                 cursor = cursor + CMTime(value: CMTimeValue(frames), timescale: CMTimeScale(rate))
             }
             self.next = cursor

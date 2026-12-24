@@ -362,7 +362,8 @@ struct LessonRecordingTests {
 
     // MARK: Audio health
 
-    @Test func aSilentOrDisconnectedMicrophoneWarnsAfterAMinuteAndClearsWhenSoundReturns() {
+    @Test func aSilentOrDisconnectedMicrophoneWarnsAfter15SecondsAndClearsWhenSoundReturns() {
+        #expect(LessonAudioHealth.warnAfter == 15)
         var health = LessonAudioHealth(start: 0)
         var changed = false
         // Speech: no warning.
@@ -370,51 +371,149 @@ struct LessonRecordingTests {
         changed = health.tick(at: 30)
         #expect(!changed && health.warning == nil)
 
-        // The transmitter dies: buffers keep coming, all digital zeros. 59 s later nothing yet; past 60 s, a warning.
-        for t in stride(from: 30.1, through: 89, by: 0.1) { health.heard(peak: 0, at: t) }
-        changed = health.tick(at: 89)
+        // The transmitter dies: buffers keep coming, all digital zeros. 14 s later nothing yet; past 15 s, a warning.
+        for t in stride(from: 30.1, through: 44, by: 0.1) { health.heard(peak: 0, at: t) }
+        changed = health.tick(at: 44)
         #expect(!changed && health.warning == nil)
-        for t in stride(from: 89.1, through: 90.5, by: 0.1) { health.heard(peak: 0, at: t) }
-        changed = health.tick(at: 90.5)
+        for t in stride(from: 44.1, through: 45.5, by: 0.1) { health.heard(peak: 0, at: t) }
+        changed = health.tick(at: 45.5)
         #expect(changed)
         let warning = health.warning
-        #expect(warning?.problem == .silent && warning?.from == 30 && warning?.warnedAt == 90.5)
+        #expect(warning?.problem == .silent && warning?.from == 30 && warning?.warnedAt == 45.5)
+        #expect(LessonAudioHealth.text(for: warning!, at: 45.5) == "Microphone silent")
         #expect(LessonAudioHealth.text(for: warning!, at: 150) == "Microphone silent for 2 minutes")
 
         // Sound again: the warning ends then, and is kept.
         health.heard(peak: 0.05, at: 120)
         changed = health.tick(at: 120)
         #expect(changed && health.warning == nil)
-        #expect(health.episodes == [.init(problem: .silent, from: 30, warnedAt: 90.5, to: 120)])
+        #expect(health.episodes == [.init(problem: .silent, from: 30, warnedAt: 45.5, to: 120)])
 
         // A room tone well under speech is not silence.
         for t in stride(from: 120.0, through: 300, by: 0.5) { health.heard(peak: 0.002, at: t) }
         changed = health.tick(at: 300)
         #expect(!changed && health.episodes.count == 1)
 
-        // Unplugged: no buffers at all. Warned once a minute has passed.
+        // Unplugged: no buffers at all. Warned once 15 s have passed.
         health.disconnected(at: 300)
-        changed = health.tick(at: 359)
+        changed = health.tick(at: 314)
         #expect(!changed)
-        changed = health.tick(at: 360.5)
+        changed = health.tick(at: 315.5)
         #expect(changed && health.warning?.problem == .disconnected && health.warning?.from == 300)
         // Plugged back in but silent: the warning carries on as silence; sound ends it.
-        health.heard(peak: 0, at: 370)
-        changed = health.tick(at: 370)
+        health.heard(peak: 0, at: 330)
+        changed = health.tick(at: 330)
         #expect(changed && health.warning?.problem == .silent)
-        health.heard(peak: 0.3, at: 380)
-        health.tick(at: 380)
+        health.heard(peak: 0.3, at: 340)
+        health.tick(at: 340)
         #expect(health.warning == nil && health.episodes.map(\.problem) == [.silent, .disconnected, .silent])
 
         // Buffers that simply stop (a stalled device) count as disconnected.
         var stalled = LessonAudioHealth(start: 0)
         stalled.heard(peak: 0.3, at: 1)
-        changed = stalled.tick(at: 62)
+        changed = stalled.tick(at: 17)
         #expect(changed && stalled.warning?.problem == .disconnected && stalled.warning?.from == 1)
     }
 
+    /// EP229: a quiet room as the BOYA records it, with nobody speaking for ten minutes: more than half its buffers are
+    /// under -80 dBFS (one step of 16-bit sound), for about 0.1 s at a time, and the rest just above. Never a warning.
+    @Test func aQuietRoomThatDipsUnderTheLevelNeverWarns() {
+        var room = LessonAudioHealth(start: 0)
+        for buffer in 0..<30_000 {
+            let t = Double(buffer) * 0.02
+            room.heard(peak: buffer % 6 == 5 ? 4 / 32_768 : 1 / 32_768, at: t)
+            if buffer % 50 == 49 { room.tick(at: t) }
+        }
+        #expect(room.episodes.isEmpty)
+    }
+
+    // MARK: Dropouts (EP229)
+
+    /// Feeds 20 ms buffers from `start` to `end`: silent inside `silences`, none at all inside `holes`.
+    private static func dropouts(from start: Double = 0, to end: Double, silences: [ClosedRange<Double>],
+                                 holes: [ClosedRange<Double>] = []) -> [LessonDropoutFinder.Dropout] {
+        var finder = LessonDropoutFinder()
+        var found: [LessonDropoutFinder.Dropout] = []
+        for buffer in 0..<Int(((end - start) / 0.02).rounded()) {
+            let from = start + Double(buffer) * 0.02, middle = from + 0.01
+            if holes.contains(where: { $0.contains(middle) }) { continue }
+            let sound = silences.contains { $0.contains(middle) } ? nil : from...from + 0.02
+            if let dropout = finder.heard(from: from, to: from + 0.02, sound: sound) { found.append(dropout) }
+        }
+        return found
+    }
+
+    @Test func shortDropoutsAreFoundAndShorterOnesAreNot() {
+        #expect(LessonDropoutFinder.shortest == 0.3)
+        // The longest and the shortest that count on 26 Nov, and the kind of run a clean lesson has.
+        let found = Self.dropouts(to: 20, silences: [2...5.7, 8...8.3, 10...10.28, 12...12.04])
+        #expect(found.count == 2)
+        #expect(abs(found[0].from - 2) < 0.001 && abs(found[0].length - 3.7) < 0.001)
+        #expect(abs(found[1].length - 0.3) < 0.001)
+
+        // Inside its buffers the silence is measured to the sample, not to the buffer.
+        var finder = LessonDropoutFinder()
+        #expect(finder.heard(from: 0, to: 0.1, sound: 0...0.05) == nil)
+        #expect(finder.heard(from: 0.1, to: 0.2, sound: nil) == nil)
+        #expect(finder.heard(from: 0.2, to: 0.3, sound: nil) == nil)
+        #expect(finder.heard(from: 0.3, to: 0.4, sound: 0.36...0.4) == .init(from: 0.05, to: 0.36))
+    }
+
+    @Test func silenceTheMicrophoneDidNotSendIsNoDropout() {
+        // Before its first sound, and until the end.
+        #expect(Self.dropouts(to: 10, silences: [0...0.56, 8...10]).isEmpty)
+        // No buffers for 2 s: the recorder fills that, whether sound or silence is on either side.
+        #expect(Self.dropouts(to: 10, silences: [], holes: [4...6]).isEmpty)
+        #expect(Self.dropouts(to: 10, silences: [3.8...4, 6...6.2], holes: [4...6]).isEmpty)
+        // Half a second of silence and then no buffers: only the half second counts.
+        let found = Self.dropouts(to: 10, silences: [3.5...4], holes: [4...6])
+        #expect(found.count == 1 && abs(found[0].length - 0.5) < 0.001)
+    }
+
+    @Test func silenceAWarningCoversIsNoDropout() {
+        var health = LessonAudioHealth(start: 0)
+        health.heard(peak: 0.2, at: 10)
+        health.heard(peak: 0, at: 25.5)
+        health.tick(at: 25.5)
+        health.heard(peak: 0.2, at: 30)
+        health.tick(at: 30)
+        #expect(health.warned(from: 10.02, to: 30))
+        #expect(!health.warned(from: 5, to: 6) && !health.warned(from: 40, to: 41))
+    }
+
+    @Test func dropoutsAreAddedUpInTheRecordAndAnOlderRecordStillReads() throws {
+        let start = Date(timeIntervalSince1970: 1_794_795_000)
+        var log = Self.log(start: start)
+        func written() throws -> [String: Any] {
+            let json = try JSONSerialization.jsonObject(with: LessonRecord.encode(log.record)) as? [String: Any]
+            return try #require(json?["audioDropouts"] as? [String: Any])
+        }
+        #expect(try written()["count"] as? Int == 0, "counted, and there were none")
+        for seconds in [0.3004, 3.7, 0.5] { log.addDropout(seconds: seconds) }
+        log.finish(at: start.addingTimeInterval(60))
+        #expect(try written()["count"] as? Int == 3)
+        #expect(try written()["totalSeconds"] as? Double == 4.5 && written()["longestSeconds"] as? Double == 3.7)
+        #expect(try LessonRecord.decode(LessonRecord.encode(log.record)) == log.record)
+
+        // A lesson.json written before EP229, left recording by a crash: it reads, says nothing of dropouts, and closes.
+        let old = """
+        { "audio": { "bitRate": 320000, "channels": 2, "codec": "aac", "sampleRate": 48000 },
+          "audioWarnings": [ { "from": "2026-11-26T06:56:40.000Z", "kind": "silent", "startOffset": 40, "warnedAt": "2026-11-26T06:57:40.000Z" } ],
+          "documents": [], "files": [ { "name": "lesson.mp4", "startOffset": 0, "startedAt": "2026-11-26T06:56:00.000Z" } ],
+          "microphone": { "channels": 2, "name": "BOYA mini 2", "preferred": true, "sampleRate": 48000 },
+          "schema": "emberpad.lesson/1", "startedAt": "2026-11-26T06:56:00.000Z", "startedFrom": "ipad", "status": "recording",
+          "timeZone": "Asia/Singapore", "updatedAt": "2026-11-26T06:58:00.000Z", "utcOffset": "+08:00",
+          "video": { "codec": "h264", "height": 1080, "maxFrameRate": 30, "width": 1920 } }
+        """
+        var record = try LessonRecord.decode(Data(old.utf8))
+        #expect(record.audioDropouts == nil && record.audioWarnings.count == 1 && record.schema == LessonRecord.currentSchema)
+        record.close(at: record.updatedAt, status: .interrupted)
+        let json = try #require(JSONSerialization.jsonObject(with: LessonRecord.encode(record)) as? [String: Any])
+        #expect(json["audioDropouts"] == nil, "not known, so not written as zero")
+    }
+
     /// EP134: a microphone that has sent nothing at all since recording started (it never opened) is warned about after
-    /// `startupLimit`, not a minute. Quiet speech and office room noise never warn: silence is below -80 dBFS, digital
+    /// `startupLimit`, not `warnAfter`. Quiet speech and office room noise never warn: silence is below -80 dBFS, digital
     /// zero in practice, and is the only level check.
     @Test func aMicrophoneThatSendsNothingWarnsWithinSecondsAndQuietSoundNever() {
         #expect(LessonAudioHealth.startupLimit == 6)
@@ -440,7 +539,7 @@ struct LessonRecordingTests {
         }
         #expect(quiet.episodes.isEmpty)
 
-        // Once sound has come in, a microphone that stops gets the usual minute: a short stall is not warned.
+        // Once sound has come in, a microphone that stops gets the usual 15 s: a short stall is not warned.
         var started = LessonAudioHealth(start: 0)
         started.heard(peak: 0.2, at: 1)
         changed = started.tick(at: 10)
@@ -550,7 +649,7 @@ struct LessonRecordingTests {
         let data = try LessonRecord.encode(log.record)
         let json = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
         #expect(Set(json.keys) == ["schema", "status", "startedAt", "endedAt", "updatedAt", "timeZone", "utcOffset", "startedFrom",
-                                   "microphone", "video", "audio", "files", "documents", "audioWarnings"])
+                                   "microphone", "video", "audio", "files", "documents", "audioWarnings", "audioDropouts"])
         #expect(json["schema"] as? String == "emberpad.lesson/1")
         #expect(json["status"] as? String == "complete")
         #expect(json["startedAt"] as? String == "2026-11-16T01:30:00.000Z")
@@ -724,7 +823,7 @@ struct LessonRecordingTests {
         }
         let sample = LessonSegmentWriter.audioSample(block: block!, frames: frames, at: time, format: writer.sourceAudioFormat,
                                                      sampleRate: 48_000)!
-        #expect(lessonAudioPeak(sample) > 0.49)
+        #expect(lessonAudioLevel(sample).peak > 0.49)
         return sample
     }
     #endif
