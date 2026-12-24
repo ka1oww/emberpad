@@ -138,7 +138,7 @@ final class CompanionMenuLayoutTests: XCTestCase {
 
     func testSettingsHoldsEverySetupSection() {
         XCTAssertEqual(CompanionSettingsContent.Section.allCases,
-                       [.emberFolder, .subjects, .notRead, .iPadPairing, .inkBackup, .openAtLogin, .renewal])
+                       [.emberFolder, .subjects, .notRead, .iPadPairing, .inkBackup, .openAtLogin, .renewal, .installedBuild])
         for pairing in [CompanionPairingStatus.notPaired, .paired(createdAt: Date(), shortID: "abc123")] {
             let size = render(settingsContent(pairing: pairing), width: CompanionSettingsWindowController.width)
             XCTAssertEqual(size.width, CompanionSettingsWindowController.width)

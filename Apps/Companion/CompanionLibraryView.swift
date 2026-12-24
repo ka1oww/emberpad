@@ -80,7 +80,7 @@ struct CompanionSettingsContent: View {
 
     /// The window's sections, top to bottom, with a divider between each.
     enum Section: String, CaseIterable {
-        case emberFolder, subjects, notRead, iPadPairing, inkBackup, openAtLogin, renewal
+        case emberFolder, subjects, notRead, iPadPairing, inkBackup, openAtLogin, renewal, installedBuild
     }
 
     var body: some View {
@@ -101,6 +101,7 @@ struct CompanionSettingsContent: View {
         case .inkBackup: backupRow
         case .openAtLogin: openAtLoginRow
         case .renewal: renewalSection
+        case .installedBuild: installedBuildRow
         }
     }
 
@@ -350,6 +351,15 @@ struct CompanionSettingsContent: View {
                 .font(.system(size: 12)).foregroundStyle(.secondary)
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
+    }
+
+    // MARK: Installed build
+
+    private var installedBuildRow: some View {
+        Text(InstalledBuild(info: Bundle.main.infoDictionary ?? [:]).line)
+            .font(.system(size: 11)).foregroundStyle(.secondary)
+            .textSelection(.enabled)
+            .padding(.horizontal, 14).padding(.vertical, 8)
     }
 
     private func phaseTag(_ text: String) -> some View {
