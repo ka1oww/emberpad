@@ -122,6 +122,198 @@ final class PresentLessonTests: XCTestCase {
         XCTAssertEqual(PresentLessonText.line(status, now: start.addingTimeInterval(5)), "Recording 0:05 · BOYA BY-M1")
     }
 
+    // MARK: No camera (EP230)
+
+    /// The words follow the Mac's status and nothing else: there while it says the lesson has no camera, gone when it
+    /// says a camera records, and never for a Companion that says nothing about a camera or once the lesson has ended.
+    func testNoCameraIsSaidOnlyWhileTheMacSaysSo() async throws {
+        let mac = FakeRecordingMac(boyaConnected: true)
+        let controller = try await presenting(to: mac)
+        try await waitUntil { controller.lesson != nil }
+        XCTAssertFalse(PresentLessonText.saysNoCamera(nil))
+
+        controller.startLesson()
+        try await waitUntil { controller.isRecordingLesson }
+        XCTAssertNil(controller.lesson?.cameraMissing, "as from an older Companion")
+        XCTAssertFalse(PresentLessonText.saysNoCamera(controller.lesson), "nothing said, nothing shown")
+
+        for (missing, name) in [(false, nil), (true, nil), (false, "iPhone Camera"), (true, nil), (nil, nil)] as [(Bool?, String?)] {
+            let status = PresentLessonStatus(state: .recording, startedAt: controller.lesson?.startedAt, micName: "BOYA BY-M1",
+                                             cameraName: name, cameraMissing: missing)
+            mac.host.setLessonStatus(status)
+            try await waitUntil { controller.lesson == status }
+            XCTAssertEqual(PresentLessonText.saysNoCamera(controller.lesson), missing == true)
+            XCTAssertTrue(controller.isRecordingLesson)
+        }
+
+        XCTAssertFalse(PresentLessonText.saysNoCamera(PresentLessonStatus(state: .idle, cameraMissing: true)))
+        XCTAssertEqual(mac.commands.map(\.action), [.start], "the iPad asks the Mac for nothing because of it")
+    }
+
+    /// Over the real editor, upright and sideways: "No camera" comes and goes without moving the REC badge, the Frozen
+    /// badge, the tools or the page, is smaller than the badge, keeps off the palette on every edge, lets touches
+    /// through to the page, and leaves a microphone warning as it was. Saved as pictures for the README, into
+    /// `EP230_SHOTS_DIR` when it is set (pass `TEST_RUNNER_EP230_SHOTS_DIR`). Synthetic worksheet and names only.
+    func testNoCameraSitsByTheBadgeAndDisturbsNothing() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ep230-\(UUID().uuidString)", isDirectory: true)
+        let suite = "EmberPadTests.EP230.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let store = try LibraryStore(root: root.appendingPathComponent("Library", isDirectory: true))
+        let imported = try await store.importPDF(
+            data: PageNavigationScreenshotTests.worksheet(title: "Synthetic Worksheet", pages: 3),
+            source: try SourcePath(classFolder: "Demo A", relativePath: "Synthetic Worksheet.pdf"), pageCount: 3)
+        let library = LibraryController(store: store, inbox: root.appendingPathComponent("Inbox", isDirectory: true))
+        await library.refresh()
+
+        let mac = FakeRecordingMac(boyaConnected: true)
+        let presentation = PresentationState()
+        presentation.mainSceneActive = true
+        let present = presentation.present
+        controllers.append(present)
+        let credential = try PairingCredential.generate()
+        present.credential = { credential }
+        present.connect = { _, _ in try await mac.connect() }
+        let tools = ToolState(defaults: defaults)
+        let host = UIHostingController(rootView: NavigationStack {
+            EditorScreen(documentID: imported.id, library: library, presentation: presentation, tools: tools)
+        }.tint(Theme.tint).modifier(PresentLessonChrome(present: present, presentation: presentation)))
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.session.role == .windowApplication })
+        let window = UIWindow(windowScene: scene)
+        window.overrideUserInterfaceStyle = .light
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer {
+            window.rootViewController = nil
+            window.isHidden = true
+            UserDefaults.standard.removeObject(forKey: LastWorksheet.defaultsKey)
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: root)
+        }
+        try await waitUntil(timeout: 30) { library.liveSession(for: imported.id) != nil }
+        present.start()
+        try await waitUntil { present.light == .connected && present.lesson != nil }
+        try await settle(1.5)
+
+        // A start in the future keeps the badge's time at 0:00, so only what is meant to change does.
+        let started = Date().addingTimeInterval(3_600)
+        func say(_ missing: Bool?, warning: String? = nil, state: PresentLessonStatus.State = .recording) async throws {
+            let status = PresentLessonStatus(state: state, startedAt: started, micName: "BOYA BY-M1", warning: warning, cameraMissing: missing)
+            mac.host.setLessonStatus(status)
+            try await waitUntil { present.lesson == status }
+            try await settle(0.6)
+        }
+
+        let upright = window.bounds
+        for orientation in ["portrait", "landscape"] {
+            if orientation == "landscape" {
+                // The simulator refuses to rotate in Windowed Apps mode (EP54): the window is turned and laid out sideways.
+                window.transform = CGAffineTransform(rotationAngle: -.pi / 2)
+                window.bounds = CGRect(x: 0, y: 0, width: upright.height, height: upright.width)
+                window.center = CGPoint(x: upright.midX, y: upright.midY)
+                try await settle(1.5)
+            }
+            try await say(nil, state: .idle)
+            let bare = try Pixels(picture(of: window))
+            try await say(false)
+            let badge = try Pixels(picture(of: window))
+            let badgeFrame = try XCTUnwrap(badge.changed(from: bare), "\(orientation): the REC badge shows")
+
+            try await say(true)
+            let shown = picture(of: window)
+            try save(shown, "ipad-no-camera-\(orientation)", variable: "EP230_SHOTS_DIR")
+            let label = try XCTUnwrap(try Pixels(shown).changed(from: badge), "\(orientation): No camera shows")
+            XCTAssertLessThanOrEqual(label.maxY, badgeFrame.maxY, orientation)
+            XCTAssertLessThan(label.height, badgeFrame.height, "\(orientation): smaller than the badge")
+            XCTAssertLessThan(label.width, 110, "\(orientation): nothing else moved: only the words' own place changed")
+            XCTAssertLessThan(label.minY - badgeFrame.minY, 1, "\(orientation): above the badge")
+            XCTAssertGreaterThan(label.maxY, badgeFrame.minY - 12, "\(orientation): against the badge")
+
+            // A touch on the words lands on what it would land on without them.
+            let spot = CGPoint(x: label.midX, y: label.midY)
+            let touched = window.hitTest(spot, with: nil)
+            try await say(false)
+            XCTAssertNil(try Pixels(picture(of: window)).changed(from: badge), "\(orientation): gone without a trace")
+            XCTAssertNotNil(touched)
+            XCTAssertTrue(touched === window.hitTest(spot, with: nil), "\(orientation): touches go through to the page")
+
+            // The palette in the middle of each edge.
+            for dock in [ToolbarDock.bottom, .leading, .trailing, .top] {
+                tools.setToolbarPosition(dock, along: 0.5)
+                try await settle(0.8)
+                let row = try XCTUnwrap(toolRowFrame(in: window))
+                XCTAssertFalse(row.intersects(label), "\(orientation), palette \(dock): \(row) \(label)")
+                if dock == .bottom {
+                    try await say(true)
+                    try save(picture(of: window), "ipad-no-camera-\(orientation)-palette-below", variable: "EP230_SHOTS_DIR")
+                    try await say(false)
+                }
+            }
+
+            // With the longest microphone warning and the class view frozen, both stay exactly where they are.
+            let warning = "Microphone disconnected: no sound is coming in"
+            presentation.setFrozen(true)
+            try await say(false, warning: warning)
+            let warned = try Pixels(picture(of: window))
+            try await say(true, warning: warning)
+            let both = picture(of: window)
+            try save(both, "ipad-no-camera-\(orientation)-microphone-warning", variable: "EP230_SHOTS_DIR")
+            let beside = try XCTUnwrap(try Pixels(both).changed(from: warned), orientation)
+            XCTAssertEqual(beside.minX, label.minX, accuracy: 2, orientation)
+            XCTAssertEqual(beside.minY, label.minY, accuracy: 2, orientation)
+            XCTAssertEqual(beside.maxX, label.maxX, accuracy: 2, orientation)
+            XCTAssertEqual(beside.maxY, label.maxY, accuracy: 2, orientation)
+            presentation.setFrozen(false)
+        }
+        try await library.close(imported.id)
+    }
+
+    private func settle(_ seconds: Double) async throws { try await Task.sleep(for: .seconds(seconds)) }
+
+    private func picture(of window: UIWindow) -> UIImage {
+        UIGraphicsImageRenderer(bounds: window.bounds).image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
+    }
+
+    private func toolRowFrame(in window: UIWindow) -> CGRect? {
+        func views(in view: UIView) -> [UIView] { [view] + view.subviews.flatMap { views(in: $0) } }
+        return views(in: window).lazy.compactMap { $0 as? ToolbarDragHandle.InstallerView }.first { $0.drag.view === window }
+            .map { $0.convert($0.bounds, to: window) }
+    }
+
+    /// A picture's pixels, one a point, to find where two pictures differ.
+    private struct Pixels {
+        let width: Int, height: Int
+        var bytes: [UInt8]
+
+        init(_ image: UIImage) throws {
+            width = Int(image.size.width)
+            height = Int(image.size.height)
+            bytes = [UInt8](repeating: 0, count: width * height * 4)
+            let cgImage = try XCTUnwrap(image.cgImage)
+            let (w, h) = (width, height)
+            try bytes.withUnsafeMutableBytes { buffer in
+                let context = try XCTUnwrap(CGContext(data: buffer.baseAddress, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
+                                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+                context.draw(cgImage, in: CGRect(x: 0, y: 0, width: w, height: h))
+            }
+        }
+
+        /// The smallest rectangle holding every point that is clearly different, nil when none is.
+        func changed(from other: Pixels) -> CGRect? {
+            guard width == other.width, height == other.height else { return CGRect(x: 0, y: 0, width: width, height: height) }
+            var found: CGRect?
+            for y in 0..<height {
+                for x in 0..<width {
+                    let at = (y * width + x) * 4
+                    guard (0..<3).contains(where: { abs(Int(bytes[at + $0]) - Int(other.bytes[at + $0])) > 12 }) else { continue }
+                    let point = CGRect(x: x, y: y, width: 1, height: 1)
+                    found = found?.union(point) ?? point
+                }
+            }
+            return found
+        }
+    }
+
     // MARK: Pictures
 
     /// The Sharing menu's lesson rows before and while recording, and the REC badge, for the README and the PR. Saved
@@ -166,12 +358,12 @@ final class PresentLessonTests: XCTestCase {
         try save(image, name)
     }
 
-    private func save(_ image: UIImage, _ name: String) throws {
+    private func save(_ image: UIImage, _ name: String, variable: String = "EP129_SHOTS_DIR") throws {
         let attachment = XCTAttachment(image: image)
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
-        if let dir = ProcessInfo.processInfo.environment["EP129_SHOTS_DIR"] {
+        if let dir = ProcessInfo.processInfo.environment[variable] {
             try XCTUnwrap(image.pngData()).write(to: URL(fileURLWithPath: dir).appendingPathComponent("\(name).png"))
         }
     }

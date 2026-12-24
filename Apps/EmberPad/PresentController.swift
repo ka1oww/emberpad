@@ -669,6 +669,11 @@ enum PresentLessonText {
         return parts.joined(separator: " · ")
     }
 
+    /// EP230: only while the Mac records and says it has no camera; an older Companion never says, and nothing is guessed.
+    static func saysNoCamera(_ status: PresentLessonStatus?) -> Bool {
+        status?.state == .recording && status?.cameraMissing == true
+    }
+
     static func idleLine(_ status: PresentLessonStatus?, pending: Bool) -> String? {
         if pending { return "Waiting for your Mac…" }
         switch status?.state {
@@ -690,7 +695,8 @@ enum PresentLessonText {
 /// Over every screen of the iPad's main scene while the Mac records (EP129): a red REC badge with the time, amber
 /// with the warning while the microphone is silent or disconnected; the question when the BOYA is missing; and the
 /// question when Present is turned off during a recording. Never on the student view or the Mac's picture. Beside the
-/// REC badge, while the class view is frozen, the Frozen badge (EP152).
+/// REC badge, while the class view is frozen, the Frozen badge (EP152). Against the REC badge, while the Mac says the
+/// lesson records with no camera, a quiet "No camera" (EP230).
 struct PresentLessonChrome: ViewModifier {
     @ObservedObject var present: PresentController
     /// EP152: the class view's freeze, for the Frozen badge; nil draws none.
@@ -699,12 +705,17 @@ struct PresentLessonChrome: ViewModifier {
     func body(content: Content) -> some View {
         content
             .overlay(alignment: .bottomLeading) {
-                HStack(spacing: 8) {
-                    if present.isRecordingLesson, let lesson = present.lesson {
-                        PresentLessonBadge(present: present, lesson: lesson)
-                    }
-                    if let presentation {
-                        ClassViewFrozenBadge(freeze: presentation.student.freeze) { presentation.setFrozen(false) }
+                // The badges stand on the bottom edge, so "No camera" coming or going above them moves neither, and it
+                // takes no width from a microphone warning.
+                VStack(alignment: .leading, spacing: 5) {
+                    if PresentLessonText.saysNoCamera(present.lesson) { PresentNoCameraLabel() }
+                    HStack(spacing: 8) {
+                        if present.isRecordingLesson, let lesson = present.lesson {
+                            PresentLessonBadge(present: present, lesson: lesson)
+                        }
+                        if let presentation {
+                            ClassViewFrozenBadge(freeze: presentation.student.freeze) { presentation.setFrozen(false) }
+                        }
                     }
                 }
                 .padding(.leading, 16)
@@ -765,5 +776,24 @@ struct PresentLessonBadgeLabel: View {
         .padding(.vertical, 7)
         .background(Capsule().fill(lesson.warning == nil ? Color.red : Color.orange))
         .shadow(color: .black.opacity(0.2), radius: 3, y: 1)
+    }
+}
+
+/// EP230: "No camera", small, dark on a plain surface so it can be read at a glance, without the colour of the red or
+/// amber badge, which stays the one that stands out. It is only words: touches and the Pencil go through it to the page.
+struct PresentNoCameraLabel: View {
+    var body: some View {
+        Label("No camera", systemImage: "video.slash")
+            .labelStyle(.titleAndIcon)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(Theme.text)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3)
+            .background(Theme.surface, in: Capsule())
+            .overlay(Capsule().strokeBorder(Theme.line))
+            .allowsHitTesting(false)
+            .accessibilityIdentifier("PresentNoCamera")
     }
 }

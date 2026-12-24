@@ -408,6 +408,8 @@ final class CompanionLessonModel: ObservableObject {
     /// A file that has not grown for this long, or a track not taken for `mediaLimit`, is not keeping the lesson.
     private var dataLimit: TimeInterval { options.settings.fragmentInterval * 2 + 2 }
     private static let mediaLimit: TimeInterval = 4
+    /// How often `check` runs while a lesson records.
+    private static let checkInterval: TimeInterval = 1
     /// The wait before trying a new file again, after `failures` failed in a row: 2, 4, 8, 16, then every 30 s.
     static func retryDelay(after failures: Int) -> TimeInterval { min(30, pow(2, Double(max(1, failures)))) }
 
@@ -499,6 +501,9 @@ final class CompanionLessonModel: ObservableObject {
         var camera: CameraTrack?
         /// EP213: the camera search is running (off the main thread).
         var cameraStarting = false
+        /// EP230: the lesson has no camera and says so (`PresentLessonStatus.cameraMissing`). False from the start until
+        /// the first camera is known not to record, and from a camera's first frame; a retry leaves it as it is.
+        var cameraMissing = false
         /// EP213: camera files that saved frames this lesson; the next is `camera-<n+1>.mp4`.
         var cameraSegment = 0
         /// EP213: camera files still being finished, waited for at End lesson.
@@ -657,6 +662,7 @@ final class CompanionLessonModel: ObservableObject {
         new.handledCommand = handled
         new.readiness = readiness
         new.cameraName = new.state == .recording ? recording?.camera.flatMap { $0.logged ? $0.candidate.name : nil } : nil
+        new.cameraMissing = new.state == .recording ? recording?.cameraMissing : nil
         status = new
     }
 
@@ -830,7 +836,7 @@ final class CompanionLessonModel: ObservableObject {
         if options.ticksByTimer {
             recording.frameTimer = repeating(1 / Double(max(1, options.maxFrameRate))) { [weak self] in self?.frame() }
         }
-        recording.healthTimer = repeating(1) { [weak self] in self?.check() }
+        recording.healthTimer = repeating(Self.checkInterval) { [weak self] in self?.check() }
         setStatus(PresentLessonStatus(state: .recording, startedAt: dateStart, micName: candidate.name, micIsFallback: fallback,
                                       warning: recording.noAccess))
         // EP213: the camera is found and opened in the background, after the lesson is already recording.
@@ -1060,7 +1066,7 @@ final class CompanionLessonModel: ObservableObject {
         let cameras = self.cameras
         guard cameras.access == .allowed else {
             lessonLog.notice("Camera: access is \(cameras.access.rawValue, privacy: .public); the lesson records without it")
-            return
+            return sayNoCamera(recording)
         }
         recording.cameraStarting = true
         recording.cameraSearches += 1
@@ -1074,10 +1080,12 @@ final class CompanionLessonModel: ObservableObject {
             recording.cameraStarting = false
             guard recording === self.recording, !recording.sleeping, recording.camera == nil else { return }
             guard let found else {
-                return lessonLog.notice("Camera: not listed within \(self.options.cameraTimeout) s; the lesson records without it")
+                lessonLog.notice("Camera: not listed within \(self.options.cameraTimeout) s; the lesson records without it")
+                return self.sayNoCamera(recording)
             }
             guard let candidate = LessonCamera.choose(from: found) else {
-                return lessonLog.notice("Camera: none connected; the lesson records without it")
+                lessonLog.notice("Camera: none connected; the lesson records without it")
+                return self.sayNoCamera(recording)
             }
             self.openCamera(candidate, in: recording)
         }
@@ -1101,7 +1109,18 @@ final class CompanionLessonModel: ObservableObject {
         } catch {
             lessonLog.error("Camera \(candidate.name, privacy: .public) could not start: \(error.localizedDescription, privacy: .public)")
             if let track = recording.camera, track.candidate == candidate { _ = closeCamera(recording, because: "it could not start") }
+            sayNoCamera(recording)
         }
+    }
+
+    /// EP230: the Mac's menu and the iPad say "No camera". It only changes words: nothing here touches the recording or
+    /// the retries. It is said the moment it is known, with no wait of its own: a camera still being found or opened at
+    /// the start says nothing, however long it takes (2.7 s with a real iPhone), until it records, goes away, is not
+    /// listed within `cameraTimeout`, or sends nothing for `cameraStartupLimit` and is closed.
+    private func sayNoCamera(_ recording: Recording) {
+        guard recording === self.recording, !recording.sleeping, !recording.cameraMissing else { return }
+        recording.cameraMissing = true
+        setStatus(status)
     }
 
     /// The camera's first frame landed: its file is listed in `lesson.json` from that frame, and the Mac and the iPad
@@ -1109,6 +1128,7 @@ final class CompanionLessonModel: ObservableObject {
     private func cameraStarted(_ track: CameraTrack) {
         guard let recording, recording.camera === track else { return }
         logCameraStart(track, in: recording)
+        recording.cameraMissing = false
         setStatus(status)
     }
 
@@ -1153,6 +1173,8 @@ final class CompanionLessonModel: ObservableObject {
             }
         }
         recording.cameraFinishing.append(finishing)
+        // Closed for the Mac's sleep, it is opened again on waking: not missing unless that fails.
+        if !recording.sleeping { recording.cameraMissing = true }
         if recording === self.recording { setStatus(status) }
         return finishing
     }
@@ -1189,13 +1211,15 @@ final class CompanionLessonModel: ObservableObject {
             return
         }
         let idle = (now - since).seconds
-        guard idle >= options.cameraRetryInterval else { return }
+        // EP230: due at the check nearest the interval. The timer's checks are a hair more or less than a second apart,
+        // so asking for the whole interval left a retry to chance: 29.9999 s was too early, and it came a second late.
+        guard idle >= options.cameraRetryInterval - Self.checkInterval / 2 else { return }
         recording.cameraIdleSince = now
         recording.cameraRetries += 1
         guard recording.cameraSearches == 0 else {
             return lessonLog.notice("Camera retry \(recording.cameraRetries): skipped, macOS has not answered the last camera search")
         }
-        lessonLog.notice("Camera retry \(recording.cameraRetries): no camera for \(Int(idle)) s, looking again")
+        lessonLog.notice("Camera retry \(recording.cameraRetries): no camera for \(Int(idle.rounded())) s, looking again")
         startCamera(recording)
     }
 
@@ -1756,6 +1780,13 @@ struct CompanionLessonLabel: View {
 struct CompanionLessonSection: View {
     @ObservedObject var model: CompanionLessonModel
 
+    /// The camera's line while a lesson records. "No camera" comes and goes with the iPad's (EP230): both read
+    /// `cameraMissing`.
+    static func cameraLine(_ status: PresentLessonStatus) -> String {
+        if let name = status.cameraName { return "Camera: \(name)" }
+        return status.cameraMissing == true ? "No camera: recording the presentation and sound" : "Looking for the camera…"
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Lesson recording").font(.headline)
@@ -1775,7 +1806,7 @@ struct CompanionLessonSection: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 // EP213: the camera is optional, so no camera is said plainly, never as a warning.
-                Text(model.status.cameraName.map { "Camera: \($0)" } ?? "No camera: recording the presentation and sound")
+                Text(Self.cameraLine(model.status))
                     .font(.caption).foregroundStyle(.secondary)
                 // Its warning (not saving sound) is in the warning row at the top of the window (EP139).
                 Button("End lesson") { model.end() }
