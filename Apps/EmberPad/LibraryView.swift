@@ -253,6 +253,7 @@ struct LibraryView: View {
                 onSync: pairing.paired == nil ? nil : { sync.sync() },
                 onPair: { showPairing = true })
             SigningFooterLine(expiry: signingExpiryDate)
+            Text(InstalledBuild(info: Bundle.main.infoDictionary ?? [:]).line)
         }
         .font(Theme.meta)
         .foregroundStyle(Theme.text2)

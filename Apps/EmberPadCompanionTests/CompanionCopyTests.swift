@@ -1,4 +1,5 @@
 import AppKit
+import EmberSyncKit
 import XCTest
 @testable import EmberPadCompanion
 
@@ -26,6 +27,11 @@ final class CompanionCopyTests: XCTestCase {
             guard let text = value as? String else { continue }
             XCTAssertFalse(text.contains("EmberPad"), "\(key) says \"\(text)\"")
         }
+    }
+
+    /// EP231: without the key Settings would say "commit not recorded" for every build.
+    func testTheCompanionCarriesTheCommitSetting() {
+        XCTAssertNotNil(Bundle.main.object(forInfoDictionaryKey: InstalledBuild.commitKey) as? String)
     }
 
     /// The rest of the text the Companion shows or hands the system, read from the values the app itself uses.

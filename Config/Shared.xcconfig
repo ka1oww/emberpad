@@ -10,5 +10,8 @@ CODE_SIGN_STYLE = Automatic
 DEVELOPMENT_TEAM =
 MARKETING_VERSION = 0.1.0
 CURRENT_PROJECT_VERSION = 1
+// The commit being built, shown beside the version (EP231). Always passed in: a build phase could not read git from Xcode's
+// script sandbox. Empty shows as "commit not recorded". See README, Which build is installed.
+EMBERPAD_COMMIT =
 ENABLE_USER_SCRIPT_SANDBOXING = YES
 GENERATE_INFOPLIST_FILE = NO

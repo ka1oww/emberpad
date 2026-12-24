@@ -1,3 +1,4 @@
+import EmberSyncKit
 import SwiftUI
 import XCTest
 @testable import EmberPad
@@ -6,6 +7,11 @@ final class EmberStarTests: XCTestCase {
     func testHomeScreenNameIsEmberSlate() {
         XCTAssertEqual(Bundle(for: LibraryController.self).object(forInfoDictionaryKey: "CFBundleDisplayName") as? String,
                        "Ember Slate")
+    }
+
+    /// EP231: without the key the sidebar would say "commit not recorded" for every build.
+    func testTheAppCarriesTheCommitSetting() {
+        XCTAssertNotNil(Bundle(for: LibraryController.self).object(forInfoDictionaryKey: InstalledBuild.commitKey) as? String)
     }
 
     func testStarFillsHeightAndKeepsCanonicalProportions() {
