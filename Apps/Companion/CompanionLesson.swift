@@ -408,6 +408,8 @@ final class CompanionLessonModel: ObservableObject {
     /// A file that has not grown for this long, or a track not taken for `mediaLimit`, is not keeping the lesson.
     private var dataLimit: TimeInterval { options.settings.fragmentInterval * 2 + 2 }
     private static let mediaLimit: TimeInterval = 4
+    /// How often `check` runs while a lesson records.
+    private static let checkInterval: TimeInterval = 1
     /// The wait before trying a new file again, after `failures` failed in a row: 2, 4, 8, 16, then every 30 s.
     static func retryDelay(after failures: Int) -> TimeInterval { min(30, pow(2, Double(max(1, failures)))) }
 
@@ -830,7 +832,7 @@ final class CompanionLessonModel: ObservableObject {
         if options.ticksByTimer {
             recording.frameTimer = repeating(1 / Double(max(1, options.maxFrameRate))) { [weak self] in self?.frame() }
         }
-        recording.healthTimer = repeating(1) { [weak self] in self?.check() }
+        recording.healthTimer = repeating(Self.checkInterval) { [weak self] in self?.check() }
         setStatus(PresentLessonStatus(state: .recording, startedAt: dateStart, micName: candidate.name, micIsFallback: fallback,
                                       warning: recording.noAccess))
         // EP213: the camera is found and opened in the background, after the lesson is already recording.
@@ -1189,13 +1191,15 @@ final class CompanionLessonModel: ObservableObject {
             return
         }
         let idle = (now - since).seconds
-        guard idle >= options.cameraRetryInterval else { return }
+        // EP230: due at the check nearest the interval. The timer's checks are a hair more or less than a second apart,
+        // so asking for the whole interval left a retry to chance: 29.9999 s was too early, and it came a second late.
+        guard idle >= options.cameraRetryInterval - Self.checkInterval / 2 else { return }
         recording.cameraIdleSince = now
         recording.cameraRetries += 1
         guard recording.cameraSearches == 0 else {
             return lessonLog.notice("Camera retry \(recording.cameraRetries): skipped, macOS has not answered the last camera search")
         }
-        lessonLog.notice("Camera retry \(recording.cameraRetries): no camera for \(Int(idle)) s, looking again")
+        lessonLog.notice("Camera retry \(recording.cameraRetries): no camera for \(Int(idle.rounded())) s, looking again")
         startCamera(recording)
     }
 
