@@ -310,7 +310,7 @@ final class WholeStrokeEraseTests: XCTestCase {
         while pageView.erasePatchCount > 0, Date() < deadline { PencilStroke.turn(0.02) }
         XCTAssertEqual(pageView.erasePatchCount, 0, "the patches go once the page has redrawn its tiles")
         print("EP216 patches went \(Int((CACurrentMediaTime() - lifted) * 1000)) ms after the lift")
-        XCTAssertFalse(canvas.subviews.contains { $0 is PKCanvasView && !pageView.isLivePenLayer($0) }, "no patch is left in the page")
+        XCTAssertFalse(canvas.inkLayers.contains { !pageView.isLivePenLayer($0) }, "no patch is left in the page")
 
         // Saved as shown, and one undo step that brings the page back exactly.
         XCTAssertEqual(session.drawing(on: 0).dataRepresentation(), canvas.drawing.dataRepresentation(), "the page saves what is shown")
