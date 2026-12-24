@@ -94,7 +94,7 @@ enum ReadyToTeach {
 
     /// True when nothing needs fixing: every check is ready or only warns.
     static func isReady(_ checks: [Check]) -> Bool {
-        checks.allSatisfy { $0.level == .ready || $0.level == .warning }
+        checks.allSatisfy { $0.level == .ready || $0.level == .warning || $0.item == .camera }
     }
 
     static func macCheck(paired: Bool, light: PresentController.Light) -> Check {
@@ -183,7 +183,11 @@ enum ReadyToTeach {
         let without = "The lesson records the presentation and sound without it."
         if lesson.state == .recording {
             if let name = lesson.cameraName { return Check(item: .camera, level: .ready, detail: "Recording \(name).") }
-            return Check(item: .camera, level: .warning, detail: "Not recording a camera. \(without)")
+            switch lesson.cameraMissing {
+            case true?: return Check(item: .camera, level: .warning, detail: "No camera. \(without)")
+            case false?: return Check(item: .camera, level: .waiting, detail: "Looking for the camera…")
+            case nil: return Check(item: .camera, level: .warning, detail: "Not recording a camera. \(without)")
+            }
         }
         guard let camera = lesson.readiness?.camera else {
             return Check(item: .camera, level: .warning, detail: "Update Ember Companion on your Mac to record your iPhone camera.")

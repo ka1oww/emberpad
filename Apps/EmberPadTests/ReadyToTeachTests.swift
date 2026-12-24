@@ -151,6 +151,18 @@ final class ReadyToTeachTests: XCTestCase {
         XCTAssertEqual(unplugged[.microphone]?.level, .ready)
     }
 
+    func testWhileRecordingTheCameraRowFollowsTheMacsNoCameraFlag() {
+        let start = Date(timeIntervalSince1970: 100 - 60)
+        func row(_ missing: Bool?, name: String? = nil) -> ReadyToTeach.Check? {
+            checks(lesson: PresentLessonStatus(state: .recording, startedAt: start, micName: boya, readiness: readiness(),
+                                               cameraName: name, cameraMissing: missing))[.camera]
+        }
+        XCTAssertEqual(row(true), .init(item: .camera, level: .warning, detail: "No camera. The lesson records the presentation and sound without it."))
+        XCTAssertEqual(row(false), .init(item: .camera, level: .waiting, detail: "Looking for the camera…"))
+        XCTAssertEqual(row(nil), .init(item: .camera, level: .warning, detail: "Not recording a camera. The lesson records the presentation and sound without it."))
+        XCTAssertEqual(row(false, name: "Synthetic iPhone Camera"), .init(item: .camera, level: .ready, detail: "Recording Synthetic iPhone Camera."))
+    }
+
     func testTheCameraWaitsOnlyUntilTheMacCanRecord() {
         XCTAssertEqual(checks(paired: false, light: .off, macRecords: false, lesson: nil)[.camera]?.level, .waiting)
         XCTAssertEqual(checks(macRecords: false, lesson: nil)[.camera]?.level, .waiting)
