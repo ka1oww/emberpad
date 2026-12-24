@@ -74,7 +74,7 @@ jobs:
               -only-testing:EmberPadUITests/ClearAllInkUITests
               -only-testing:EmberPadUITests/ClearPageUITests
               -only-testing:EmberPadTests/PresentLessonTests
-              -only-testing:EmberPadTests/ScribbleRoundInkTests
+              -only-testing:EmberPadTests/RotatedPageInkTests
           - shard: 2
             selection: >-
               -only-testing:EmberPadTests/LibraryScreenshotTests
@@ -109,7 +109,8 @@ jobs:
               -skip-testing:EmberPadUITests/ClearAllInkUITests
               -skip-testing:EmberPadUITests/ClearPageUITests
               -skip-testing:EmberPadTests/PresentLessonTests
-              -skip-testing:EmberPadTests/ScribbleRoundInkTests
+              -skip-testing:EmberPadTests/RotatedPageInkTests
+              -skip-testing:EmberPadTests/ScribbleGraphsStayTests
               -skip-testing:EmberPadTests/LibraryScreenshotTests
               -skip-testing:EmberPadTests/EraserPreviewScreenshotTests
               -skip-testing:EmberPadTests/PageNavigationTests
@@ -160,6 +161,7 @@ jobs:
               -only-testing:EmberPadUITests/ImportPDFUITests
               -only-testing:EmberPadUITests/PencilPaletteUITests
               -only-testing:EmberPadUITests/InkSurvivesAKillUITests
+              -only-testing:EmberPadTests/ScribbleGraphsStayTests
           - shard: 5
             selection: >-
               -only-testing:EmberPadUITests/AddPageA4SquaredUITests
