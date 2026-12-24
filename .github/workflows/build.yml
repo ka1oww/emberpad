@@ -73,6 +73,8 @@ jobs:
               -only-testing:EmberPadTests/InkStaysDrawnTests
               -only-testing:EmberPadUITests/ClearAllInkUITests
               -only-testing:EmberPadUITests/ClearPageUITests
+              -only-testing:EmberPadTests/PresentLessonTests
+              -only-testing:EmberPadTests/ScribbleRoundInkTests
           - shard: 2
             selection: >-
               -only-testing:EmberPadTests/LibraryScreenshotTests
@@ -106,6 +108,8 @@ jobs:
               -skip-testing:EmberPadTests/InkStaysDrawnTests
               -skip-testing:EmberPadUITests/ClearAllInkUITests
               -skip-testing:EmberPadUITests/ClearPageUITests
+              -skip-testing:EmberPadTests/PresentLessonTests
+              -skip-testing:EmberPadTests/ScribbleRoundInkTests
               -skip-testing:EmberPadTests/LibraryScreenshotTests
               -skip-testing:EmberPadTests/EraserPreviewScreenshotTests
               -skip-testing:EmberPadTests/PageNavigationTests
