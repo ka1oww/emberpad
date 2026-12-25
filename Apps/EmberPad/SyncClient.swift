@@ -20,7 +20,8 @@ import EmberSyncKit
 ///
 /// EP165: on the same connection, once the ink backup is sent, every PDF imported on the iPad goes to the Mac's
 /// Ember Slate Imports folder (protocol version 6), and PDFs dropped into that folder on the Mac come down with the
-/// library and are imported into the "Imports" subject. Neither ever affects whether the library sync is complete.
+/// library and are imported into the "Imports" subject, or the one named after their subfolder
+/// (EP242). Neither ever affects whether the library sync is complete.
 @MainActor
 final class SyncClient: ObservableObject {
     enum Phase: Equatable {

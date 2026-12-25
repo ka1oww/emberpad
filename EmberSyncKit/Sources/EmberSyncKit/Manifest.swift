@@ -138,7 +138,7 @@ enum ImportSourcePlanner {
         }
     }
 
-    private static func disambiguated(_ filename: String, number: Int) -> String {
+    static func disambiguated(_ filename: String, number: Int) -> String {
         let name = filename as NSString
         let ext = name.pathExtension
         let stem = name.deletingPathExtension
@@ -205,8 +205,9 @@ public struct Publication: Equatable, Sendable {
 struct DocumentIdentity: Hashable {
     let source: SourcePath
     let role: DocumentRole
-    /// EP188: an iPad-only grid notebook, which no delivered copy can ever share an identity with.
-    var isGridNotebook = false
+    /// A notebook no delivery may touch (`DocumentRecord.isOutsideDeliveries`): no delivered copy can ever share an
+    /// identity with it.
+    var isOutsideDeliveries = false
 }
 
 public struct ManifestEntry: Equatable, Codable, Sendable {
@@ -280,7 +281,7 @@ public struct Manifest: Equatable, Codable, Sendable {
     public init(version: Int = 1, generatedAt: Date, files: [ManifestEntry], imports: [ImportOffer]? = nil) throws {
         guard Self.supportedVersions.contains(version), generatedAt.timeIntervalSince1970.isFinite,
               Set(files.map(\.source)).count == files.count,
-              Set((imports ?? []).map(\.name)).count == (imports ?? []).count else { throw LibraryError.invalidManifest }
+              Set((imports ?? []).map(\.place)).count == (imports ?? []).count else { throw LibraryError.invalidManifest }
         if version == 1 {
             guard files.allSatisfy({ $0.publication == nil }) else { throw LibraryError.invalidManifest }
         } else {
@@ -298,6 +299,24 @@ public struct Manifest: Equatable, Codable, Sendable {
         try Manifest(version: version, generatedAt: generatedAt, files: files, imports: imports)
     }
 
+    /// EP242: the manifest for an iPad from before import folders, which files every offer under Imports: each offer
+    /// without its folder, and with names made unique (` (2)`, ` (3)`, ...), because that iPad refuses a whole
+    /// manifest whose offers share a name. The same manifest when no offer has a folder.
+    func withoutImportFolders() throws -> Manifest {
+        guard let imports, imports.contains(where: { $0.folder != nil }) else { return self }
+        var taken = Set(imports.filter { $0.folder == nil }.map(\.name))
+        return try with(imports: imports.map { offer in
+            guard offer.folder != nil else { return offer }
+            var name = offer.name
+            var number = 2
+            while !taken.insert(name).inserted {
+                name = ImportSourcePlanner.disambiguated(offer.name, number: number)
+                number += 1
+            }
+            return try ImportOffer(name: name, sha256: offer.sha256, size: offer.size, modifiedAt: offer.modifiedAt)
+        })
+    }
+
     enum CodingKeys: String, CodingKey { case version, generatedAt, files, imports }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -308,25 +327,33 @@ public struct Manifest: Equatable, Codable, Sendable {
 }
 
 /// EP165: one PDF the Mac offers from its Ember Slate Imports folder. `name` is the file's own name there, a single
-/// path component; the iPad files it in its Imports folder under that name and fetches it by `sha256`.
+/// path component, and `folder` (EP242) the subfolder it sits in, nil at the top level. The iPad files it under that
+/// name in the library folder called `folder`, or in Imports without one, and fetches it by `sha256`.
 public struct ImportOffer: Equatable, Codable, Sendable {
     public let name: String
+    public let folder: String?
     public let sha256: ContentHash
     public let size: Int64
     public let modifiedAt: Date
+    /// Where the file sits in the Mac's folder; no two offers share one.
+    var place: String { (folder ?? "") + "/" + name }
 
-    public init(name: String, sha256: ContentHash, size: Int64, modifiedAt: Date) throws {
-        guard Self.isValidName(name), size > 0, modifiedAt.timeIntervalSince1970.isFinite else { throw LibraryError.invalidManifest }
+    /// `folder` is kept in one Unicode form, whichever of the two ways the Mac stored an accented letter.
+    public init(name: String, folder: String? = nil, sha256: ContentHash, size: Int64, modifiedAt: Date) throws {
+        guard Self.isValidName(name), folder.map(Self.isValidFolder) ?? true, size > 0,
+              modifiedAt.timeIntervalSince1970.isFinite else { throw LibraryError.invalidManifest }
         self.name = name
+        self.folder = folder?.precomposedStringWithCanonicalMapping
         self.sha256 = sha256
         self.size = size
         self.modifiedAt = modifiedAt
     }
 
-    enum CodingKeys: String, CodingKey { case name, sha256, size, modifiedAt }
+    enum CodingKeys: String, CodingKey { case name, folder, sha256, size, modifiedAt }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        try self.init(name: c.decode(String.self, forKey: .name), sha256: c.decode(ContentHash.self, forKey: .sha256),
+        try self.init(name: c.decode(String.self, forKey: .name), folder: c.decodeIfPresent(String.self, forKey: .folder),
+                      sha256: c.decode(ContentHash.self, forKey: .sha256),
                       size: c.decode(Int64.self, forKey: .size), modifiedAt: c.decode(Date.self, forKey: .modifiedAt))
     }
 
@@ -334,6 +361,10 @@ public struct ImportOffer: Equatable, Codable, Sendable {
     static func isValidName(_ name: String) -> Bool {
         Publication.isValidLabel(name) && !name.hasPrefix(".") && !name.contains("/") && !name.contains("\\")
     }
+
+    /// A folder name the iPad can use as a library folder: as safe as a file name, and not one of the build folders
+    /// it hides (`LibraryFolders.isHiddenSourceFolder`).
+    static func isValidFolder(_ name: String) -> Bool { isValidName(name) && !LibraryFolders.isHiddenSourceFolder(name) }
 }
 
 public enum ManifestCodec {
