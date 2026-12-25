@@ -6,11 +6,12 @@ import Foundation
 // original bytes to the Mac (protocol version 6, `InkBackupHeader.Kind.imported`), which keeps a copy in
 // `~/Documents/Ember Slate Imports` (`ImportsFolder`). PDFs the teacher drops into that folder on the Mac come the
 // other way: the Mac offers them in its manifest, the sync downloads those it has not seen, and the app imports each
-// into the "Imports" subject. Deletes are not sent either way.
+// into the "Imports" subject, or one from a subfolder (EP242) into the subject of that name. Deletes are not sent
+// either way.
 
 /// Where an imported PDF is filed and what it is called.
 public enum PDFImport {
-    /// The subject PDFs from the Mac's Imports folder land in, and PDFs imported while no subject is open.
+    /// The subject PDFs from the top level of the Mac's Imports folder land in, and PDFs imported while no subject is open.
     public static let importsSubject = "Imports"
 
     /// The PDF's file name as the notebook name: the last path component, cleaned of separators and control

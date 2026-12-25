@@ -741,8 +741,9 @@ final class LibraryController: ObservableObject {
     }
 
     /// PDFs from the Mac's Ember Slate Imports folder that a sync downloaded (EP165): each becomes a new notebook in
-    /// the "Imports" subject, named after its file on the Mac. A copy that is not a usable PDF is dropped and not
-    /// asked for again. The download's transport copies are removed once filed.
+    /// the "Imports" subject, or, when it sits in a subfolder there (EP242), in the subject named after that subfolder.
+    /// It is named after its file on the Mac. A copy that is not a usable PDF is dropped and not asked for again. The
+    /// download's transport copies are removed once filed.
     func fileMacImports(_ offers: [ImportOffer], from folder: LibrarySyncFolder) async {
         guard !offers.isEmpty else { return }
         while isImporting {
@@ -753,11 +754,8 @@ final class LibraryController: ObservableObject {
         for offer in offers {
             let url = folder.importURL(for: offer.sha256)
             guard let data = try? Data(contentsOf: url) else { continue }
-            if let pdf = PDFDocument(data: data), !pdf.isLocked, pdf.pageCount > 0,
-               let source = try? PDFImport.source(subject: PDFImport.importsSubject, folder: [], fileName: offer.name,
-                                                  existing: (try? await store.documents()) ?? []) {
-                guard let entry = try? ManifestEntry(source: source, sha256: .digest(data), size: Int64(data.count), modifiedAt: Date()),
-                      (try? await store.importPDF(data: data, entry: entry, pageCount: pdf.pageCount)) != nil else { continue }
+            if let pdf = PDFDocument(data: data), !pdf.isLocked, pdf.pageCount > 0 {
+                guard (try? await store.importFromMac(offer, data: data, pageCount: pdf.pageCount)) != nil else { continue }
             } else {
                 refused.append(PDFDocument(data: data)?.isLocked == true ? Self.protectedMessage(offer.name) : Self.notPDFMessage(offer.name))
             }

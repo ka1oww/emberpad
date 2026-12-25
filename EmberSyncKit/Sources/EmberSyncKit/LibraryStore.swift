@@ -62,7 +62,7 @@ public actor LibraryStore {
         var records = try documents()
         for index in records.indices {
             let record = records[index]
-            guard record.paperKey == nil, !record.isGridNotebook, !record.isLooseImport else { continue }
+            guard record.paperKey == nil, !record.isOutsideDeliveries, !record.isLooseImport else { continue }
             if documentIDs.contains(record.id) || sources.contains(record.source.source) {
                 records[index].isLooseImport = true
                 try write(records[index])
@@ -187,13 +187,28 @@ public actor LibraryStore {
         }
     }
 
+    /// Files one PDF from the Mac's Ember Slate Imports folder as a new notebook named after its file: in the library
+    /// folder called `offer.folder` (EP242), outside every delivery, or in Imports without one (EP165). A name
+    /// already used there gets a ` (2)` suffix, so nothing is replaced.
+    @discardableResult
+    public func importFromMac(_ offer: ImportOffer, data: Data, pageCount: Int, now: Date = Date()) throws -> DocumentRecord {
+        let source = try PDFImport.source(subject: offer.folder ?? PDFImport.importsSubject, folder: [], fileName: offer.name,
+                                          existing: try documents())
+        let entry = try ManifestEntry(source: source, sha256: .digest(data), size: Int64(data.count), modifiedAt: now)
+        guard offer.folder != nil else { return try importPDF(data: data, entry: entry, pageCount: pageCount, now: now) }
+        try validate(data, entry: entry, pageCount: pageCount)
+        let record = DocumentRecord(source: entry, pageCount: pageCount, importedAt: now, isMacFolderImport: true)
+        try create(record, pdf: data)
+        return try read(record.id)
+    }
+
     /// Applies `.addVersion`: files the new bytes beside an inked current copy, which keeps its ink and bytes and
     /// becomes the older version.
     @discardableResult
     public func addVersion(olderDocumentID: UUID, data: Data, entry: ManifestEntry, pageCount: Int, now: Date = Date()) throws -> DocumentRecord {
         try validate(data, entry: entry, pageCount: pageCount)
         var older = try read(olderDocumentID)
-        guard older.status == .current, older.identity == entry.identity, !older.isGridNotebook else { throw LibraryError.invalidDocument }
+        guard older.status == .current, older.identity == entry.identity, !older.isOutsideDeliveries else { throw LibraryError.invalidDocument }
         let record = DocumentRecord(source: entry, pageCount: pageCount, importedAt: now,
                                     title: Self.updatedTitle(entry, date: now), isUpdated: true)
         // If creation fails, the older folder remains readable; roll its badge back when possible.
@@ -210,7 +225,7 @@ public actor LibraryStore {
     public func replaceDocument(_ documentID: UUID, data: Data, entry: ManifestEntry, pageCount: Int, now: Date = Date()) throws -> DocumentRecord {
         try validate(data, entry: entry, pageCount: pageCount)
         let existing = try read(documentID)
-        guard existing.role == entry.role, existing.status != .olderVersion, !existing.isGridNotebook else { throw LibraryError.invalidDocument }
+        guard existing.role == entry.role, existing.status != .olderVersion, !existing.isOutsideDeliveries else { throw LibraryError.invalidDocument }
         guard !existing.hasInk else { throw LibraryError.inkProtected }
         guard documentPins[documentID, default: 0] == 0 else { throw LibraryError.documentInUse }
         guard try !documents().contains(where: { $0.id != documentID && $0.status == .current && $0.identity == entry.identity })
@@ -598,8 +613,8 @@ public actor LibraryStore {
 
     public func relink(documentID: UUID, entry: ManifestEntry) throws {
         var record = try read(documentID)
-        // A grid notebook lives only on the iPad (EP188): no delivered copy ever takes it over.
-        guard !record.isGridNotebook else { throw LibraryError.invalidDocument }
+        // No delivered copy ever takes over a grid notebook (EP188) or a PDF from a Mac import folder (EP242).
+        guard !record.isOutsideDeliveries else { throw LibraryError.invalidDocument }
         guard record.source.sha256 == entry.sha256 else { throw LibraryError.hashMismatch }
         guard record.role == entry.role else { throw LibraryError.invalidDocument }
         let hasCurrentCollision = try documents().contains {

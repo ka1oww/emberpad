@@ -76,6 +76,7 @@ jobs:
               -only-testing:EmberPadUITests/ClearPageUITests
               -only-testing:EmberPadTests/PresentLessonTests
               -only-testing:EmberPadTests/RotatedPageInkTests
+              -only-testing:EmberPadTests/ImportFoldersTests
           - shard: 2
             selection: >-
               -only-testing:EmberPadTests/LibraryScreenshotTests
@@ -111,6 +112,7 @@ jobs:
               -skip-testing:EmberPadUITests/ClearPageUITests
               -skip-testing:EmberPadTests/PresentLessonTests
               -skip-testing:EmberPadTests/RotatedPageInkTests
+              -skip-testing:EmberPadTests/ImportFoldersTests
               -skip-testing:EmberPadTests/ScribbleGraphsStayTests
               -skip-testing:EmberPadTests/LibraryScreenshotTests
               -skip-testing:EmberPadTests/EraserPreviewScreenshotTests

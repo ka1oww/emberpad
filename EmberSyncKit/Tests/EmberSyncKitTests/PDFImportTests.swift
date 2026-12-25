@@ -144,7 +144,7 @@ struct PDFImportTests {
         let provider = ImportsContentProvider(base: base, imports: folder)
 
         var current = SessionPair(serving: provider)
-        #expect(current.client.version == WireProtocol.importsVersion && current.client.supportsImports)
+        #expect(current.client.version == WireProtocol.importFoldersVersion && current.client.supportsImports)
         let (id, request) = try current.client.requestManifest(now: wireT0)
         guard case .manifest(id, let served)? = current.toClient(current.toServer(request)).events.first else {
             Issue.record("no manifest")
@@ -284,11 +284,13 @@ struct ImportHarness {
     }
 
     /// What `SyncClient` does: file the library, import what came from the Mac's folder, then send the ink backup and
-    /// the iPad's imports on the same connection.
-    func sync(mac: ImportsFolder, serverVersions: ClosedRange<UInt16> = WireProtocol.supportedVersions) async throws -> LibrarySyncDownload {
+    /// the iPad's imports on the same connection. `library` is the Mac's prepared library, `backup.manifest()` when nil.
+    func sync(mac: ImportsFolder, library: (manifest: Manifest, files: [Data])? = nil,
+              serverVersions: ClosedRange<UInt16> = WireProtocol.supportedVersions,
+              clientVersions: ClosedRange<UInt16> = WireProtocol.supportedVersions) async throws -> LibrarySyncDownload {
         let (client, server) = InMemoryWireTransport.pair(capacity: 65_536, maxReadBytes: 16_384)
-        let manifest = try backup.manifest()
-        let provider = ImportsContentProvider(base: backup.provider(manifest), imports: mac)
+        let base = try library.map { TestProvider.serving($0.files, manifest: $0.manifest) } ?? backup.provider(backup.manifest())
+        let provider = ImportsContentProvider(base: base, imports: mac)
         let receiver = ImportsRoutingReceiver(imports: mac, others: InkBackupStore(root: backup.macFolder))
         let serving = Task { await serveImportsLoopback(server, provider: provider, putReceiver: receiver, versions: serverVersions) }
         defer { serving.cancel() }
@@ -299,16 +301,14 @@ struct ImportHarness {
         let uploads = ImportUploadQueue(store: store, registryURL: registryURL,
                                         ledgerURL: backup.base.appendingPathComponent("Backup/imports-ledger.json"),
                                         serviceID: "synthetic-pairing")
-        let result = try await LibrarySyncDownloader(folder: folder).download(
+        let result = try await LibrarySyncDownloader(folder: folder, versions: clientVersions).download(
             over: client, local: { try await store.documents() }, now: fixtureDate,
             knownImports: { ImportRegistry.load(from: registryURL).knownHashes },
             whileConnected: { download in
                 _ = try? await LibraryDeliveryApplier.applyNewest(inbox: nil, sync: folder, to: store, now: fixtureDate, pageCount: { _ in 1 })
                 for offer in download.imports {
                     guard let data = try? Data(contentsOf: folder.importURL(for: offer.sha256)),
-                          let source = try? PDFImport.source(subject: PDFImport.importsSubject, folder: [], fileName: offer.name,
-                                                             existing: (try? await store.documents()) ?? []),
-                          (try? await store.importPDF(data: data, source: source, pageCount: 1)) != nil else { continue }
+                          (try? await store.importFromMac(offer, data: data, pageCount: 1)) != nil else { continue }
                     var registry = ImportRegistry.load(from: registryURL)
                     registry.recordReceived(hash: offer.sha256)
                     try? registry.save(to: registryURL)

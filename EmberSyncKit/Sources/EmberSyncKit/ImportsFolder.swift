@@ -13,8 +13,12 @@ import Foundation
 ///   offered, so it never comes back as a second notebook. A file still being written (changed in the last few
 ///   seconds) waits for the next request.
 ///
-/// Only the folder's top level is read; hidden files, symlinks and anything not named `*.pdf` are left alone. The
-/// index of what came from the iPad (`.ember-slate-imports.json`) and the private `.incoming` folder are hidden. The
+/// The folder's top level is read, and (EP242) one level of subfolders: a PDF in `<Name>/` is offered with that folder
+/// name and lands in the iPad's library folder of the same name instead of Imports. Deeper folders, hidden files and
+/// folders, symlinks, packages, folders whose name the iPad cannot use (`ImportOffer.isValidFolder`) and anything not
+/// named `*.pdf` are left alone. PDFs from the iPad always arrive at the top level.
+///
+/// The index of what came from the iPad (`.ember-slate-imports.json`) and the private `.incoming` folder are hidden. The
 /// folder is a plain local folder: it is never inside the Drive EMBER folder, which Ember only ever reads.
 public final class ImportsFolder: WirePutReceiver, @unchecked Sendable {
     /// One PDF the iPad sent.
@@ -40,8 +44,8 @@ public final class ImportsFolder: WirePutReceiver, @unchecked Sendable {
     private let settle: TimeInterval
     private let now: @Sendable () -> Date
     private let lock = NSLock()
-    /// SHA-256 of each top-level file, by name, kept while its size and modification date stay the same.
-    private var hashes: [String: (size: Int64, modified: Date, hash: ContentHash)] = [:]
+    /// SHA-256 of each listed file, by where it sits, kept while its size and modification date stay the same.
+    private var hashes: [Place: (size: Int64, modified: Date, hash: ContentHash)] = [:]
 
     public init(root: URL = ImportsFolder.defaultURL, settle: TimeInterval = 5, now: @escaping @Sendable () -> Date = { Date() }) {
         self.root = root
@@ -119,34 +123,56 @@ public final class ImportsFolder: WirePutReceiver, @unchecked Sendable {
 
     // MARK: Mac to iPad
 
-    /// The PDFs to offer the iPad: every settled top-level `*.pdf` here, except an unchanged copy that came from it.
+    /// The PDFs to offer the iPad: every settled `*.pdf` here and one folder down, except an unchanged copy that came
+    /// from it. In a subfolder that is judged by its bytes alone, as it can only have been moved there.
     public func offers() throws -> [ImportOffer] {
         try lock.withLock {
             guard (try? LibraryStore.requireDirectory(root)) != nil else { return [] }
-            let fromIPad = Set(try readIndex().map { "\($0.sha256.rawValue)/\($0.file)" })
+            let index = try readIndex()
+            let fromIPad = Set(index.map { "\($0.sha256.rawValue)/\($0.file)" })
+            let bytesFromIPad = Set(index.map(\.sha256))
             let cutoff = now().addingTimeInterval(-settle)
             var offers: [ImportOffer] = []
             for file in try listing() where file.modified <= cutoff {
-                guard let hash = hash(of: file), !fromIPad.contains("\(hash.rawValue)/\(file.name)"),
-                      let offer = try? ImportOffer(name: file.name, sha256: hash, size: file.size, modifiedAt: file.modified)
+                let place = file.place
+                guard let hash = hash(of: file),
+                      place.folder == nil ? !fromIPad.contains("\(hash.rawValue)/\(place.name)") : !bytesFromIPad.contains(hash),
+                      let offer = try? ImportOffer(name: place.name, folder: place.folder, sha256: hash, size: file.size,
+                                                   modifiedAt: file.modified)
                 else { continue }
                 offers.append(offer)
             }
-            return offers.sorted { $0.name < $1.name }
+            return offers.sorted { ($0.name, $0.folder ?? "") < ($1.name, $1.folder ?? "") }
         }
     }
 
-    /// The top-level PDF with this SHA-256, opened without following links, or nil when there is none.
+    /// The offered PDF with this SHA-256, opened without following links, or nil when there is none. A file moved
+    /// since it was offered is found where it sits now.
     public func file(for hash: ContentHash) throws -> (any WireFile)? {
-        let name: String? = lock.withLock {
-            if hashes.first(where: { $0.value.hash == hash }) == nil { _ = try? listing().map { self.hash(of: $0) } }
-            return hashes.first(where: { $0.value.hash == hash })?.key
+        lock.withLock {
+            if let file = openCached(hash) { return file }
+            _ = try? listing().map { self.hash(of: $0) }
+            return openCached(hash)
         }
-        guard let name else { return nil }
-        let url = root.appendingPathComponent(name)
-        let descriptor = url.withUnsafeFileSystemRepresentation { path in
-            path.map { open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) } ?? -1
+    }
+
+    private func openCached(_ hash: ContentHash) -> OutboxFile? {
+        for (place, cached) in hashes where cached.hash == hash {
+            if let file = open(place) { return file }
         }
+        return nil
+    }
+
+    private func open(_ place: Place) -> OutboxFile? {
+        var folder = root.withUnsafeFileSystemRepresentation { Darwin.open($0!, O_RDONLY | O_DIRECTORY | O_CLOEXEC) }
+        if folder >= 0, let name = place.folder {
+            let parent = folder
+            folder = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            close(parent)
+        }
+        guard folder >= 0 else { return nil }
+        defer { close(folder) }
+        let descriptor = openat(folder, place.name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { return nil }
         var info = stat()
         guard fstat(descriptor, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
@@ -158,33 +184,61 @@ public final class ImportsFolder: WirePutReceiver, @unchecked Sendable {
 
     // MARK: Reading the folder
 
-    private struct Listed {
+    /// Where a file sits: its name, and the subfolder it is in, or nil at the top level.
+    private struct Place: Hashable {
+        let folder: String?
         let name: String
+    }
+
+    private struct Listed {
+        let place: Place
         let size: Int64
         let modified: Date
     }
 
-    /// The top level's plain `*.pdf` files, hidden files, symlinks and folders left out.
+    /// The plain `*.pdf` files at the top level and one folder down. A subfolder that vanishes while it is read
+    /// counts as empty. Forgets the hash of every file no longer there.
     private func listing() throws -> [Listed] {
-        let keys: [URLResourceKey] = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
-        let urls = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles])
-        return urls.compactMap { url in
-            guard url.pathExtension.lowercased() == "pdf", let values = try? url.resourceValues(forKeys: Set(keys)),
-                  values.isSymbolicLink != true, values.isRegularFile == true,
-                  let size = values.fileSize, size > 0, let modified = values.contentModificationDate else { return nil }
-            return Listed(name: url.lastPathComponent, size: Int64(size), modified: modified)
+        let folderKeys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey, .isPackageKey]
+        let top = try contents(of: root)
+        var listed = top.compactMap { Self.pdf($0, in: nil) }
+        for url in top where ImportOffer.isValidFolder(url.lastPathComponent) {
+            guard let values = try? url.resourceValues(forKeys: folderKeys), values.isDirectory == true,
+                  values.isSymbolicLink != true, values.isPackage != true else { continue }
+            listed += ((try? contents(of: url)) ?? []).compactMap { Self.pdf($0, in: url.lastPathComponent) }
         }
+        let places = Set(listed.map(\.place))
+        hashes = hashes.filter { places.contains($0.key) }
+        return listed
+    }
+
+    private static let fileKeys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+
+    private func contents(of folder: URL) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: Array(Self.fileKeys), options: [.skipsHiddenFiles])
+    }
+
+    /// `url` as a plain `*.pdf` file with bytes, or nil for anything else.
+    private static func pdf(_ url: URL, in folder: String?) -> Listed? {
+        guard url.pathExtension.lowercased() == "pdf", let values = try? url.resourceValues(forKeys: fileKeys),
+              values.isSymbolicLink != true, values.isRegularFile == true,
+              let size = values.fileSize, size > 0, let modified = values.contentModificationDate else { return nil }
+        return Listed(place: Place(folder: folder, name: url.lastPathComponent), size: Int64(size), modified: modified)
     }
 
     /// The file's SHA-256, worked out again only when its size or modification date changed.
     private func hash(of file: Listed) -> ContentHash? {
-        if let cached = hashes[file.name], cached.size == file.size, cached.modified == file.modified { return cached.hash }
-        guard let hash = try? ContentHash.digest(fileAt: root.appendingPathComponent(file.name)) else { return nil }
-        hashes[file.name] = (file.size, file.modified, hash)
+        if let cached = hashes[file.place], cached.size == file.size, cached.modified == file.modified { return cached.hash }
+        guard let hash = try? ContentHash.digest(fileAt: url(of: file.place)) else { return nil }
+        hashes[file.place] = (file.size, file.modified, hash)
         return hash
     }
 
-    /// The SHA-256 of the plain file `name` as it is now, or nil when there is none.
+    private func url(of place: Place) -> URL {
+        (place.folder.map { root.appendingPathComponent($0, isDirectory: true) } ?? root).appendingPathComponent(place.name)
+    }
+
+    /// The SHA-256 of the plain top-level file `name` as it is now, or nil when there is none.
     private func currentHash(of name: String) -> ContentHash? {
         let url = root.appendingPathComponent(name)
         guard (try? LibraryStore.requireRegularFile(url)) != nil else { return nil }

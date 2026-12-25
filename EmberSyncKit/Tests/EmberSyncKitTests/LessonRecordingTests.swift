@@ -31,7 +31,7 @@ struct LessonRecordingTests {
         let legacy = try PropertyListDecoder().decode(LegacyUpdate.self, from: PresentCodec.encode(update))
         #expect(legacy.s == 4)
         #expect(WireProtocol.supportedVersions.contains(WireProtocol.lessonVersion))
-        #expect(WireProtocol.supportedVersions.upperBound == WireProtocol.importsVersion)
+        #expect(WireProtocol.supportedVersions.upperBound == WireProtocol.importFoldersVersion)
     }
 
     /// EP189: the Mac's readiness rides on the lesson status. A status without it (an older Companion) decodes as nil,

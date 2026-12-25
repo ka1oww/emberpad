@@ -27,6 +27,15 @@ public struct DocumentRecord: Identifiable, Equatable, Codable, Sendable {
     /// `doc.json` keeps the exact bytes it had.
     public let isGridNotebook: Bool
 
+    /// EP242: a PDF from a subfolder of the Mac's Ember Slate Imports folder, filed in the library folder of that name,
+    /// which may also be a subject the Mac delivers. No delivery ever touches it, even one with the same path or the
+    /// same bytes: that copy is filed beside it. Its ink is backed up as any worksheet's. Written as `macFolderImport`
+    /// only when true.
+    public let isMacFolderImport: Bool
+
+    /// Left out of every library delivery: never relinked, replaced, versioned or archived by one.
+    var isOutsideDeliveries: Bool { isGridNotebook || isMacFolderImport }
+
     /// Local provenance only. Legacy loose imports are recognized from their Inbox or Files receipts.
     public var isLooseImport: Bool = false
     public var canMoveToFolder: Bool { isLooseImport && paperKey == nil && !isGridNotebook && status == .current }
@@ -38,12 +47,14 @@ public struct DocumentRecord: Identifiable, Equatable, Codable, Sendable {
     public var paperKey: PaperKey? { source.paperKey }
     /// Listed only under **Archived**: archived on this iPad, or delivered with the manifest's archived mark.
     public var showsAsArchived: Bool { status == .archived || source.isArchived }
-    /// A grid notebook's identity never equals a delivered copy's, so no delivery can land on it.
-    var identity: DocumentIdentity { DocumentIdentity(source: source.source, role: role, isGridNotebook: isGridNotebook) }
+    /// Never equal to a delivered copy's when the notebook is outside deliveries, so none can land on it.
+    var identity: DocumentIdentity {
+        DocumentIdentity(source: source.source, role: role, isOutsideDeliveries: isOutsideDeliveries)
+    }
 
     public init(id: UUID = UUID(), source: ManifestEntry, pageCount: Int, importedAt: Date,
                 hasInk: Bool = false, status: DocumentStatus = .current, title: String? = nil, isUpdated: Bool = false,
-                pairedDocumentID: UUID? = nil, isGridNotebook: Bool = false) {
+                pairedDocumentID: UUID? = nil, isGridNotebook: Bool = false, isMacFolderImport: Bool = false) {
         self.id = id
         self.formatVersion = Self.currentFormatVersion
         self.source = source
@@ -56,12 +67,14 @@ public struct DocumentRecord: Identifiable, Equatable, Codable, Sendable {
         self.inkPages = []
         self.pairedDocumentID = pairedDocumentID
         self.isGridNotebook = isGridNotebook
+        self.isMacFolderImport = isMacFolderImport
     }
 
     enum CodingKeys: String, CodingKey {
         case formatVersion, id, source, title, pageCount, importedAt, hasInk, status, isUpdated, inkPages, pairedDocumentID
         case isLooseImport
         case isGridNotebook = "gridNotebook"
+        case isMacFolderImport = "macFolderImport"
     }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -82,9 +95,10 @@ public struct DocumentRecord: Identifiable, Equatable, Codable, Sendable {
         inkPages = try c.decode(Set<Int>.self, forKey: .inkPages)
         pairedDocumentID = try c.decodeIfPresent(UUID.self, forKey: .pairedDocumentID)
         isGridNotebook = try c.decodeIfPresent(Bool.self, forKey: .isGridNotebook) ?? false
+        isMacFolderImport = try c.decodeIfPresent(Bool.self, forKey: .isMacFolderImport) ?? false
         isLooseImport = try c.decodeIfPresent(Bool.self, forKey: .isLooseImport) ?? false
-        // A grid notebook is made on the iPad, so it never carries a publication record.
-        guard !isGridNotebook || source.publication == nil else { throw LibraryError.invalidDocument }
+        // Neither comes from a library delivery, so neither carries a publication record.
+        guard !(isGridNotebook || isMacFolderImport) || source.publication == nil else { throw LibraryError.invalidDocument }
     }
 
     public func encode(to encoder: any Encoder) throws {
@@ -101,6 +115,7 @@ public struct DocumentRecord: Identifiable, Equatable, Codable, Sendable {
         try c.encode(inkPages, forKey: .inkPages)
         try c.encodeIfPresent(pairedDocumentID, forKey: .pairedDocumentID)
         if isGridNotebook { try c.encode(true, forKey: .isGridNotebook) }
+        if isMacFolderImport { try c.encode(true, forKey: .isMacFolderImport) }
         if isLooseImport { try c.encode(true, forKey: .isLooseImport) }
     }
 }
@@ -126,12 +141,13 @@ public enum SyncAction: Equatable, Sendable {
 /// 3. Otherwise identical bytes of the same role relink when unambiguous (Student rename or class move).
 /// 4. Otherwise the entry imports new, and current documents left unmatched are archived, never deleted.
 /// No rule replaces an inked document, moves ink to other bytes, or changes a document's role.
-/// Grid notebooks (EP188) live only on the iPad and are left out of the plan altogether: no action ever names one.
+/// Grid notebooks (EP188) and PDFs from the Mac's import folders (EP242) are left out of the plan altogether: no action
+/// ever names one.
 public enum DiffPlanner {
     public static let previousRetention: TimeInterval = 30 * 86_400
 
     public static func plan(remote: Manifest, local all: [DocumentRecord], now: Date) throws -> [SyncAction] {
-        let local = all.filter { !$0.isGridNotebook }
+        let local = all.filter { !$0.isOutsideDeliveries }
         let candidates = local.filter { $0.status != .olderVersion }
         let current = candidates.filter { $0.status == .current }
         guard Set(local.map(\.id)).count == local.count,

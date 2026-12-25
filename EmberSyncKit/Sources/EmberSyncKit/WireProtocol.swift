@@ -1,6 +1,6 @@
 import Foundation
 
-/// The private EmberPad sync protocol, versions 1 to 6. Frames are `type (1 byte) | payload length (4 bytes,
+/// The private EmberPad sync protocol, versions 1 to 7. Frames are `type (1 byte) | payload length (4 bytes,
 /// big-endian) | payload`, and every integer is big-endian. The client (iPad) opens with HELLO, the server (Mac)
 /// answers HELLO, then the client asks for the manifest and fetches files by SHA-256 with credit-based flow control.
 /// Version 2 adds one upward message family, PUT: the client sends a file to the server (the EP-33 ink backup) with
@@ -14,12 +14,13 @@ import Foundation
 /// Version 6 adds no frame type either (EP165): a PUT may carry a PDF imported on the iPad (`InkBackupHeader.Kind`
 /// `imported`), which the Mac keeps in its Imports folder, and the MANIFEST may list the PDFs dropped into that
 /// folder on the Mac (`Manifest.imports`), which the iPad fetches by SHA-256 as it fetches library PDFs. A peer at
-/// version 5 or older is never sent either.
+/// version 5 or older is never sent either. Version 7 (EP242) lets an offer in that list name the subfolder it sits in
+/// (`ImportOffer.folder`); a version-6 iPad is sent the same offers without it (`Manifest.withoutImportFolders`).
 /// The protocol is transport-agnostic: sessions
 /// consume and produce bytes and never open a connection themselves.
 public enum WireProtocol {
     public static let magic: [UInt8] = Array("EMBR".utf8)
-    public static let supportedVersions: ClosedRange<UInt16> = 1...6
+    public static let supportedVersions: ClosedRange<UInt16> = 1...7
     /// The first version that carries PUT.
     public static let putVersion: UInt16 = 2
     /// The first version that carries GET_DIGEST.
@@ -30,6 +31,8 @@ public enum WireProtocol {
     public static let lessonVersion: UInt16 = 5
     /// The first version that carries imported PDFs: up as a PUT, and down as the manifest's imports list (EP165).
     public static let importsVersion: UInt16 = 6
+    /// The first version whose imports list may name each PDF's folder (EP242).
+    public static let importFoldersVersion: UInt16 = 7
     /// The largest PRESENT payload: one presentation update, which may carry a page's PDF.
     public static let maxPresentBytes: UInt32 = 16_777_216
     /// The largest PRESENT_REPLY payload.
