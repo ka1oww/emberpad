@@ -170,6 +170,69 @@ final class ScribbleGraphsStayTests: XCTestCase {
         }
     }
 
+    // MARK: - No long axis under the graph (EP243)
+
+    /// Sines and cosines over graph paper that is not one long hand-drawn axis: the axes printed on the page and only
+    /// the ticks and labels drawn, another curve already there, an x-axis that stops short of the curve, or an x-axis
+    /// drawn in two pieces. Before EP243 each of these erased the ink under it.
+    private static var graphsWithoutALongAxis: [F.Case] {
+        var cases: [F.Case] = []
+        var seed: UInt64 = 1
+        for wave in [F.Wave.sine, .cosine] {
+            for (widthCm, amplitudeCm) in [(CGFloat(3), CGFloat(0.8)), (6, 1.5), (10, 2), (14, 3)] {
+                for periods in [CGFloat(1.5), 2, 3] {
+                    seed += 1
+                    let x0: CGFloat = 60, y0: CGFloat = 420, width = widthCm * F.cm, amplitude = amplitudeCm * F.cm
+                    let drawn = F.corners(of: wave, x0: x0, y0: y0, width: width, amplitude: amplitude, periods: periods)
+                    let other = F.corners(of: wave == .sine ? .cosine : .sine, x0: x0, y0: y0, width: width, amplitude: amplitude, periods: periods)
+                    let labelled = F.axes(x0: x0, y0: y0, width: width, amplitude: amplitude, periods: periods, ticks: true)
+                    let yAxis = labelled[1], middle = CGPoint(x: x0 + width / 2, y: y0)
+                    let pages: [(String, [[CGPoint]])] = [
+                        ("printed axes, ticks and labels by hand", Array(labelled.dropFirst(2))),
+                        ("printed axes, another curve", [F.resample(F.dense(other), spacing: 2)]),
+                        ("an x-axis shorter than the curve", [F.line(CGPoint(x: x0, y: y0), CGPoint(x: x0 + 0.85 * width, y: y0)), yAxis]),
+                        ("an x-axis in two pieces", [F.line(CGPoint(x: x0 - 10, y: y0), middle), F.line(middle, CGPoint(x: x0 + width + 20, y: y0)), yAxis]),
+                    ]
+                    let stroke = F.pencil(drawn, speed: 600, tremor: 0.3, seed: seed)
+                    for (paper, page) in pages {
+                        cases.append(F.Case(name: "\(wave.rawValue) \(widthCm) cm by ±\(amplitudeCm) cm, \(periods) periods, \(paper)", page: page, stroke: stroke, erases: []))
+                    }
+                }
+            }
+        }
+        return cases
+    }
+
+    func testSinesAndCosinesStayWithoutALongAxisUnderThem() {
+        let erasing = Self.graphsWithoutALongAxis.compactMap { c -> String? in
+            let erased = ScribbleErase.erasedIndices(scribble: ScribbleErase.resampled(c.stroke), in: c.page)
+            return erased.isEmpty ? nil : "\(c.name): erased \(erased)"
+        }
+        // One of the 96: a 3 cm sine of three periods, small enough to run through its own labels. 91 erased before.
+        XCTAssertLessThanOrEqual(erasing.count, 1, erasing.joined(separator: "\n"))
+    }
+
+    func testALeaningScribbleOverPartOfALongLineErasesIt() {
+        // A zigzag over part of an axis, an underline or a graph crosses it once a pass, as a sine crosses its axis. But
+        // a scribble leans, so every other pass goes back over the last, and a graph never does. Before EP243 these
+        // were taken for drawings and erased nothing.
+        for length in [CGFloat(120), 200, 300] {
+            let y: CGFloat = 400
+            let line = F.line(CGPoint(x: 100, y: y), CGPoint(x: 100 + length, y: y))
+            let sine = F.resample(F.dense(F.corners(of: .sine, x0: 100, y0: y, width: length, amplitude: 25, periods: 1.5)), spacing: 2)
+            for fraction in [CGFloat(0.4), 0.6, 0.8] {
+                for peaks in [4, 6] {
+                    let margin = length * (1 - fraction) / 2
+                    let stroke = F.pencil(F.zigzag(from: 100 + margin, to: 100 + length - margin, top: y - 35, bottom: y + 35, peaks: peaks, lean: 45),
+                                          speed: 900, seed: UInt64(peaks))
+                    let name = "\(length) pt line, scribbled over \(fraction) of it, \(peaks) peaks"
+                    XCTAssertEqual(ScribbleErase.erasedIndices(scribble: ScribbleErase.resampled(stroke), in: [line]), [0], name)
+                    XCTAssertEqual(ScribbleErase.erasedIndices(scribble: ScribbleErase.resampled(stroke), in: [line, sine]), [0, 1], name + ", with its graph")
+                }
+            }
+        }
+    }
+
     // MARK: - Drawn live
 
     func testAGraphDrawnLiveOverItsAxesErasesNothingAtTheLift() {
