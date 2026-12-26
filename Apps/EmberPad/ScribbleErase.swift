@@ -181,7 +181,10 @@ enum ScribbleErase {
             guard let box = bounds(of: points), max(box.width, box.height) >= max(longest, longInk) else { return false }
             return ScribbleErase.passes(of: resampled(points)) == nil
         }
-        if erasedInk.contains(where: isLongInk),
+        // Only a stroke that runs onward as a graph does can be a drawing (EP243): a scribble that swings back over
+        // its own ground erases whatever it goes through, long ink or not. A wave with a wave's round peaks and
+        // spacing needs no long ink under it: its axes may be printed on the page, short, or drawn in pieces.
+        if runsOnward(scribble), isSpacedWave(passes) || erasedInk.contains(where: isLongInk),
            drawsAcrossLongInk(scribble, passes: passes, ink: erasedInk) {
             return Verdict(erased: [], drawing: true)
         }
@@ -205,6 +208,51 @@ enum ScribbleErase {
     /// the swing (at least `minimumThroughReach`) apart along it.
     static let meetsTwice: CGFloat = 0.1
     static let meetsTwiceGap: CGFloat = 0.1
+
+    /// A graph runs onward (EP243): of its travel along the page, at most this much, against the travel onward, goes
+    /// back. A sine never goes back, and a slanted one hardly does; a scribble drawn from the wrist leans, so every
+    /// other pass goes back over the last.
+    static let backwardTravel: CGFloat = 0.12
+    /// A sine or cosine spends about half its travel along the page in the top and bottom `peakBand` of its swing, as
+    /// its peaks are round; the straight passes of a zigzag spend 0.3 there. At least this much is a wave's.
+    static let roundPeaks: CGFloat = 0.42
+    static let peakBand: CGFloat = 0.15
+    /// Half a wave is at least this wide for its height; the passes of a tight zigzag are closer together.
+    static let halfWaveWidth: CGFloat = 0.22
+    /// And a graph has few of them: this many passes at most, four periods. Over long ink there is no limit.
+    static let mostWavePasses = 8
+
+    /// Whether `scribble` goes one way along the page, right or left, hardly swinging back.
+    static func runsOnward(_ scribble: [CGPoint]) -> Bool {
+        guard scribble.count >= 6 else { return false }
+        // Averaged over five points, so the hand's tremor is not read as going back.
+        let along = scribble.indices.dropFirst(2).dropLast(2).map { i in
+            scribble[(i - 2)...(i + 2)].reduce(0) { $0 + $1.x } / 5
+        }
+        var right: CGFloat = 0, left: CGFloat = 0
+        for (a, b) in zip(along, along.dropFirst()) {
+            if b > a { right += b - a } else { left += a - b }
+        }
+        return min(right, left) <= backwardTravel * max(right, left)
+    }
+
+    /// Whether `passes` are a sine's or cosine's: few, spaced out, and round at the peaks.
+    static func isSpacedWave(_ passes: [[CGPoint]]) -> Bool {
+        let widths = passes.map { abs($0[$0.count - 1].x - $0[0].x) }, heights = passes.map { abs($0[$0.count - 1].y - $0[0].y) }
+        guard passes.count <= mostWavePasses, median(widths) >= halfWaveWidth * median(heights) else { return false }
+        // The first and last passes may stop short.
+        let whole = passes.count > 2 ? passes.dropFirst().dropLast() : passes[...]
+        return median(whole.map { pass in
+            guard let box = bounds(of: pass) else { return 0 }
+            let top = box.minY + peakBand * box.height, bottom = box.maxY - peakBand * box.height
+            var near: CGFloat = 0
+            for (a, b) in zip(pass, pass.dropFirst()) {
+                let middle = (a.y + b.y) / 2
+                if middle < top || middle > bottom { near += abs(b.x - a.x) }
+            }
+            return near / max(abs(pass[pass.count - 1].x - pass[0].x), 0.5)
+        }) >= roundPeaks
+    }
 
     /// Whether `scribble`, whose `passes` go through `ink`, only crosses the ink as a drawing does rather than
     /// scribbling over it. A sine drawn across an x-axis crosses it once a pass, each time at the middle of its swing,
