@@ -124,6 +124,10 @@ public enum SyncAction: Equatable, Sendable {
     case unchanged(documentID: UUID)
     case importNew(ManifestEntry)
     case replace(documentID: UUID, entry: ManifestEntry, retainPreviousUntil: Date)
+    /// New bytes for a delivered copy with ink (EP245): it is replaced in place like any other, but only once the Mac
+    /// has confirmed a backup of that ink.
+    case replaceAfterBackup(documentID: UUID, entry: ManifestEntry, retainPreviousUntil: Date)
+    /// New bytes at the path of an inked worksheet that no delivery brought: they are filed beside it.
     case addVersion(olderDocumentID: UUID, entry: ManifestEntry)
     case archive(documentID: UUID)
     /// No download: the same bytes take a new path or updated publication metadata.
@@ -134,13 +138,14 @@ public enum SyncAction: Equatable, Sendable {
 ///
 /// A document's identity is its source path plus role, and its role never changes. Rules, in order:
 /// 1. Same path and role: same bytes are unchanged (or relinked when only publication metadata changed);
-///    new bytes add a version beside an inked copy and replace an uninked copy in place. A Teacher copy takes ink
-///    since EP177, so an inked Teacher copy keeps its ink on its own version too.
+///    new bytes replace the copy in place, and one with ink only after the Mac has confirmed a backup of it (EP245), a
+///    Teacher copy's too. An inked worksheet that no delivery brought is never replaced: the new bytes go beside it.
 /// 2. A Teacher copy at a new path follows its paper key to the one uninked Teacher document with that key, relinked
 ///    when the bytes match and replaced in place otherwise.
-/// 3. Otherwise identical bytes of the same role relink when unambiguous (Student rename or class move).
+/// 3. Otherwise identical bytes of the same role relink when unambiguous (Student rename or class move), a current
+///    copy before an archived one.
 /// 4. Otherwise the entry imports new, and current documents left unmatched are archived, never deleted.
-/// No rule replaces an inked document, moves ink to other bytes, or changes a document's role.
+/// No rule replaces an inked document without that backup, moves ink to other bytes, or changes a document's role.
 /// Grid notebooks (EP188) and PDFs from the Mac's import folders (EP242) are left out of the plan altogether: no action
 /// ever names one.
 public enum DiffPlanner {
@@ -181,7 +186,9 @@ public enum DiffPlanner {
 
         let unmatched = remote.files.filter { resolved[$0.source] == nil }
         for entry in unmatched {
-            let matching = candidates.filter { available($0, for: entry) && $0.source.sha256 == entry.sha256 }
+            let identical = candidates.filter { available($0, for: entry) && $0.source.sha256 == entry.sha256 }
+            let inUse = identical.filter { $0.status == .current }
+            let matching = inUse.isEmpty ? identical : inUse
             let remoteMatches = unmatched.filter { $0.sha256 == entry.sha256 && $0.role == entry.role }.count
             if matching.count == 1, remoteMatches == 1, let doc = matching.first {
                 used.insert(doc.id)
@@ -199,8 +206,9 @@ public enum DiffPlanner {
         if doc.source.sha256 == entry.sha256 {
             return doc.source.publication == entry.publication ? .unchanged(documentID: doc.id) : .relink(documentID: doc.id, entry: entry)
         }
-        return doc.hasInk ? .addVersion(olderDocumentID: doc.id, entry: entry)
-            : .replace(documentID: doc.id, entry: entry, retainPreviousUntil: retainPreviousUntil)
+        guard doc.hasInk else { return .replace(documentID: doc.id, entry: entry, retainPreviousUntil: retainPreviousUntil) }
+        return doc.paperKey == nil ? .addVersion(olderDocumentID: doc.id, entry: entry)
+            : .replaceAfterBackup(documentID: doc.id, entry: entry, retainPreviousUntil: retainPreviousUntil)
     }
 
     /// Links each document with a paper key to the single current document of the opposite role sharing that key.

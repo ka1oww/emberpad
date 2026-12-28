@@ -29,6 +29,9 @@ final class AppEnvironment {
                           backupLedger: support.appendingPathComponent("Backup/ledger.json"))
         let sync = self.sync
         let library = self.library
+        let presentation = self.presentation
+        // EP245: a worksheet is never updated under its ink while the class sees it or a lesson records.
+        library.holdsUpdates = { presentation.isPresenting || presentation.present.isRecordingLesson }
         changeMonitor = LibraryChangeMonitor(check: { await sync.checkForChanges() },
                                              isWorksheetOpen: { library.hasOpenWorksheet })
         let monitor = changeMonitor

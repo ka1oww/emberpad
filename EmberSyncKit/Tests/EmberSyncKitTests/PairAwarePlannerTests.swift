@@ -54,10 +54,18 @@ struct PairAwarePlannerTests {
 
     // MARK: Student copies keep today's rules
 
-    @Test func changedInkedStudentAddsVersionBesideAndKeepsInk() throws {
+    @Test func changedInkedStudentIsReplacedOnlyAfterItsBackup() throws {
         let local = published(try publishedEntry("paper-1", .student), hasInk: true)
         let changed = try publishedEntry("paper-1", .student, bytes: "changed")
-        #expect(try plan([changed], [local]) == [.addVersion(olderDocumentID: local.id, entry: changed)])
+        #expect(try plan([changed], [local]) == [.replaceAfterBackup(documentID: local.id, entry: changed,
+                                                                     retainPreviousUntil: fixtureDate.addingTimeInterval(30 * 86_400))])
+    }
+
+    @Test func aWorksheetInUseKeepsItsInkWhenItMovesThoughAnArchivedCopyHasTheSameBytes() throws {
+        let inUse = published(try publishedEntry("paper-1", .student), hasInk: true)
+        let archived = published(try publishedEntry("paper-1", .student), hasInk: true, status: .archived)
+        let moved = try publishedEntry("paper-1", .student, path: "elsewhere/student.pdf", bytes: "paper-1 student")
+        #expect(try plan([moved], [archived, inUse]) == [.relink(documentID: inUse.id, entry: moved)])
     }
 
     @Test func renamedAndChangedStudentImportsNewAndArchivesInkedCopy() throws {
@@ -110,11 +118,12 @@ struct PairAwarePlannerTests {
                 Set([SyncAction.archive(documentID: current.id), .archive(documentID: other.id)].map(String.init(describing:))))
     }
 
-    @Test func inkedTeacherCopyIsNeverReplacedOrRekeyed() throws {
-        // Unreachable through LibraryStore, which refuses Teacher ink; a hand-edited record still keeps its ink.
+    @Test func inkedTeacherCopyIsNeverReplacedWithoutItsBackupOrRekeyed() throws {
+        // At its own path only the Mac's confirmation lets it be replaced; at a new path it keeps its ink in Archived.
         let inked = published(try publishedEntry("paper-1", .teacher), hasInk: true)
         let changed = try publishedEntry("paper-1", .teacher, bytes: "changed")
-        #expect(try plan([changed], [inked]) == [.addVersion(olderDocumentID: inked.id, entry: changed)])
+        #expect(try plan([changed], [inked]) == [.replaceAfterBackup(documentID: inked.id, entry: changed,
+                                                                     retainPreviousUntil: fixtureDate.addingTimeInterval(30 * 86_400))])
         let moved = try publishedEntry("paper-1", .teacher, path: "paper-1/build-2/teacher.pdf", bytes: "changed")
         #expect(try plan([moved], [inked]) == [.importNew(moved), .archive(documentID: inked.id)])
     }
@@ -201,8 +210,13 @@ struct PairAwarePlannerTests {
                     #expect(!doc.hasInk && doc.role == entry.role && doc.status != .olderVersion)
                     touched.append(id)
                 case .addVersion(let id, let entry):
+                    // Only a worksheet no delivery brought gets a copy beside it.
                     let doc = try #require(byID[id])
-                    #expect(doc.hasInk && doc.identity == entry.identity && doc.status == .current)
+                    #expect(doc.paperKey == nil && doc.hasInk && doc.identity == entry.identity && doc.status == .current)
+                    touched.append(id)
+                case .replaceAfterBackup(let id, let entry, _):
+                    let doc = try #require(byID[id])
+                    #expect(doc.paperKey != nil && doc.hasInk && doc.identity == entry.identity && doc.status == .current)
                     touched.append(id)
                 case .relink(let id, let entry):
                     let doc = try #require(byID[id])

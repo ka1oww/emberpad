@@ -199,21 +199,26 @@ struct LibraryStoreV2Tests {
         #expect(try await store.document(student.id).pairedDocumentID == teacher.id)
     }
 
-    @Test func changedInkedStudentFilesBesideWithPublicationTitle() async throws {
+    @Test func changedInkedStudentIsRefusedUntilItsInkIsConfirmedThenReplacedInPlace() async throws {
         let root = temporaryRoot()
         defer { try? FileManager.default.removeItem(at: root) }
         let store = try LibraryStore(root: root)
         let student = try await importEntry(publishedEntry("paper-1", .student), into: store)
         let teacher = try await importEntry(publishedEntry("paper-1", .teacher), into: store)
         try await store.saveDrawing(Data("ink".utf8), documentID: student.id, page: 0, hasInk: true)
-        let updated = try await importEntry(publishedEntry("paper-1", .student, bytes: "changed"), into: store)
-        #expect(updated.id != student.id && updated.isUpdated)
-        #expect(updated.title == "Synthetic Paper 1 (Student) (updated 3 Nov)")
-        #expect(updated.pairedDocumentID == teacher.id)
-        #expect(try await store.document(student.id).status == .olderVersion)
-        #expect(try await store.document(student.id).pairedDocumentID == teacher.id)
-        #expect(try await store.document(teacher.id).pairedDocumentID == updated.id)
+        let changed = try publishedEntry("paper-1", .student, bytes: "changed")
+        await #expect(throws: LibraryError.inkProtected) { try await importEntry(changed, into: store) }
+        #expect(try await store.documents().count == 2)
         #expect(try await store.drawing(documentID: student.id, page: 0) == Data("ink".utf8))
+
+        let confirmed = ConfirmedInk(documentID: student.id, inkHash: try await store.inkSnapshot(documentID: student.id).hash)
+        let updated = try await store.replaceDocument(student.id, data: Data("changed".utf8), entry: changed, pageCount: 1,
+                                                      confirmed: confirmed, now: fixtureDate)
+        #expect(updated.id == student.id && !updated.isUpdated && !updated.hasInk && updated.status == .current)
+        #expect(updated.title == "Synthetic Paper 1 (Student)")
+        #expect(updated.pairedDocumentID == teacher.id)
+        #expect(try await store.document(teacher.id).pairedDocumentID == student.id)
+        #expect(try await store.documents().count == 2)
     }
 
     @Test func storeRefusesActionsThatWouldDropMoveOrRelabelInk() async throws {
@@ -269,6 +274,7 @@ struct LibraryStoreV2Tests {
                 _ = try await store.replaceDocument(id, data: bytes(for: entry), entry: entry, pageCount: 1, now: fixtureDate)
             case .addVersion(let id, let entry):
                 _ = try await store.addVersion(olderDocumentID: id, data: bytes(for: entry), entry: entry, pageCount: 1, now: fixtureDate)
+            case .replaceAfterBackup: throw LibraryError.inkProtected
             case .archive(let id): try await store.archive(documentID: id)
             case .relink(let id, let entry): try await store.relink(documentID: id, entry: entry)
             }

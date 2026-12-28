@@ -183,6 +183,14 @@ extension InboxScanner {
 
 // MARK: - iPad: applying a delivery
 
+/// An updated PDF that has arrived whole for a worksheet that could not be changed yet (EP245): the worksheet has ink the
+/// Mac must confirm first, or it is open. `LibraryDeliveryApplier.replace` files it.
+public struct WaitingReplacement: Equatable, Sendable {
+    public let documentID: UUID
+    public let entry: ManifestEntry
+    let file: URL
+}
+
 /// The outcome of one apply.
 public struct DeliveryReport: Equatable, Sendable {
     /// True when the delivery was already fully applied, so nothing was read or changed.
@@ -202,16 +210,22 @@ public struct DeliveryReport: Equatable, Sendable {
     public var refused: [SourcePath: String] = [:]
     /// Archives held back because the delivery was not complete.
     public var archivesDeferred = 0
+    /// Worksheets whose new bytes are here and wait for `ConfirmedInkQueue`: ones with ink, and open ones. Only an
+    /// in-place replace that the library refused as in use is also in `refused`; the others are here alone. Nothing
+    /// about them has changed.
+    public var waiting: [WaitingReplacement] = []
 
+    /// Every copy the plan needed arrived, matched its hash and was filed, or only waits for the Mac to confirm its ink.
+    var allArrived: Bool { missing.isEmpty && refused.isEmpty }
     /// Every copy the plan needed arrived, matched its hash and was filed.
-    public var isComplete: Bool { missing.isEmpty && refused.isEmpty }
+    public var isComplete: Bool { allArrived && waiting.isEmpty }
 }
 
 /// Applies a complete version-2 manifest through `DiffPlanner`. The plan is made from the whole manifest, then
 /// each action that needs bytes runs only when its PDF is present and matches the manifest's size and SHA-256.
 /// Archive actions run only when every such action succeeded, so a half-delivered or interrupted delivery adds or
-/// updates what arrived and never archives anything. Ink is protected by the store as for every import: an inked
-/// copy is never replaced, only given a new version beside it.
+/// updates what arrived and never archives anything. A worksheet with ink is not changed here (EP245): it is reported in
+/// `waiting`, the delivery stays unfinished, and `replace` files its new bytes once the Mac has confirmed that ink.
 ///
 /// Only documents that came from a library delivery (with a publication record) are ever archived; worksheets
 /// imported from Files or loose Inbox PDFs are outside the manifest's authority.
@@ -240,22 +254,13 @@ public enum LibraryDeliveryApplier {
         let actions = try DiffPlanner.plan(remote: delivery.manifest, local: try await store.documents(), now: now)
         var archives: [UUID] = []
 
-        func bytes(for entry: ManifestEntry) async -> (Data, Int)? {
-            let url = delivery.filesDirectory.appendingPathComponent(LibraryDelivery.fileName(for: entry.sha256))
-            guard (try? LibraryStore.requireRegularFile(url)) != nil,
-                  let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber,
-                  size.int64Value == entry.size,
-                  let data = try? await read(url), Int64(data.count) == entry.size, ContentHash.digest(data) == entry.sha256,
-                  let pages = pageCount(data), pages > 0 else { return nil }
-            return (data, pages)
-        }
-
         for action in actions {
             let entry: ManifestEntry
             switch action {
             case .unchanged: report.unchanged += 1; continue
             case .archive(let id): archives.append(id); continue
-            case .relink(_, let e), .importNew(let e), .replace(_, let e, _), .addVersion(_, let e): entry = e
+            case .relink(_, let e), .importNew(let e), .replace(_, let e, _), .replaceAfterBackup(_, let e, _),
+                 .addVersion(_, let e): entry = e
             }
             do {
                 if case .relink(let id, _) = action {
@@ -263,11 +268,19 @@ public enum LibraryDeliveryApplier {
                     report.relinked += 1
                     continue
                 }
-                guard let (data, pages) = await bytes(for: entry) else { report.missing.append(entry.source); continue }
+                let file = delivery.filesDirectory.appendingPathComponent(LibraryDelivery.fileName(for: entry.sha256))
+                guard let (data, pages) = await bytes(of: entry, at: file, read: read, pageCount: pageCount)
+                else { report.missing.append(entry.source); continue }
                 switch action {
                 case .replace(let id, _, _):
-                    try await store.replaceDocument(id, data: data, entry: entry, pageCount: pages, now: now)
+                    do { try await store.replaceDocument(id, data: data, entry: entry, pageCount: pages, now: now) }
+                    catch LibraryError.documentInUse {
+                        report.waiting.append(WaitingReplacement(documentID: id, entry: entry, file: file))
+                        throw LibraryError.documentInUse
+                    }
                     report.replaced += 1
+                case .replaceAfterBackup(let id, _, _):
+                    report.waiting.append(WaitingReplacement(documentID: id, entry: entry, file: file))
                 case .addVersion(let id, _):
                     try await store.addVersion(olderDocumentID: id, data: data, entry: entry, pageCount: pages, now: now)
                     report.versionsAdded += 1
@@ -280,7 +293,7 @@ public enum LibraryDeliveryApplier {
             }
         }
 
-        guard report.isComplete else {
+        guard report.allArrived else {
             report.archivesDeferred = archives.count
             return report
         }
@@ -289,9 +302,34 @@ public enum LibraryDeliveryApplier {
             try await store.archive(documentID: id)
             report.archived += 1
         }
+        // Not finished while a worksheet waits for its ink backup: the next check looks at this delivery again.
+        guard report.isComplete else { return report }
         try await store.recordAppliedDelivery(delivery.manifestDigest, generatedAt: delivery.manifest.generatedAt, at: now)
         removeStaleFiles(in: delivery)
         return report
+    }
+
+    /// Replaces one worksheet that waited, in place, now that `confirmed` proves its ink is on the Mac. The file is read
+    /// and checked again first. `isOpen` is for a caller that has stopped the open worksheet's ink. The next apply of
+    /// the same delivery finds it filed and finishes.
+    @discardableResult
+    public static func replace(_ waiting: WaitingReplacement, confirmed: ConfirmedInk, isOpen: Bool = false, in store: LibraryStore,
+                               now: Date = Date(), read: Reader = { try Data(contentsOf: $0) },
+                               pageCount: PageCounter) async throws -> DocumentRecord {
+        guard let (data, pages) = await bytes(of: waiting.entry, at: waiting.file, read: read, pageCount: pageCount)
+        else { throw LibraryError.hashMismatch }
+        return try await store.replaceDocument(waiting.documentID, data: data, entry: waiting.entry, pageCount: pages,
+                                               confirmed: confirmed, isOpen: isOpen, now: now)
+    }
+
+    /// The PDF at `url` and its page count, when it is whole: the entry's size, SHA-256 and a readable PDF.
+    private static func bytes(of entry: ManifestEntry, at url: URL, read: Reader, pageCount: PageCounter) async -> (Data, Int)? {
+        guard (try? LibraryStore.requireRegularFile(url)) != nil,
+              let size = (try? FileManager.default.attributesOfItem(atPath: url.path))?[.size] as? NSNumber,
+              size.int64Value == entry.size,
+              let data = try? await read(url), Int64(data.count) == entry.size, ContentHash.digest(data) == entry.sha256,
+              let pages = pageCount(data), pages > 0 else { return nil }
+        return (data, pages)
     }
 
     /// After a complete apply, removes Inbox transport copies the applied manifest no longer lists, so old versions

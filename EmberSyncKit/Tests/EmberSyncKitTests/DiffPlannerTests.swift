@@ -23,7 +23,7 @@ struct DiffPlannerTests {
                                                     retainPreviousUntil: fixtureDate.addingTimeInterval(30 * 86_400))])
     }
 
-    @Test func changedInkedVersionAddsBesideAndKeepsOriginalInk() throws {
+    @Test func changedInkedVersionThatNoDeliveryBroughtAddsBesideAndKeepsOriginalInk() throws {
         let local = fixtureLocal(try fixtureEntry(), hasInk: true)
         let new = try fixtureEntry(bytes: "changed")
         #expect(try plan([new], [local]) == [.addVersion(olderDocumentID: local.id, entry: new)])

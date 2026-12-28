@@ -7,8 +7,9 @@ import EmberSyncKit
 
 /// EP-24, iPad side: `SyncClient` against a minimal in-test server built on the EP-21 `WireServerSession` (the
 /// real Companion server is covered by `SyncServerTests`). The download is filed through `LibraryController.fileInbox`, the
-/// Inbox path, so EP-16's ink rules are checked here through sync: inked worksheets get a new version beside
-/// them, open worksheets wait, and nothing is archived from a cut-short sync. Every PDF and name is synthetic.
+/// Inbox path, so the ink rules are checked here through sync: an inked worksheet is replaced only once the Mac holds
+/// its ink (EP245), open worksheets wait, and nothing is archived from a cut-short sync. `OpenWorksheetUpdateTests` has
+/// the open editor. Every PDF and name is synthetic.
 @MainActor
 final class SyncClientTests: XCTestCase {
     private var base: URL!
@@ -81,31 +82,186 @@ final class SyncClientTests: XCTestCase {
         XCTAssertEqual(try client().lastSynced, last)
     }
 
-    func testAnInkedWorksheetGetsANewVersionAndKeepsItsInk() async throws {
-        mac.publish([("sheet-1", 1)], generatedAt: generatedAt)
-        let sync = try client()
+    // MARK: EP245, an updated worksheet with ink
+
+    /// Synced, then written on: the worksheet every test below updates.
+    private func syncInkedSheet(_ sync: SyncClient) async throws -> (DocumentRecord, Data) {
+        library.quietAfterInk = 0
+        mac.publish([("sheet-1", 1), ("sheet-2", 1)], generatedAt: generatedAt)
         await syncOnce(sync)
         let synced = try await current()
-        let inked = try XCTUnwrap(synced.first)
-        let ink = Data("synthetic-ink".utf8)
-        try await store.saveDrawing(ink, documentID: inked.id, page: 0, hasInk: true)
+        let sheet = try XCTUnwrap(synced.first { $0.title == "Synthetic sheet-1" })
+        let ink = drawing(20)
+        try await store.saveDrawing(ink, documentID: sheet.id, page: 0, hasInk: true)
+        return (try await store.document(sheet.id), ink)
+    }
 
-        mac.publish([("sheet-1", 3)], generatedAt: generatedAt.addingTimeInterval(60))
+    private func reviseSheet(after minutes: Double = 1) {
+        mac.publish([("sheet-1", 3), ("sheet-2", 1)], generatedAt: generatedAt.addingTimeInterval(minutes * 60))
+    }
+
+    private func assertUntouched(_ sheet: DocumentRecord, _ ink: Data, _ why: String, line: UInt = #line) async throws {
+        let now = try await store.document(sheet.id)
+        XCTAssertEqual(now.source.sha256, sheet.source.sha256, why, line: line)
+        XCTAssertEqual(now.status, .current, why, line: line)
+        let kept = try await store.drawing(documentID: sheet.id, page: 0)
+        XCTAssertEqual(kept, ink, why, line: line)
+        let all = try await store.documents()
+        XCTAssertEqual(all.count, 2, "no second copy: " + why, line: line)
+    }
+
+    private func assertReplaced(_ sheet: DocumentRecord, line: UInt = #line) async throws {
+        let now = try await store.document(sheet.id)
+        XCTAssertEqual(now.pageCount, 3, line: line)
+        XCTAssertFalse(now.hasInk, line: line)
+        let left = try await store.drawing(documentID: sheet.id, page: 0)
+        XCTAssertNil(left, line: line)
+        let all = try await store.documents()
+        XCTAssertEqual(all.count, 2, "one worksheet, not an Updated copy beside it", line: line)
+    }
+
+    func testNewBytesReplaceAnInkedWorksheetInPlaceOnceTheMacHasItsInk() async throws {
+        let sync = try client(backup: true)
+        let (sheet, ink) = try await syncInkedSheet(sync)
+        let firstSynced = sync.lastSynced
+        mac.backups = SyntheticBackupFolder()
+        reviseSheet()
         await syncOnce(sync)
 
-        let older = try await store.document(inked.id)
-        XCTAssertEqual(older.status, .olderVersion)
-        XCTAssertEqual(older.source.sha256, inked.source.sha256)
-        let keptInk = try await store.drawing(documentID: inked.id, page: 0)
-        XCTAssertEqual(keptInk, ink)
-        let afterSync = try await current()
-        // The new version is marked Updated (its title carries the date), beside the inked older one.
-        let updated = try XCTUnwrap(afterSync.first { $0.isUpdated && $0.source.source == inked.source.source })
-        XCTAssertNotEqual(updated.id, inked.id)
-        XCTAssertEqual(updated.pageCount, 3)
-        let newInk = try await store.drawing(documentID: updated.id, page: 0)
-        XCTAssertNil(newInk)
+        try await assertReplaced(sheet)
+        let received = try XCTUnwrap(mac.backups?.received)
+        XCTAssertEqual(received.map(\.header.kind), [.ink, .flattened])
+        XCTAssertEqual(received.map(\.header.documentID), [sheet.id, sheet.id])
+        XCTAssertEqual(try InkPackage.decode(received[0].bytes).pages.first?.drawing, ink, "the very ink that was cleared")
+        // One sync does it all: it counts as done.
         XCTAssertNil(sync.notice)
+        XCTAssertNil(sync.backupNotice)
+        XCTAssertNotEqual(sync.lastSynced, firstSynced)
+        XCTAssertTrue(library.waitingUpdates.isEmpty)
+        XCTAssertEqual(library.documents.first { $0.id == sheet.id }?.pageCount, 3, "the library shows it")
+
+        let filed = try await store.appliedDelivery()?.manifestGeneratedAt
+        XCTAssertEqual(filed, generatedAt.addingTimeInterval(60))
+    }
+
+    /// A Mac that refuses the backup, one too old to take it, and an iPad with no backup at all: nothing changes, the
+    /// other worksheets still file, and the next sync with a Mac that takes it finishes.
+    func testAnInkedWorksheetStaysUntilTheMacConfirmsItsInk() async throws {
+        let sync = try client(backup: true)
+        let (sheet, ink) = try await syncInkedSheet(sync)
+        mac.publish([("sheet-1", 3), ("sheet-2", 2)], generatedAt: generatedAt.addingTimeInterval(60))
+
+        await syncOnce(sync)
+        try await assertUntouched(sheet, ink, "the Mac refused the backup")
+        XCTAssertEqual(sync.notice, SyncClient.waitingNotice(1))
+        let other = try await current().first { $0.title == "Synthetic sheet-2" }
+        XCTAssertEqual(other?.pageCount, 2, "the other worksheets are filed")
+
+        mac.backups = SyntheticBackupFolder()
+        mac.versions = 1...1
+        await syncOnce(sync)
+        try await assertUntouched(sheet, ink, "an older Companion takes no backup")
+
+        await syncOnce(try client())
+        try await assertUntouched(sheet, ink, "no backup is kept")
+
+        mac.versions = WireProtocol.supportedVersions
+        await syncOnce(sync)
+        try await assertReplaced(sheet)
+        XCTAssertNil(sync.notice)
+    }
+
+    /// Ink from the last five minutes is still being written, also after a relaunch, so its worksheet waits. The quiet
+    /// check comes back to it by itself.
+    func testAWorksheetWrittenOnMomentsAgoWaits() async throws {
+        let sync = try client(backup: true)
+        let (sheet, ink) = try await syncInkedSheet(sync)
+        library.quietAfterInk = 300
+        mac.backups = SyntheticBackupFolder()
+        reviseSheet()
+        let checked = await sync.checkForChanges()
+        XCTAssertEqual(checked, .synced)
+        try await assertUntouched(sheet, ink, "written on moments ago")
+        XCTAssertEqual(mac.backups?.received.count, 2, "its ink is backed up all the same")
+        XCTAssertEqual(sync.notice, SyncClient.waitingNotice(1))
+
+        // Relaunched: the time comes from the saved ink.
+        let relaunched = LibraryController(store: try LibraryStore(root: base.appendingPathComponent("Library", isDirectory: true)),
+                                           inbox: base.appendingPathComponent("Inbox", isDirectory: true), syncFolder: folder)
+        await relaunched.fileInbox()
+        XCTAssertEqual(relaunched.waitingUpdates.map(\.documentID), [sheet.id])
+        let requests = await relaunched.inkClearRequests()
+        XCTAssertTrue(requests.isEmpty)
+
+        library.quietAfterInk = 0
+        let later = await sync.checkForChanges()
+        XCTAssertEqual(later, .synced)
+        try await assertReplaced(sheet)
+        XCTAssertNil(sync.notice)
+    }
+
+    func testNoWorksheetIsUpdatedWhilePresentingOrRecording() async throws {
+        let sync = try client(backup: true)
+        let (sheet, ink) = try await syncInkedSheet(sync)
+        mac.backups = SyntheticBackupFolder()
+        var inClass = true
+        library.holdsUpdates = { inClass }
+        reviseSheet()
+        await syncOnce(sync)
+        try await assertUntouched(sheet, ink, "the class is watching")
+
+        // The class starts after the ink went to the Mac and before the update.
+        inClass = false
+        let requests = await library.inkClearRequests()
+        XCTAssertEqual(requests.map(\.documentID), [sheet.id])
+        inClass = true
+        let left = await clear(requests)
+        XCTAssertEqual(left, [sheet.id])
+        try await assertUntouched(sheet, ink, "class started just then")
+
+        inClass = false
+        await syncOnce(sync)
+        try await assertReplaced(sheet)
+    }
+
+    /// Runs `requests` against a Mac that confirms everything; returns the worksheets left for the next sync.
+    private func clear(_ requests: [InkClearRequest]) async -> [UUID] {
+        let backup = InkBackupQueue(store: store, ledgerURL: base.appendingPathComponent("Backup/by-hand.json"),
+                                    serviceID: credential.serviceID, flatten: FlattenedExport.backupRenderer(store: store))
+        let queue = ConfirmedInkQueue(store: store, backup: backup, requests: requests)
+        while let upload = await queue.next() { await queue.confirmed(upload) }
+        return Array(await queue.waiting.keys)
+    }
+
+    /// An older version left beside its current worksheet goes to Archived with its ink, once the Mac has that ink.
+    func testAnOlderVersionIsArchivedOnceItsInkIsOnTheMac() async throws {
+        let sync = try client(backup: true)
+        let (sheet, ink) = try await syncInkedSheet(sync)
+        // As an earlier version of the app left it: the inked worksheet, and the current one beside it.
+        try await store.archive(documentID: sheet.id)
+        reviseSheet()
+        await syncOnce(sync)
+        await library.unarchiveDocument(sheet.id)
+        let beside = try await store.document(sheet.id)
+        XCTAssertEqual(beside.status, .olderVersion)
+        XCTAssertFalse(beside.showsAsArchived)
+
+        await syncOnce(sync)
+        let refused = try await store.document(sheet.id)
+        XCTAssertFalse(refused.showsAsArchived, "the Mac did not take its ink")
+
+        mac.backups = SyntheticBackupFolder()
+        await syncOnce(sync)
+        let archived = try await store.document(sheet.id)
+        XCTAssertTrue(archived.showsAsArchived)
+        let kept = try await store.drawing(documentID: sheet.id, page: 0)
+        XCTAssertEqual(kept, ink)
+        XCTAssertTrue(library.documents.contains { $0.id == sheet.id && $0.showsAsArchived }, "the library shows it there")
+        let sent = mac.backups?.received.count
+        await syncOnce(sync)
+        XCTAssertEqual(mac.backups?.received.count, sent, "a second sync finds nothing to do")
+        let current = try await current().filter { $0.title == "Synthetic sheet-1" }
+        XCTAssertEqual(current.count, 1)
     }
 
     func testAnOpenWorksheetIsNotReplacedWhileItIsOpen() async throws {
@@ -344,25 +500,30 @@ final class SyntheticMac: @unchecked Sendable {
     }
 
     /// Publishes papers by name with a page count; the same name and page count always gives the same bytes.
-    func publish(_ papers: [(name: String, pages: Int)], generatedAt: Date) {
+    /// `teachers` are the papers that have a paired Teacher copy too, one page longer.
+    func publish(_ papers: [(name: String, pages: Int)], teachers: Set<String> = [], generatedAt: Date) {
+        let copies = papers.map { (name: $0.name, file: $0.name, pages: $0.pages, role: DocumentRole.student) }
+            + papers.filter { teachers.contains($0.name) }.map {
+                (name: $0.name, file: $0.name + " answers", pages: $0.pages + 1, role: DocumentRole.teacher)
+            }
         let built = lock.withLock {
-            papers.map { paper in
-                let key = "\(paper.name)/\(paper.pages)"
-                if self.built[key] == nil { self.built[key] = Self.pdf(named: paper.name, pages: paper.pages) }
-                return (paper.name, self.built[key]!)
+            copies.map { paper in
+                let key = "\(paper.file)/\(paper.pages)"
+                if self.built[key] == nil { self.built[key] = Self.pdf(named: paper.file, pages: paper.pages) }
+                return (paper, self.built[key]!)
             }
         }
-        let entries = built.map { name, data in
-            try! ManifestEntry(source: SourcePath(classFolder: "Synthetic Class", relativePath: "Topic/\(name).pdf"),
+        let entries = built.map { paper, data in
+            try! ManifestEntry(source: SourcePath(classFolder: "Synthetic Class", relativePath: "Topic/\(paper.file).pdf"),
                                sha256: .digest(data), size: Int64(data.count), modifiedAt: generatedAt,
-                               publication: Publication(subject: "Synthetic Subject", paperKey: PaperKey(rawValue: "synthetic/\(name)"),
-                                                        role: .student, title: "Synthetic \(name)"))
+                               publication: Publication(subject: "Synthetic Subject", paperKey: PaperKey(rawValue: "synthetic/\(paper.name)"),
+                                                        role: paper.role, title: "Synthetic \(paper.file)"))
         }
         lock.withLock {
             manifest = try! Manifest(version: 2, generatedAt: generatedAt, files: entries)
-            for (name, data) in built {
+            for (paper, data) in built {
                 files[.digest(data)] = data
-                byName[name] = .digest(data)
+                byName[paper.file] = .digest(data)
             }
         }
     }

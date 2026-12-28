@@ -404,7 +404,7 @@ public struct LibrarySyncDownloader: Sendable {
             for action in actions {
                 let entry: ManifestEntry
                 switch action {
-                case .importNew(let e), .replace(_, let e, _), .addVersion(_, let e): entry = e
+                case .importNew(let e), .replace(_, let e, _), .replaceAfterBackup(_, let e, _), .addVersion(_, let e): entry = e
                 case .unchanged, .archive, .relink: continue
                 }
                 guard seen.insert(entry.sha256).inserted else { continue }

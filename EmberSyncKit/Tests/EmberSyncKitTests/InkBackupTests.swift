@@ -506,33 +506,55 @@ struct BackupHarness {
         return (s, t)
     }
 
-    func manifest(generatedAt: Date = fixtureDate, extra: Bool = false) throws -> Manifest {
-        var files = [try publishedEntry("Synthetic Subject/Unit 1/Paper 2", .student),
-                     try publishedEntry("Synthetic Subject/Unit 1/Paper 2", .teacher)]
+    static let paper = "Synthetic Subject/Unit 1/Paper 2"
+
+    /// `revised` names the copies of the first paper that have new bytes at the same path.
+    func manifest(generatedAt: Date = fixtureDate, extra: Bool = false, revised: Set<DocumentRole> = []) throws -> Manifest {
+        var files = try [DocumentRole.student, .teacher].map { role in
+            try publishedEntry(Self.paper, role, bytes: revised.contains(role) ? "\(Self.paper) \(role.rawValue) revised" : nil)
+        }
         if extra { files.append(try publishedEntry("Synthetic Subject/Unit 1/Paper 3", .student)) }
         return try Manifest(version: 2, generatedAt: generatedAt, files: files)
     }
 
     func provider(_ manifest: Manifest) -> TestProvider {
         TestProvider(manifestValue: manifest, files: Dictionary(manifest.files.map { entry in
-            let key = entry.paperKey!.rawValue
-            return (entry.sha256, Data("\(key) \(entry.role.rawValue)".utf8))
+            let bytes = Data("\(entry.paperKey!.rawValue) \(entry.role.rawValue)".utf8)
+            return (entry.sha256, entry.sha256 == .digest(bytes) ? bytes : bytes + Data(" revised".utf8))
         }, uniquingKeysWith: { a, _ in a }))
     }
 
-    /// What `SyncClient` does on the same connection: file the download, then hand over the backup queue.
-    func whileConnected() -> LibrarySyncDownloader.WhileConnected {
+    @discardableResult
+    func file() async -> DeliveryReport? {
+        try? await LibraryDeliveryApplier.applyNewest(inbox: nil, sync: folder, to: store, now: fixtureDate, pageCount: { _ in 1 }).report
+    }
+
+    /// What `SyncClient` does on the same connection: file the download, then hand over the worksheets that wait for
+    /// their ink to be confirmed (EP245) and the backup queue. `beforeClearing` runs once a worksheet's ink is confirmed.
+    func whileConnected(beforeClearing: @escaping @Sendable (UUID) async throws -> Void = { _ in }) -> LibrarySyncDownloader.WhileConnected {
+        let harness = self
         let store = self.store
-        let folder = self.folder
         let queue = self.queue()
         return { _ in
-            _ = try? await LibraryDeliveryApplier.applyNewest(inbox: nil, sync: folder, to: store, now: fixtureDate, pageCount: { _ in 1 })
-            return queue
+            var requests = (await harness.file()?.waiting ?? []).map { waiting in
+                InkClearRequest(documentID: waiting.documentID) { confirmed in
+                    try await beforeClearing(waiting.documentID)
+                    try await LibraryDeliveryApplier.replace(waiting, confirmed: confirmed, in: store, now: fixtureDate, pageCount: { _ in 1 })
+                }
+            }
+            requests += ((try? await store.olderVersionsToArchive()) ?? []).map { id in
+                InkClearRequest(documentID: id) { confirmed in
+                    try await beforeClearing(id)
+                    try await store.archiveOlderVersion(confirmed)
+                }
+            }
+            return ChainedBackupSource([ConfirmedInkQueue(store: store, backup: queue, requests: requests), queue])
         }
     }
 
     func sync(_ manifest: Manifest, receiver: (any WirePutReceiver)?, serverVersions: ClosedRange<UInt16> = WireProtocol.supportedVersions,
-              clientVersions: ClosedRange<UInt16> = WireProtocol.supportedVersions, cutClientBytesAfter: Int? = nil) async throws -> LibrarySyncDownload {
+              clientVersions: ClosedRange<UInt16> = WireProtocol.supportedVersions, cutClientBytesAfter: Int? = nil,
+              beforeClearing: @escaping @Sendable (UUID) async throws -> Void = { _ in }) async throws -> LibrarySyncDownload {
         let (client, serverSide) = InMemoryWireTransport.pair(capacity: 65_536, maxReadBytes: 16_384)
         let server: any WireTransport = cutClientBytesAfter.map { CuttingTransport(serverSide, after: $0) } ?? serverSide
         let provider = self.provider(manifest)
@@ -540,8 +562,10 @@ struct BackupHarness {
         defer { serving.cancel() }
         let store = self.store
         let result = try await LibrarySyncDownloader(folder: folder, versions: clientVersions)
-            .download(over: client, local: { try await store.documents() }, now: fixtureDate, whileConnected: whileConnected())
+            .download(over: client, local: { try await store.documents() }, now: fixtureDate,
+                      whileConnected: whileConnected(beforeClearing: beforeClearing))
         _ = await serving.value
+        await file()
         return result
     }
 

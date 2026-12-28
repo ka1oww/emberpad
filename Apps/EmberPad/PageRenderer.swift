@@ -366,6 +366,8 @@ struct EditorScreen: View {
     @State private var addPageChoice = AddPageChoice.load()
     /// True while a page edit saves and the worksheet reopens on its new pages.
     @State private var editingPages = false
+    /// EP245: how the library knows this editor, by the worksheet it can update in it.
+    @State private var updateTokens: [UUID: UUID] = [:]
     /// What is typed into Go to Page (EP62).
     @State private var goToPageText = ""
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -582,6 +584,7 @@ struct EditorScreen: View {
                 presentation.student.opened(opened.record)
                 LastWorksheet().opened(opened.record)
                 install(opened, startPage: nil)
+                takeUpdates(of: .student, documentID)
                 // EP177: the paired Teacher copy opens too, under the worksheet, so the Teacher button turns the page
                 // over to it at once. It stays in the main scene, like every Teacher copy.
                 guard let teacherCopy = await library.teacherCopy(for: opened.record), !Task.isCancelled else {
@@ -593,14 +596,9 @@ struct EditorScreen: View {
                 guard !Task.isCancelled else { return }
                 guard let teacher else { return lessonWorksheetOpened(opened.record, teacherID: nil) }
                 installTeacher(teacher)
+                takeUpdates(of: .teacher, teacher.record.id)
                 lessonWorksheetOpened(opened.record, teacherID: teacher.record.id)
-                // EP158: which Teacher page answers each worksheet page, by their words, read off the main thread
-                // once per pair of files and kept.
-                let match = await TeacherCopyPageMatches.shared.match(
-                    student: opened.originalURL, studentHash: opened.record.source.sha256.rawValue,
-                    teacher: teacherCopy.url, teacherHash: teacherCopy.record.source.sha256.rawValue)
-                guard !Task.isCancelled else { return }
-                flip.matchFound(match)
+                await matchCopies()
             } catch { errorMessage = error.localizedDescription }
         }
         .onDisappear {
@@ -620,6 +618,8 @@ struct EditorScreen: View {
             flip.detach()
             renderer?.onTeach = nil
             renderer?.pageUndo = nil
+            for (id, token) in updateTokens { library.editorClosed(id, token: token) }
+            updateTokens = [:]
             let teacherID = teacherCopyID
             Task {
                 do {
@@ -805,6 +805,61 @@ extension EditorScreen {
         made.setReadOnly(chrome.readOnly)
         flip.installTeacher(teacher, renderer: made, match: nil)
         flip.setTeacherHidden(teacherCopyHidden)
+    }
+
+    /// EP158: which Teacher page answers each worksheet page, by their words, read off the main thread once per pair of
+    /// files and kept.
+    private func matchCopies() async {
+        guard let student = flip.studentSession, let teacher = flip.teacherSession else { return }
+        let match = await TeacherCopyPageMatches.shared.match(
+            student: student.originalURL, studentHash: student.record.source.sha256.rawValue,
+            teacher: teacher.originalURL, teacherHash: teacher.record.source.sha256.rawValue)
+        // An update may have put another file in since (EP245), and it has its own match.
+        guard !Task.isCancelled, flip.studentSession?.record.source.sha256 == student.record.source.sha256,
+              flip.teacherSession?.record.source.sha256 == teacher.record.source.sha256 else { return }
+        flip.matchFound(match)
+    }
+
+    /// EP245: from now on the library may update this copy while it is open here (`LibraryController.replace`).
+    private func takeUpdates(of copy: ClassCopy, _ id: UUID) {
+        let editor = OpenWorksheetEditor(
+            isReady: { !editingPages && !leavingForTab && flip.renderers.allSatisfy(\.isInkSettled) },
+            stopInk: {
+                editingPages = true
+                for copy in flip.renderers { await copy.landInkBeforeLeaving(timeout: NotebookLeave.inkWait) }
+            },
+            resumeInk: {
+                editingPages = false
+                for copy in flip.renderers { copy.setPageInput(true) }
+            },
+            show: { next in showUpdate(next, of: copy) })
+        updateTokens[id] = editor.token
+        library.editorOpened(id, editor)
+    }
+
+    /// EP245: the updated worksheet takes the place of the old one on the canvas, on the same page if it still has it.
+    /// `next` is nil when it could not be opened: the old pages then stay, taking no ink.
+    private func showUpdate(_ next: DocumentSession?, of copy: ClassCopy) {
+        defer { editingPages = false }
+        guard let next else { return }
+        // The update is shown on the worksheet itself, whichever copy the canvas was turned to.
+        slideOver.close()
+        if flip.shown == .teacher { flip.flip() }
+        let hadInk = (copy == .student ? flip.studentSession : flip.teacherSession)?.hasAnyInk == true
+        (copy == .student ? flip.studentRenderer : flip.teacherRenderer)?.retire()
+        switch copy {
+        case .student:
+            let page = min(chrome.currentPage, next.pdf.pageCount - 1)
+            presentation.student.opened(next.record)
+            install(next, startPage: max(page, 0))
+            flip.teacherRenderer?.setPageInput(true)
+        case .teacher:
+            installTeacher(next)
+            flip.studentRenderer?.setPageInput(true)
+        }
+        tools.showToast(symbol: "arrow.triangle.2.circlepath", 
+                        text: hadInk ? "Worksheet updated. Its ink is saved on your Mac." : "Worksheet updated.")
+        Task { await matchCopies() }
     }
 
     /// EP177: the Teacher button. The canvas turns to the other copy, landing on the same question.

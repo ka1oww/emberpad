@@ -96,7 +96,7 @@ public final class InkBackupStore: WirePutReceiver, @unchecked Sendable {
         let folder = root.appendingPathComponent(Self.folderName(header.subject), isDirectory: true)
             .appendingPathComponent(Self.folderName(header.paper), isDirectory: true)
         return try lock.withLock {
-            if try newest(in: folder, header)?.sha256 == hash { return nil }
+            if try holdsNewest(in: folder, header, hash) { return nil }
             let incoming = try Self.directory(root.appendingPathComponent(Self.incomingName, isDirectory: true), creating: true)
             return try IncomingCopy(store: self, header: header, folder: folder, size: size, hash: hash,
                                     url: incoming.appendingPathComponent(UUID().uuidString + ".part"))
@@ -113,7 +113,7 @@ public final class InkBackupStore: WirePutReceiver, @unchecked Sendable {
     /// Moves a verified, flushed copy into its paper folder. Returns false when an identical copy arrived first.
     fileprivate func commit(_ copy: IncomingCopy) throws -> Bool {
         try lock.withLock {
-            if try newest(in: copy.folder, copy.header)?.sha256 == copy.hash { return false }
+            if try holdsNewest(in: copy.folder, copy.header, copy.hash) { return false }
             let folder = try Self.directory(copy.folder, creating: true)
             var entries = try readIndex(folder)
             let received = now()
@@ -140,8 +140,13 @@ public final class InkBackupStore: WirePutReceiver, @unchecked Sendable {
         }
     }
 
-    private func newest(in folder: URL, _ header: InkBackupHeader) throws -> IndexEntry? {
-        try readIndex(folder).last { $0.documentID == header.documentID && $0.kind == header.kind }
+    /// Whether the newest copy of this document and kind is `hash`, read from its file rather than the index alone: the
+    /// iPad clears ink on this answer (EP245), so a copy that was deleted or damaged here is asked for again.
+    private func holdsNewest(in folder: URL, _ header: InkBackupHeader, _ hash: ContentHash) throws -> Bool {
+        guard let entry = try readIndex(folder).last(where: { $0.documentID == header.documentID && $0.kind == header.kind }),
+              entry.sha256 == hash else { return false }
+        let url = folder.appendingPathComponent(entry.file)
+        return (try? LibraryStore.requireRegularFile(url)) != nil && (try? ContentHash.digest(fileAt: url)) == hash
     }
 
     /// The paper folder's index, empty when the folder or its index does not exist yet. A damaged index reads as

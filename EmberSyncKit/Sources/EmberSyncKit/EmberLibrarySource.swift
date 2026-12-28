@@ -62,7 +62,8 @@ public struct EmberLibrarySource: Sendable {
     }
 
     /// Walks the root and returns a version-2 manifest plus the miss list. `previous` is the manifest last
-    /// delivered: any of its copies that is not found again, or not read this time, is carried forward unchanged.
+    /// delivered: any of its copies that is not found again, or not read this time, is carried forward unchanged, unless
+    /// its file moved and is delivered from its new path (`MovedWorksheets`).
     /// Throws when the root is not a real directory or cannot be listed.
     public func read(previous: Manifest? = nil, generatedAt: Date = Date()) throws -> LibrarySnapshot {
         guard FileAccess.isDirectory(root) else { throw CocoaError(.fileReadNoSuchFile) }
@@ -84,7 +85,10 @@ public struct EmberLibrarySource: Sendable {
 
         var files = documents.map(\.entry)
         var retained: [LibraryRetained] = []
+        var moved: [ManifestEntry] = []
         if let previous {
+            let moves = MovedWorksheets(delivered: files, previous: previous.files, misses: misses,
+                                        unreadFolders: walker.unreadSourcePrefixes)
             let unreadKeys = Set(misses.filter { $0.reason == .unreadable }.compactMap(\.paperKey))
             let heldKeys = Set(misses.filter { $0.reason != .unreadable }.compactMap(\.paperKey))
             var copies = Set(files.compactMap(Gate.copyKey))
@@ -102,6 +106,11 @@ public struct EmberLibrarySource: Sendable {
                 let underUnreadFolder = walker.unreadSourcePrefixes.contains { entry.source.key.hasPrefix($0 + "/") }
                 let reason: LibraryRetained.Reason = unreadKeys.contains(key) || underUnreadFolder ? .sourceUnreadable
                     : heldKeys.contains(key) ? .heldBack : .sourceVanished
+                // EP245: only a file that has gone can have moved. One that is there but was not read is always kept.
+                if reason == .sourceVanished, moves.hasMoved(entry) {
+                    moved.append(entry)
+                    continue
+                }
                 retained.append(LibraryRetained(entry: entry, reason: reason))
                 copies.insert(copy)
                 occupied.insert(entry.source)
@@ -124,8 +133,76 @@ public struct EmberLibrarySource: Sendable {
         let manifest = try Manifest(version: 2, generatedAt: generatedAt, files: files)
         return LibrarySnapshot(manifest: manifest, documents: documents,
                                misses: misses.sorted { ($0.path, $0.reason.rawValue) < ($1.path, $1.reason.rawValue) },
-                               retained: retained, skippedLeftoverPDFs: walker.skippedLeftoverPDFs,
+                               retained: retained, moved: moved, skippedLeftoverPDFs: walker.skippedLeftoverPDFs,
                                skippedOtherFiles: walker.skippedOtherFiles)
+    }
+}
+
+/// EP245: whether a file that has gone from its path is delivered from another path in the same read, so the library
+/// never lists one worksheet twice. It compares only with entries this read delivered, never with a carried one, and
+/// every unclear case answers no, which keeps the old entry.
+struct MovedWorksheets {
+    private struct Bytes: Hashable {
+        let sha256: ContentHash
+        let role: DocumentRole
+    }
+    private struct Name: Hashable {
+        let subject: String
+        let filename: String
+        let role: DocumentRole
+    }
+
+    private let deliveredBytes: Set<Bytes>
+    private let deliveredNames: [Name: [ManifestEntry]]
+    private let undelivered: [Name: Int]
+    private let listedBefore: Set<DocumentIdentity>
+    private let missedFilenames: Set<String>
+    private let unreadFolders: Set<String>
+
+    init(delivered: [ManifestEntry], previous: [ManifestEntry], misses: [LibraryMiss], unreadFolders: some Sequence<String>) {
+        let deliveredIdentities = Set(delivered.map(\.identity))
+        deliveredBytes = Set(delivered.map { Bytes(sha256: $0.sha256, role: $0.role) })
+        deliveredNames = Dictionary(grouping: delivered, by: Self.name)
+        undelivered = Dictionary(previous.filter { !deliveredIdentities.contains($0.identity) }.map { (Self.name($0), 1) },
+                                 uniquingKeysWith: +)
+        listedBefore = Set(previous.map(\.identity))
+        missedFilenames = Set(misses.map { ($0.path as NSString).lastPathComponent })
+        self.unreadFolders = Set(unreadFolders)
+    }
+
+    /// `entry` has gone from its path. True when a delivered entry has the same bytes and role. Failing that, true when
+    /// exactly one delivered entry has the same whole file name, subject and role, and nothing makes that unclear:
+    /// another old or unread file of that name, an unread folder in the subject, an old-syllabus or put-away folder on
+    /// one side only, or a worksheet that was already listed beside this one, unless it is in this one's own folder.
+    func hasMoved(_ entry: ManifestEntry) -> Bool {
+        if deliveredBytes.contains(Bytes(sha256: entry.sha256, role: entry.role)) { return true }
+        let name = Self.name(entry)
+        guard let candidates = deliveredNames[name], candidates.count == 1, let candidate = candidates.first,
+              undelivered[name] == 1, !missedFilenames.contains(name.filename),
+              !unreadFolders.contains(where: { $0 == entry.source.classFolder || $0.hasPrefix(entry.source.classFolder + "/") }),
+              Self.shelves(entry) == Self.shelves(candidate)
+        else { return false }
+        // Two worksheets listed side by side can share a plain name such as "Notes.pdf". Only a file that went one
+        // folder or more down from where the old one was is then taken as the same worksheet.
+        let folder = Self.folder(entry)
+        return !listedBefore.contains(candidate.identity)
+            || (folder != entry.source.classFolder && candidate.source.key.hasPrefix(folder + "/"))
+    }
+
+    private static func name(_ entry: ManifestEntry) -> Name {
+        Name(subject: entry.publication?.subject ?? entry.source.classFolder, filename: entry.source.filename, role: entry.role)
+    }
+
+    private static func folder(_ entry: ManifestEntry) -> String {
+        (entry.source.key as NSString).deletingLastPathComponent
+    }
+
+    /// The folders on the path that set a file apart from the current one of the same name: put away (`_…`), called
+    /// old, or named with a syllabus code (four digits that are not a year).
+    private static func shelves(_ entry: ManifestEntry) -> [String] {
+        folder(entry).split(separator: "/").map { $0.lowercased() }.filter {
+            $0.hasPrefix("_") || $0.range(of: #"\bold\b|\b[3-9]\d{3}\b"#, options: .regularExpression) != nil
+        }
     }
 }
 
@@ -192,17 +269,20 @@ public struct LibrarySnapshot: Equatable, Sendable {
     public let documents: [LibraryDocument]
     public let misses: [LibraryMiss]
     public let retained: [LibraryRetained]
+    /// EP245: previous entries left out because their file moved: a document of this run is the same worksheet.
+    public let moved: [ManifestEntry]
     /// PDFs below build-leftover folders, plus shared asset PDFs. Counted, never read or listed.
     public let skippedLeftoverPDFs: Int
     /// Non-PDF files (tex, png, json and other build output). Hidden entries are not counted.
     public let skippedOtherFiles: Int
 
     public init(manifest: Manifest, documents: [LibraryDocument], misses: [LibraryMiss], retained: [LibraryRetained],
-                skippedLeftoverPDFs: Int = 0, skippedOtherFiles: Int = 0) {
+                moved: [ManifestEntry] = [], skippedLeftoverPDFs: Int = 0, skippedOtherFiles: Int = 0) {
         self.manifest = manifest
         self.documents = documents
         self.misses = misses
         self.retained = retained
+        self.moved = moved
         self.skippedLeftoverPDFs = skippedLeftoverPDFs
         self.skippedOtherFiles = skippedOtherFiles
     }
