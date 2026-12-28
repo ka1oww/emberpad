@@ -24,7 +24,7 @@ public struct HomeworkInstruction: Equatable, Codable, Sendable {
     public init(id: String, paperKey: PaperKey, sha256: ContentHash, lessonStart: Date, lessonEnd: Date,
                 clearInkBefore: Date, marks: [HomeworkMark]) throws {
         guard Self.isValidID(id), Self.areValidTimes(start: lessonStart, end: lessonEnd, clearInkBefore: clearInkBefore),
-              !marks.isEmpty, marks.count <= Self.maximumMarks, Self.firstMisplacedMark(marks) == nil
+              !marks.isEmpty, marks.count <= Self.maximumMarks, Self.firstFault(in: marks) == nil
         else { throw LibraryError.invalidManifest }
         self.id = id
         self.paperKey = paperKey
@@ -51,12 +51,19 @@ public struct HomeworkInstruction: Equatable, Codable, Sendable {
         start < end && end.timeIntervalSince(start) <= maximumLesson && clearInkBefore <= start
     }
 
-    /// A question has one mark on the page its number is on, then one on each page it goes on to, in page order.
-    /// The first mark that breaks this.
-    static func firstMisplacedMark(_ marks: [HomeworkMark]) -> Int? {
+    enum MarkFault { case outOfOrder, noLabel, labelOnLaterPage }
+
+    /// A question has one mark on the page its label is printed on, with the label's box, then one without on each page
+    /// it goes on to, in page order. The first mark that breaks this.
+    static func firstFault(in marks: [HomeworkMark]) -> (index: Int, fault: MarkFault)? {
         var lastPage: [String: Int] = [:]
         for (index, mark) in marks.enumerated() {
-            if let last = lastPage[mark.question], mark.page != last + 1 { return index }
+            if let last = lastPage[mark.question] {
+                if mark.page != last + 1 { return (index, .outOfOrder) }
+                if mark.label != nil { return (index, .labelOnLaterPage) }
+            } else if mark.label == nil {
+                return (index, .noLabel)
+            }
             lastPage[mark.question] = mark.page
         }
         return nil
@@ -70,33 +77,58 @@ public struct HomeworkMark: Equatable, Codable, Sendable {
     /// `3`, `3(b)` or `3(b)(ii)`.
     public let question: String
     public let page: Int
-    /// The top and left edge of the printed label: the number, or for a part its last bracket. On a page the question
-    /// only goes on to, where there is no label, they are where it goes on.
+    /// Where the question starts on this page, or on a page it goes on to, where it goes on.
     public let top: Double
-    public let left: Double
     /// Where the question ends on this page, when known.
     public let bottom: Double?
+    /// The label printed on this page. Always on a question's first mark and never on another.
+    public let label: HomeworkLabel?
 
-    public init(question: String, page: Int, top: Double, left: Double, bottom: Double? = nil) throws {
-        guard Self.isValidQuestion(question), page >= 0, top.isFinite, top >= 0, left.isFinite, left >= 0,
+    public init(question: String, page: Int, top: Double, bottom: Double? = nil, label: HomeworkLabel? = nil) throws {
+        guard Self.isValidQuestion(question), page >= 0, top.isFinite, top >= 0,
               bottom.map({ $0.isFinite && $0 > top }) ?? true else { throw LibraryError.invalidManifest }
         self.question = question
         self.page = page
         self.top = top
-        self.left = left
         self.bottom = bottom
+        self.label = label
     }
 
-    enum CodingKeys: String, CodingKey { case question, page, top, left, bottom }
+    enum CodingKeys: String, CodingKey { case question, page, top, bottom, label }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         try self.init(question: c.decode(String.self, forKey: .question), page: c.decode(Int.self, forKey: .page),
-                      top: c.decode(Double.self, forKey: .top), left: c.decode(Double.self, forKey: .left),
-                      bottom: c.decodeIfPresent(Double.self, forKey: .bottom))
+                      top: c.decode(Double.self, forKey: .top), bottom: c.decodeIfPresent(Double.self, forKey: .bottom),
+                      label: c.decodeIfPresent(HomeworkLabel.self, forKey: .label))
     }
 
     static func isValidQuestion(_ question: String) -> Bool {
         question.wholeMatch(of: /[1-9][0-9]{0,2}(\([a-z]{1,5}\)){0,3}/) != nil
+    }
+}
+
+/// The box of a question's own printed label, in the space of its mark: the number for a whole question, and for a part
+/// only its last bracket, so the "(b)" of 3(b).
+public struct HomeworkLabel: Equatable, Codable, Sendable {
+    public let left: Double
+    public let top: Double
+    public let right: Double
+    public let bottom: Double
+
+    public init(left: Double, top: Double, right: Double, bottom: Double) throws {
+        guard [left, top, right, bottom].allSatisfy(\.isFinite), left >= 0, top >= 0, right > left, bottom > top
+        else { throw LibraryError.invalidManifest }
+        self.left = left
+        self.top = top
+        self.right = right
+        self.bottom = bottom
+    }
+
+    enum CodingKeys: String, CodingKey { case left, top, right, bottom }
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(left: c.decode(Double.self, forKey: .left), top: c.decode(Double.self, forKey: .top),
+                      right: c.decode(Double.self, forKey: .right), bottom: c.decode(Double.self, forKey: .bottom))
     }
 }
 

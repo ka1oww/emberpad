@@ -16,17 +16,19 @@ struct HomeworkFolderTests {
 
     @Test func aGoodFileIsOfferedForItsOneWorksheet() throws {
         let mac = try HomeworkMac(); defer { mac.remove() }
-        try mac.write(marks: [["question": "3(b)", "page": 0, "top": 451, "left": 90],
-                              ["question": "4", "page": 0, "top": 700.5, "bottom": 780, "left": 70.25],
-                              ["question": "4", "page": 1, "top": 60, "bottom": 200, "left": 70]])
+        try mac.write(marks: [["question": "3(b)", "page": 0, "top": 451, "label": ["left": 90, "top": 451, "right": 104, "bottom": 463]],
+                              ["question": "4", "page": 0, "top": 700.5, "bottom": 780,
+                               "label": ["left": 70.25, "top": 700.5, "right": 76.5, "bottom": 713]],
+                              ["question": "4", "page": 1, "top": 60, "bottom": 200]])
         let manifest = try mac.provider.manifest()
         let offered = try #require(manifest.homework)
         #expect(offered == [try HomeworkInstruction(
             id: mac.id, paperKey: PaperKey(rawValue: "Synthetic Subject/Toy Trains"), sha256: .digest(mac.trains),
             lessonStart: mac.start, lessonEnd: mac.start.addingTimeInterval(7200), clearInkBefore: mac.start.addingTimeInterval(-68_400),
-            marks: [HomeworkMark(question: "3(b)", page: 0, top: 451, left: 90),
-                    HomeworkMark(question: "4", page: 0, top: 700.5, left: 70.25, bottom: 780),
-                    HomeworkMark(question: "4", page: 1, top: 60, left: 70, bottom: 200)])])
+            marks: [HomeworkMark(question: "3(b)", page: 0, top: 451, label: HomeworkLabel(left: 90, top: 451, right: 104, bottom: 463)),
+                    HomeworkMark(question: "4", page: 0, top: 700.5, bottom: 780,
+                                 label: HomeworkLabel(left: 70.25, top: 700.5, right: 76.5, bottom: 713)),
+                    HomeworkMark(question: "4", page: 1, top: 60, bottom: 200)])])
         #expect(try mac.result() == [mac.id: "accepted"])
         // Another worksheet of the same chapter is in the list too, and is named by nothing.
         #expect(manifest.files.count == 4 && manifest.files == mac.manifest.files)
@@ -36,7 +38,7 @@ struct HomeworkFolderTests {
     @Test func theClassNameNeverLeavesTheMac() throws {
         let mac = try HomeworkMac(); defer { mac.remove() }
         try mac.write(["class": "Made-up Class Zebra", "note": "Zebra", "made-later": ["Zebra": true]])
-        try mac.write(id: mac.id(letter: "b"), ["class": "Made-up Class Zebra", "marks": [["question": "Zebra", "page": 0, "top": 1, "left": 1]]])
+        try mac.write(id: mac.id(letter: "b"), ["class": "Made-up Class Zebra", "marks": [["question": "Zebra", "page": 0, "top": 1, "label": HomeworkMac.label]]])
         let manifest = try mac.provider.manifest()
         #expect(manifest.homework?.count == 1, "fields it does not know, and the class, do not matter")
         #expect(!String(decoding: try ManifestCodec.encode(manifest), as: UTF8.self).contains("Zebra"))
@@ -51,7 +53,9 @@ struct HomeworkFolderTests {
 
     @Test func eachWrongFieldIsRefusedWithItsReason() throws {
         let mac = try HomeworkMac(); defer { mac.remove() }
-        let mark: [String: Any] = ["question": "1", "page": 0, "top": 100, "left": 70]
+        let mark: [String: Any] = ["question": "1", "page": 0, "top": 100, "label": HomeworkMac.label]
+        let next: [String: Any] = ["question": "1", "page": 1, "top": 60]
+        func label(_ change: [String: Any]) -> [String: Any] { marks(["label": HomeworkMac.label.merging(change) { $1 }.filter { !($1 is NSNull) }]) }
         func marks(_ change: [String: Any]) -> [String: Any] { ["marks": [mark, mark.merging(["question": "2"]) { $1 }.merging(change) { $1 }]] }
         let cases: [(change: [String: Any], reason: Reason, detail: String?)] = [
             (["confirmed": false], .notConfirmed, nil), (["confirmed": NSNull()], .notConfirmed, nil),
@@ -68,18 +72,24 @@ struct HomeworkFolderTests {
             (marks(["question": 2]), .badField, "marks[1]"), (marks(["page": -1]), .badField, "marks[1]"),
             (marks(["page": 0.5]), .badField, "marks[1]"), (marks(["top": -1]), .badField, "marks[1]"),
             (marks(["top": "100"]), .badField, "marks[1]"), (marks(["bottom": 100]), .badField, "marks[1]"),
-            (marks(["left": NSNull()]), .badField, "marks[1]"),
+            (marks(["label": NSNull()]), .noLabel, "marks[1]"), (["marks": [next]], .noLabel, "marks[0]"),
+            (["marks": [mark, next.merging(["label": HomeworkMac.label]) { $1 }]], .labelOnLaterPage, "marks[1].label"),
+            (marks(["label": [70, 100, 80, 112]]), .badLabel, "marks[1].label"), (marks(["label": "(b)"]), .badLabel, "marks[1].label"),
+            (label(["left": NSNull()]), .badLabel, "marks[1].label"), (label(["bottom": NSNull()]), .badLabel, "marks[1].label"),
+            (label(["left": -1]), .badLabel, "marks[1].label"), (label(["top": -1]), .badLabel, "marks[1].label"),
+            (label(["right": 70]), .badLabel, "marks[1].label"), (label(["bottom": 100]), .badLabel, "marks[1].label"),
+            (label(["right": 595.5]), .labelOutside, "marks[1].label"), (label(["bottom": 842.5]), .labelOutside, "marks[1].label"),
             (["marks": Array(repeating: mark, count: 201)], .tooManyMarks, nil),
             (["marks": [mark, mark]], .marksOutOfOrder, "marks[1]"),
-            (["marks": [mark.merging(["page": 1]) { $1 }, mark]], .marksOutOfOrder, "marks[1]"),
-            (["marks": [mark, mark.merging(["page": 2]) { $1 }]], .marksOutOfOrder, "marks[1]"),
+            (["marks": [mark.merging(["page": 1]) { $1 }, next.merging(["page": 0]) { $1 }]], .marksOutOfOrder, "marks[1]"),
+            (["marks": [mark, next.merging(["page": 2]) { $1 }]], .marksOutOfOrder, "marks[1]"),
             (["lessonEnd": mac.iso(0)], .badTimes, nil), (["lessonEnd": mac.iso(24 * 3600 + 1)], .badTimes, nil),
             (["clearInkBefore": mac.iso(1)], .badTimes, nil),
             (["pdf": ContentHash.digest(Data("not in the list".utf8)).rawValue], .pdfNotListed, nil),
             (["pdf": ContentHash.digest(mac.answers).rawValue], .teacherCopy, nil),
             (["paper": "Synthetic Subject/Toy Boats"], .paperUnclear, nil),
             (marks(["page": 2]), .pageOutside, "marks[1]"), (marks(["page": 99]), .pageOutside, "marks[1]"),
-            (marks(["left": 595]), .placeOutside, "marks[1]"), (marks(["top": 842]), .placeOutside, "marks[1]"),
+            (marks(["top": 842]), .placeOutside, "marks[1]"),
             (marks(["bottom": 842.5]), .placeOutside, "marks[1]"),
         ]
         for (change, reason, detail) in cases {
@@ -90,7 +100,8 @@ struct HomeworkFolderTests {
         }
         // Exactly at each limit a file is good.
         try mac.write(["clearInkBefore": mac.iso(0), "lessonEnd": mac.iso(24 * 3600),
-                       "marks": (1...200).map { ["question": "\($0)", "page": 1, "top": 841, "bottom": 842, "left": 594] as [String: Any] }])
+                       "marks": (1...200).map { ["question": "\($0)", "page": 1, "top": 841, "bottom": 842,
+                                                "label": ["left": 0, "top": 0, "right": 595, "bottom": 842]] as [String: Any] }])
         #expect(try mac.provider.manifest().homework?.first?.marks.count == 200)
         // Every reason is spelled once, and the ones above plus the ones in the tests below are all there are.
         #expect(Set(Reason.allCases).subtracting(cases.map(\.reason))
@@ -190,8 +201,13 @@ struct HomeworkFolderTests {
         }
         let mac = try HomeworkMac(trains: pdf); defer { mac.remove() }
         for (page, size) in shown.enumerated() {
-            let inside: [String: Any] = ["question": "1", "page": page, "top": size.height - 2, "bottom": size.height, "left": size.width - 1]
-            for (change, expected) in [([:], "accepted"), (["left": size.width], "place-outside"),
+            func box(_ right: Double, _ bottom: Double) -> [String: Any] {
+                ["label": ["left": size.width - 1, "top": size.height - 1, "right": right, "bottom": bottom]]
+            }
+            let inside = ["question": "1", "page": page, "top": size.height - 2, "bottom": size.height]
+                .merging(box(size.width, size.height)) { $1 } as [String: Any]
+            for (change, expected) in [([:], "accepted"), (box(size.width + 1, size.height), "label-outside"),
+                                       (box(size.width, size.height + 1), "label-outside"),
                                        (["top": size.height, "bottom": NSNull()], "place-outside"), (["bottom": size.height + 1], "place-outside")]
                 as [([String: Any], String)] {
                 try mac.write(["marks": [inside.merging(change) { $1 }]])
@@ -208,7 +224,7 @@ struct HomeworkFolderTests {
         let second = "2026-11-02-1800-a"
         // The second lesson begins the moment the first ends, on the same worksheet, with other questions.
         try mac.write(id: second, ["lessonStart": mac.iso(7200), "lessonEnd": mac.iso(14_400), "clearInkBefore": mac.iso(7200),
-                                   "marks": [["question": "2", "page": 0, "top": 300, "left": 70]]])
+                                   "marks": [["question": "2", "page": 0, "top": 300, "label": HomeworkMac.label]]])
         try mac.write()
         try mac.write(id: mac.id(letter: "b"), ["pdf": ContentHash.digest(mac.boats).rawValue, "paper": "Synthetic Subject/Toy Boats"])
         #expect(try mac.provider.manifest().homework?.map(\.id) == [mac.id, mac.id(letter: "b"), second])
@@ -321,7 +337,7 @@ struct HomeworkFolderTests {
         func instruction(_ paper: String, _ bytes: Data, id: String = "2026-11-02-1600-a") throws -> HomeworkInstruction {
             try HomeworkInstruction(id: id, paperKey: PaperKey(rawValue: paper), sha256: .digest(bytes), lessonStart: mac.start,
                                     lessonEnd: mac.start.addingTimeInterval(60), clearInkBefore: mac.start,
-                                    marks: [HomeworkMark(question: "1", page: 0, top: 0, left: 0)])
+                                    marks: [HomeworkMark(question: "1", page: 0, top: 0, label: HomeworkLabel(left: 0, top: 0, right: 1, bottom: 1))])
         }
         let good = try instruction("Synthetic Subject/Toy Trains", mac.trains)
         #expect(try mac.manifest.with(homework: [good]).with(imports: nil).homework == [good])
@@ -337,10 +353,11 @@ struct HomeworkFolderTests {
         let mac = try HomeworkMac(); defer { mac.remove() }
         var random = SystemRandomNumberGenerator()
         let places = [0, 0.1, 0.30000000000000004, 1e-7, 451, 594.27999999999997] + (0..<194).map { _ in Double.random(in: 0..<595, using: &random) }
-        try mac.write(["marks": places.enumerated().map { ["question": "\($0 + 1)", "page": 0, "top": $1, "left": $1] as [String: Any] }])
+        try mac.write(["marks": places.enumerated().map { ["question": "\($0 + 1)", "page": 0, "top": $1, "label": ["left": $1, "top": $1, "right": 595, "bottom": $1 + 1]] as [String: Any] }])
         let sent = try ManifestCodec.encode(mac.provider.manifest())
         let received = try ManifestCodec.decode(sent)
         #expect(received.homework?.first?.marks.map(\.top) == places)
+        #expect(received.homework?.first?.marks.map(\.label?.left) == places)
         #expect(try ManifestCodec.encode(received) == sent)
     }
 
@@ -383,7 +400,7 @@ struct HomeworkFolderTests {
         // Made again with nothing new in it, as every evening's run does: nothing to sync.
         try mac.write(["made": mac.iso(-50), "class": "Another"])
         #expect(try await iPad.isSettled(mac))
-        try mac.write(["marks": [["question": "2", "page": 1, "top": 10.7, "left": 70.1]]])
+        try mac.write(["marks": [["question": "2", "page": 1, "top": 10.7, "label": HomeworkMac.label]]])
         try await settlesInOneSync(1, "other marks")
         try mac.write(id: mac.id(letter: "b"), ["confirmed": false])
         #expect(try await iPad.isSettled(mac), "a refused file")
@@ -396,7 +413,7 @@ struct HomeworkFolderTests {
         let iPad = try HomeworkIPad(); defer { iPad.remove() }
         try mac.write()
         try await iPad.sync(mac, whileConnected: {
-            _ = try? mac.write(["marks": [["question": "2", "page": 0, "top": 9, "left": 9]]])
+            _ = try? mac.write(["marks": [["question": "2", "page": 0, "top": 9, "label": HomeworkMac.label]]])
         })
         #expect(try iPad.homework()?.first?.marks.map(\.question) == ["1"], "the list it was sent, whole")
         #expect(try await !iPad.isSettled(mac))
@@ -481,6 +498,7 @@ private struct HomeworkMac {
     let files: [ContentHash: Data]
     let start = Date(timeIntervalSince1970: 1_793_606_400)
     let id = "2026-11-02-1600-a"
+    static var label: [String: Any] { ["left": 70, "top": 100, "right": 80, "bottom": 112] }
 
     init(trains: Data? = nil) throws {
         let a4 = CGRect(x: 0, y: 0, width: 595, height: 842)
@@ -527,7 +545,7 @@ private struct HomeworkMac {
         var file: [String: Any] = [
             "format": 1, "id": id, "made": iso(-68_400), "confirmed": true, "lessonStart": iso(0), "lessonEnd": iso(7200),
             "class": "Class A", "clearInkBefore": iso(-68_400), "pdf": ContentHash.digest(trains).rawValue,
-            "paper": "Synthetic Subject/Toy Trains", "marks": marks ?? [["question": "1", "page": 0, "top": 100, "left": 70]]]
+            "paper": "Synthetic Subject/Toy Trains", "marks": marks ?? [["question": "1", "page": 0, "top": 100, "label": Self.label]]]
         for (key, value) in change { file[key] = value is NSNull ? nil : value }
         file["marks"] = (file["marks"] as? [[String: Any]])?.map { $0.filter { !($0.value is NSNull) } } ?? file["marks"]
         try JSONSerialization.data(withJSONObject: file).write(to: url("\(id).json"), options: .atomic)

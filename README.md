@@ -353,12 +353,14 @@ Another program on the Mac can say, before a class, which questions of a workshe
 {"format": 1, "id": "2027-01-04-1600-a", "made": "2027-01-03T21:00:00+08:00", "confirmed": true,
  "lessonStart": "2027-01-04T16:00:00+08:00", "lessonEnd": "2027-01-04T18:00:00+08:00", "class": "Class A",
  "clearInkBefore": "2027-01-03T21:00:00+08:00", "pdf": "<SHA-256>", "paper": "Physics/Made-up/Toy Trains",
- "marks": [{"question": "3(b)", "page": 0, "top": 451, "bottom": 780, "left": 90},
-           {"question": "3(b)", "page": 1, "top": 67, "bottom": 210, "left": 90}]}
+ "marks": [{"question": "3(b)", "page": 0, "top": 451, "bottom": 780,
+            "label": {"left": 90, "top": 451, "right": 104, "bottom": 463}},
+           {"question": "3(b)", "page": 1, "top": 67, "bottom": 210}]}
 ```
 
 - The file is named `<id>.json`, and an id is always the lesson's date and time and one letter. Write it under a name that starts with a dot or does not end in `.json`, then rename it. Unknown fields are ignored; a newer `format` is refused.
-- `top`, `bottom` and `left` are PDF points from the top left corner of the page as it is shown, so after its crop box and its own rotation. `page` counts from 0. A question that goes over a page has one mark on each page, with the same `question`. `bottom` may be left out.
+- Places are PDF points from the top left corner of the page as it is shown, so after its crop box and its own rotation. `page` counts from 0. `top` and `bottom` are where the question starts and ends on that page; `bottom` may be left out. A question that goes over a page has one mark on each page, with the same `question`.
+- `label` is the box of the printed label itself: the number, or for a part only its last bracket, so the "(b)" of 3(b). A question's first mark must have it, and the pages it goes on to must not.
 - Times are ISO 8601 with an offset and whole seconds. A file counts until `lessonEnd`.
 - `pdf` names the worksheet, and must be a Student copy in the library. `paper` settles bytes that several worksheets share. No other worksheet of the chapter is ever marked.
 - `class` is never read, and never leaves the Mac.

@@ -136,8 +136,11 @@ public final class HomeworkFolder: @unchecked Sendable {
         for (index, mark) in marks.enumerated() {
             guard pages.indices.contains(mark.page) else { throw HomeworkRefusal(.pageOutside, "marks[\(index)]") }
             let page = pages[mark.page]
-            guard mark.left < page.width, mark.top < page.height, mark.bottom ?? 0 <= page.height
+            guard mark.top < page.height, mark.bottom ?? 0 <= page.height
             else { throw HomeworkRefusal(.placeOutside, "marks[\(index)]") }
+            if let label = mark.label, label.right > page.width || label.bottom > page.height {
+                throw HomeworkRefusal(.labelOutside, "marks[\(index)].label")
+            }
         }
     }
 
@@ -234,6 +237,13 @@ public struct HomeworkRefusal: Error, Equatable, Sendable {
         case pdfUnreadable = "pdf-unreadable"
         case pageOutside = "page-outside"
         case placeOutside = "place-outside"
+        /// A question's first mark has no `label`.
+        case noLabel = "no-label"
+        /// A mark on a page the question only goes on to has a `label`.
+        case labelOnLaterPage = "label-on-later-page"
+        /// `label` is not four numbers from 0 up with `right` above `left` and `bottom` above `top`.
+        case badLabel = "bad-label"
+        case labelOutside = "label-outside"
         /// A file made later is for the same worksheet at the same time.
         case replaced
         /// Another file made at the same moment is for the same worksheet at the same time, so neither counts.
@@ -262,6 +272,16 @@ struct HomeworkFile: Decodable {
     let pdf: ContentHash
     let paper: String
     let marks: [HomeworkMark]
+
+    /// A mark that tells a bad label from a mistake anywhere else in it.
+    private struct Mark: Decodable {
+        let value: HomeworkMark
+        init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: HomeworkMark.CodingKeys.self)
+            do { _ = try c.decodeIfPresent(HomeworkLabel.self, forKey: .label) } catch { throw HomeworkRefusal(.badLabel) }
+            value = try HomeworkMark(from: decoder)
+        }
+    }
 
     static func decode(_ data: Data) throws -> HomeworkFile {
         do { return try ManifestCodec.decoder().decode(HomeworkFile.self, from: data) }
@@ -295,11 +315,18 @@ struct HomeworkFile: Decodable {
         var marks: [HomeworkMark] = []
         while !list.isAtEnd {
             guard marks.count < HomeworkInstruction.maximumMarks else { throw HomeworkRefusal(.tooManyMarks) }
-            guard let mark = try? list.decode(HomeworkMark.self) else { throw HomeworkRefusal(.badField, "marks[\(marks.count)]") }
-            marks.append(mark)
+            let place = "marks[\(marks.count)]"
+            do { marks.append(try list.decode(Mark.self).value) }
+            catch is HomeworkRefusal { throw HomeworkRefusal(.badLabel, place + ".label") }
+            catch { throw HomeworkRefusal(.badField, place) }
         }
         guard !marks.isEmpty else { throw HomeworkRefusal(.noMarks) }
-        if let index = HomeworkInstruction.firstMisplacedMark(marks) { throw HomeworkRefusal(.marksOutOfOrder, "marks[\(index)]") }
+        switch HomeworkInstruction.firstFault(in: marks) {
+        case (let index, .outOfOrder)?: throw HomeworkRefusal(.marksOutOfOrder, "marks[\(index)]")
+        case (let index, .noLabel)?: throw HomeworkRefusal(.noLabel, "marks[\(index)]")
+        case (let index, .labelOnLaterPage)?: throw HomeworkRefusal(.labelOnLaterPage, "marks[\(index)].label")
+        case nil: break
+        }
         self.marks = marks
     }
 }
