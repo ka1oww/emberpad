@@ -20,7 +20,9 @@ final class AppEnvironment {
         // EP165: what was imported, for the Mac's Imports folder, kept beside the library, never inside it.
         library = LibraryController(store: try LibraryStore(root: support.appendingPathComponent("Library", isDirectory: true)),
                                     inbox: documents.appendingPathComponent("Inbox", isDirectory: true), syncFolder: syncFolder,
-                                    importRegistryURL: support.appendingPathComponent("Imports/registry.json"))
+                                    importRegistryURL: support.appendingPathComponent("Imports/registry.json"),
+                                    // EP248: which questions are homework, kept beside the library, never inside it.
+                                    homeworkMarks: HomeworkMarks(url: support.appendingPathComponent("Homework/kept.json")))
         let keychain = PairingKeychain()
         pairing = PairingController(keychain: keychain)
         presentation.present.credential = { try keychain.load() }
@@ -86,6 +88,8 @@ final class MainSceneDelegate: UIResponder, UIWindowSceneDelegate {
         environment?.presentation.mainSceneActive = true
         // EP93: a Present link closed for the lock screen or background reconnects at once.
         environment?.presentation.present.becameActive()
+        // EP248: a lesson may have ended while the app was away.
+        environment?.library.homeworkMarks.refresh()
         Task { await environment?.library.fileInbox() }
         // Launch and every return to the foreground (EP-24). Networking runs only while EmberPad is active.
         environment?.sync.sync()

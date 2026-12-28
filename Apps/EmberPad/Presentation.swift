@@ -13,6 +13,8 @@ struct StudentPageSlice {
     private(set) var inkRevision: UInt64
     /// The page's crop box in the viewport's space (the anchor page's points, top-left origin).
     private(set) var frame: CGRect
+    /// EP248: the page's homework marks, in its displayed space.
+    private(set) var homeworkMarks: [CGRect] = []
 }
 
 /// The external scene receives only this type. It has no answer URL, pairing data or library chrome.
@@ -28,6 +30,8 @@ struct StudentPageSnapshot {
     private(set) var drawing: PKDrawing
     private(set) var inkRevision: UInt64
     private(set) var canvasSize: CGSize
+    /// EP248: the focused page's homework marks. A frozen class view keeps the ones it froze with.
+    private(set) var homeworkMarks: [CGRect]
     /// The presenter's visible rect in the first slice's page space, for Mirror Presenter Page. Nil until the
     /// worksheet has laid out; the student view then shows the focused page whole.
     private(set) var visibleRect: CGRect?
@@ -52,11 +56,13 @@ struct StudentPageSnapshot {
         drawing = session.drawing(on: pageIndex)
         inkRevision = session.inkRevision(on: pageIndex)
         self.canvasSize = canvasSize
+        homeworkMarks = session.homeworkMarks[pageIndex] ?? []
         // Every slice comes from this same session; a viewport naming a missing page is dropped whole.
         let slices = (viewport?.pages.prefix(MirrorGeometry.maxPages) ?? []).compactMap { placement in
             session.pdf.page(at: placement.pageIndex).map {
                 StudentPageSlice(pageIndex: placement.pageIndex, page: $0, drawing: session.drawing(on: placement.pageIndex),
-                                 inkRevision: session.inkRevision(on: placement.pageIndex), frame: placement.frame)
+                                 inkRevision: session.inkRevision(on: placement.pageIndex), frame: placement.frame,
+                                 homeworkMarks: session.homeworkMarks[placement.pageIndex] ?? [])
             }
         }
         if let viewport, !slices.isEmpty, slices.count == viewport.pages.count {
@@ -86,7 +92,8 @@ struct StudentPageSnapshot {
         guard displayed.width > 0, displayed.height > 0 else { return nil }
         let whole = CGRect(origin: .zero, size: displayed)
         return Framed(visibleRect: whole, slices: [
-            StudentPageSlice(pageIndex: pageIndex, page: page, drawing: drawing, inkRevision: inkRevision, frame: whole)
+            StudentPageSlice(pageIndex: pageIndex, page: page, drawing: drawing, inkRevision: inkRevision, frame: whole,
+                             homeworkMarks: homeworkMarks)
         ], margin: MirrorGeometry.fullPageMargin)
     }
 
@@ -97,6 +104,7 @@ struct StudentPageSnapshot {
             && slices.map(\.pageIndex) == other.slices.map(\.pageIndex)
             && slices.map(\.inkRevision) == other.slices.map(\.inkRevision)
             && slices.map(\.frame) == other.slices.map(\.frame)
+            && homeworkMarks == other.homeworkMarks && slices.map(\.homeworkMarks) == other.slices.map(\.homeworkMarks)
     }
 }
 
@@ -704,6 +712,9 @@ final class StudentPageDrawingView: UIView {
     private let viewport = CALayer()
     private var pageLayers: [CALayer] = []
     private var inkLayers: [CALayer] = []
+    /// EP248: each page's homework marks, between the page and its ink. Made only once a page has some, and drawn from
+    /// their boxes in every frame, never kept in a picture, so none can outlast a change.
+    private var marksLayers: [Int: (layer: CAShapeLayer, boxes: [CGRect], scale: CGFloat)] = [:]
     private let liveLayer = CALayer()
     private var liveStrokeLayers: [CAShapeLayer] = []
     /// The laser pointer's dot, above live ink. Placed like a live stroke, so a Pencil move never re-rasterises.
@@ -874,13 +885,14 @@ final class StudentPageDrawingView: UIView {
             pageLayers.append(page); inkLayers.append(ink)
         }
         for (index, (page, ink)) in zip(pageLayers, inkLayers).enumerated() {
-            guard index < scene.pages.count else { page.isHidden = true; ink.isHidden = true; continue }
+            guard index < scene.pages.count else { page.isHidden = true; ink.isHidden = true; layoutMarks([], at: index, of: .zero, in: .zero); continue }
             let item = scene.pages[index]
             let frame = MirrorGeometry.map(item.frame, from: scene.visibleRect, to: local)
             page.isHidden = false; ink.isHidden = false
             page.frame = frame; ink.frame = frame
             let pageSize = item.page.displayedSize
             placedPages[item.pageIndex] = (frame, pageSize)
+            layoutMarks(item.homeworkMarks, at: index, of: pageSize, in: frame)
             let scale = MirrorGeometry.rasterScale(pageSize: pageSize, displayedPoints: frame.width,
                                                    screenScale: traitCollection.displayScale)
             page.contents = cache.image(for: .init(documentID: scene.documentID, pageIndex: item.pageIndex, kind: .page, scale: scale)) {
@@ -908,6 +920,27 @@ final class StudentPageDrawingView: UIView {
         layoutLiveInk()
     }
 
+    /// Draws the marks of the page in slot `index`, `size` points large and laid out in `frame`, over that page alone.
+    private func layoutMarks(_ boxes: [CGRect], at index: Int, of size: CGSize, in frame: CGRect) {
+        guard !boxes.isEmpty, size.width > 0 else {
+            marksLayers[index]?.layer.isHidden = true
+            return
+        }
+        let scale = frame.width / size.width
+        let layer = marksLayers[index]?.layer ?? HomeworkMarkStyle.makeLayer()
+        if layer.superlayer == nil { viewport.insertSublayer(layer, above: pageLayers[index]) }
+        layer.isHidden = false
+        layer.frame = frame
+        // A stroke or a scroll changes neither, and then nothing is drawn.
+        if let drawn = marksLayers[index], drawn.boxes == boxes, drawn.scale == scale { return }
+        var transform = CGAffineTransform(scaleX: scale, y: scale)
+        layer.path = HomeworkMarkStyle.path(boxes).copy(using: &transform)
+        marksLayers[index] = (layer, boxes, scale)
+    }
+
+    /// The marks drawn now, by slot, for tests.
+    var visibleMarksLayers: [CAShapeLayer] { marksLayers.sorted { $0.key < $1.key }.map(\.value.layer).filter { !$0.isHidden } }
+
     /// One page as this view lays it out, with its ink.
     private struct ShownPage {
         let pageIndex: Int
@@ -915,6 +948,7 @@ final class StudentPageDrawingView: UIView {
         let frame: CGRect
         let drawing: PKDrawing
         let inkRevision: UInt64
+        let homeworkMarks: [CGRect]
     }
 
     /// What this frame draws, and the ids its cached bitmaps are kept under.
@@ -932,7 +966,7 @@ final class StudentPageDrawingView: UIView {
         return ShownScene(documentID: snapshot.documentID, sessionID: snapshot.sessionID, visibleRect: framed.visibleRect,
                           margin: framed.margin, pages: framed.slices.map {
                               ShownPage(pageIndex: $0.pageIndex, page: $0.page, frame: $0.frame, drawing: $0.drawing,
-                                        inkRevision: $0.inkRevision)
+                                        inkRevision: $0.inkRevision, homeworkMarks: $0.homeworkMarks)
                           })
     }
 

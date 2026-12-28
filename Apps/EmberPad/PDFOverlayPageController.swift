@@ -12,6 +12,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     /// EP209: More's TikTok outline, which shows the recording column over this worksheet too.
     let recordingOutline: RecordingOutlineSetting
     private var recordingOutlineObserver: NSObjectProtocol?
+    private var homeworkMarksObserver: NSObjectProtocol?
     private let focusTap = UITapGestureRecognizer()
     private var focusAnchor: (page: PDFPage, point: CGPoint, screenY: CGFloat)?
     private var normalPageTop: CGFloat = 0
@@ -289,6 +290,11 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         session.drawingDidChange = { [weak self] _, _ in
             // Any visible page's committed ink can be on the student view, not only the focused page's.
             self?.publishPage()
+        }
+        homeworkMarksObserver = NotificationCenter.default.addObserver(
+            forName: DocumentSession.homeworkMarksDidChange, object: session, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.homeworkMarksChanged() }
         }
         pageObserver = NotificationCenter.default.addObserver(forName: .PDFViewPageChanged, object: pdfView, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.pageChanged() }
@@ -626,6 +632,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     deinit {
         if let pageObserver { NotificationCenter.default.removeObserver(pageObserver) }
         if let recordingOutlineObserver { NotificationCenter.default.removeObserver(recordingOutlineObserver) }
+        if let homeworkMarksObserver { NotificationCenter.default.removeObserver(homeworkMarksObserver) }
         lifecycleObservers.forEach(NotificationCenter.default.removeObserver)
         viewportObservers.forEach(NotificationCenter.default.removeObserver)
         scrollObservation?.invalidate()
@@ -682,6 +689,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         pageView.prepareCapture()
         canvases[index] = canvas
         let overlay = PageOverlayView(inkView: pageView)
+        overlay.homeworkMarks = session.homeworkMarks[index] ?? []
         pageViews[index] = overlay
         pdfView.visibleCanvases = Array(canvases.values)
         updateCanvasInput()
@@ -1374,6 +1382,12 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     private func stopPageSettleLink() {
         pageSettleLink?.invalidate()
         pageSettleLink = nil
+    }
+
+    /// EP248: the pages here and the page the class sees take the new marks in the same turn.
+    private func homeworkMarksChanged() {
+        for (index, overlay) in pageViews { overlay.homeworkMarks = session.homeworkMarks[index] ?? [] }
+        publishPage()
     }
 
     private func publishPage() {

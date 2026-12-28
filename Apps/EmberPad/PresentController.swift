@@ -432,7 +432,7 @@ final class PresentController: ObservableObject {
         var pages: [Int: (ref: PresentPageRef, asset: @Sendable () -> PresentAsset?)] = [:]
         var drawings: [Int: PresentInkInput] = [:]
         for slice in framed.slices {
-            if let ready = paper.paper(for: slice.page) {
+            if let ready = paper.paper(for: slice.page, homeworkMarks: slice.homeworkMarks) {
                 let asset = ready.asset
                 pages[slice.pageIndex] = (PresentPageRef(pageIndex: slice.pageIndex, asset: asset.hash, size: ready.size),
                                           { @Sendable in asset })
@@ -478,6 +478,10 @@ final class PresentPaperCache {
         let page: ObjectIdentifier
         let rotation: Int
         let box: [CGFloat]
+        /// EP248: the page's homework marks are part of its paper here, so other marks are another paper.
+        let marks: [CGFloat]
+
+        func isSamePage(as other: Key) -> Bool { page == other.page && rotation == other.rotation && box == other.box }
     }
 
     private var ready: [Key: (page: PDFPage, paper: Ready)] = [:]
@@ -485,24 +489,29 @@ final class PresentPaperCache {
     private var pending: Set<Key> = []
     private var epoch = 0
 
-    func paper(for page: PDFPage) -> Ready? {
+    /// The page's paper with `homeworkMarks` drawn on it; nil while it is being made. When only the marks changed, the
+    /// Mac keeps the paper it shows for that moment, rather than show the page without any.
+    func paper(for page: PDFPage, homeworkMarks: [CGRect] = []) -> Ready? {
         let box = page.bounds(for: .cropBox)
-        let key = Key(page: ObjectIdentifier(page), rotation: page.rotation, box: [box.minX, box.minY, box.width, box.height])
+        let key = Key(page: ObjectIdentifier(page), rotation: page.rotation, box: [box.minX, box.minY, box.width, box.height],
+                      marks: homeworkMarks.flatMap { [$0.minX, $0.minY, $0.width, $0.height] })
         if let entry = ready[key], entry.page === page {
             order.removeAll { $0 == key }
             order.append(key)
             return entry.paper
         }
-        guard !pending.contains(key), let copy = page.copy() as? PDFPage else { return nil }
+        let shown = order.last { $0.isSamePage(as: key) }.flatMap { ready[$0] }.flatMap { $0.page === page ? $0.paper : nil }
+        guard !pending.contains(key) else { return shown }
+        guard let copy = page.copy() as? PDFPage else { return nil }
         pending.insert(key)
         let size = page.displayedSize
         let job = SendablePage(page: copy)
         let epoch = self.epoch
         Task.detached(priority: .userInitiated) { [weak self] in
-            let asset = Self.makeAsset(job.page, size: size)
+            let asset = Self.makeAsset(job.page, size: size, homeworkMarks: homeworkMarks)
             await self?.finish(key, page: page, asset: asset, size: size, epoch: epoch)
         }
-        return nil
+        return shown
     }
 
     func removeAll() {
@@ -526,17 +535,40 @@ final class PresentPaperCache {
     private func finish(_ key: Key, page: PDFPage, asset: PresentAsset?, size: CGSize, epoch: Int) {
         guard epoch == self.epoch else { return }
         pending.remove(key)
-        guard let asset else { return }
+        guard let asset else {
+            // Paper that cannot be made leaves none behind with other marks.
+            for old in order.filter({ $0.isSamePage(as: key) }) { ready[old] = nil }
+            order.removeAll { $0.isSamePage(as: key) }
+            return
+        }
         ready[key] = (page, Ready(asset: asset, size: size))
         order.removeAll { $0 == key }
         order.append(key)
         while order.count > Self.capacity { ready[order.removeFirst()] = nil }
     }
 
-    nonisolated static func makeAsset(_ page: PDFPage, size: CGSize) -> PresentAsset? {
-        let document = PDFDocument()
-        document.insert(page, at: 0)
-        if let data = document.dataRepresentation(), data.count <= maxPDFBytes {
+    /// The page as a PDF of its own. EP248: with homework marks it is drawn afresh, as vectors, with them on it; with
+    /// none it is made exactly as before there were any.
+    nonisolated private static func pdfData(_ page: PDFPage, size: CGSize, homeworkMarks: [CGRect]) -> Data? {
+        guard !homeworkMarks.isEmpty, size.width > 0, size.height > 0 else {
+            let document = PDFDocument()
+            document.insert(page, at: 0)
+            return document.dataRepresentation()
+        }
+        return UIGraphicsPDFRenderer(bounds: CGRect(origin: .zero, size: size)).pdfData { context in
+            context.beginPage()
+            let cg = context.cgContext
+            cg.saveGState()
+            cg.translateBy(x: 0, y: size.height)
+            cg.scaleBy(x: 1, y: -1)
+            page.draw(with: .cropBox, to: cg)
+            cg.restoreGState()
+            HomeworkMarkStyle.draw(homeworkMarks, in: cg)
+        }
+    }
+
+    nonisolated static func makeAsset(_ page: PDFPage, size: CGSize, homeworkMarks: [CGRect] = []) -> PresentAsset? {
+        if let data = pdfData(page, size: size, homeworkMarks: homeworkMarks), data.count <= maxPDFBytes {
             return PresentAsset(kind: .pdf, bytes: data)
         }
         guard size.width > 0, size.height > 0 else { return nil }
@@ -549,9 +581,13 @@ final class PresentPaperCache {
             UIColor.white.setFill()
             context.fill(CGRect(origin: .zero, size: pixels))
             let cg = context.cgContext
+            cg.saveGState()
             cg.translateBy(x: 0, y: pixels.height)
             cg.scaleBy(x: scale, y: -scale)
             page.draw(with: .cropBox, to: cg)
+            cg.restoreGState()
+            cg.scaleBy(x: scale, y: scale)
+            HomeworkMarkStyle.draw(homeworkMarks, in: cg)
         }
         return image.jpegData(compressionQuality: 0.85).map { PresentAsset(kind: .jpeg, bytes: $0) }
     }

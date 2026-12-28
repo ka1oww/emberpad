@@ -92,17 +92,25 @@ final class LibraryController: ObservableObject {
 
     /// EP165: what the iPad remembers about imports (`ImportRegistry`), outside the library. Nil records nothing.
     let importRegistryURL: URL?
+    /// EP248: the homework marks, for every session opened here.
+    let homeworkMarks: HomeworkMarks
     /// EP165: called after a PDF is imported, so a paired Mac gets its copy soon.
     var onImported: (() -> Void)?
     /// EP165: Open-in copies iOS put in `Documents/Inbox` that the share-sheet import is filing; the Inbox pass
     /// leaves them alone, so one PDF never becomes two notebooks.
     private var claimedInboxPaths: Set<String> = []
 
-    init(store: LibraryStore, inbox: URL, syncFolder: LibrarySyncFolder? = nil, importRegistryURL: URL? = nil) {
+    init(store: LibraryStore, inbox: URL, syncFolder: LibrarySyncFolder? = nil, importRegistryURL: URL? = nil,
+         homeworkMarks: HomeworkMarks? = nil) {
         self.store = store
+        self.homeworkMarks = homeworkMarks ?? HomeworkMarks()
         self.inbox = inbox
         self.syncFolder = syncFolder
         self.importRegistryURL = importRegistryURL
+        self.homeworkMarks.sessions = { [weak self] in
+            guard let self else { return [] }
+            return Array(self.sessions.values) + ((self.closedSessions.objectEnumerator()?.allObjects as? [DocumentSession]) ?? [])
+        }
     }
     var classes: [String] { Set(documents.filter { !$0.showsAsArchived }.map { $0.source.source.classFolder }).sorted() }
 
@@ -427,7 +435,10 @@ final class LibraryController: ObservableObject {
             sessions[id] = closed
         }
         closedSessions.removeObject(forKey: id as NSUUID)
-        if let session = sessions[id], session.record.source.sha256 == record.source.sha256 { return session }
+        if let session = sessions[id], session.record.source.sha256 == record.source.sha256 {
+            await homeworkMarks.mark(session)
+            return session
+        }
         let url = try await store.originalURL(documentID: id)
         guard let pdf = PDFDocument(url: url), !pdf.isLocked, pdf.pageCount == record.pageCount else { throw LibraryError.invalidDocument }
         let pages = try await store.pageManifest(documentID: id)
@@ -444,6 +455,7 @@ final class LibraryController: ObservableObject {
         #endif
         let session = DocumentSession(record: record, pdf: pdf, originalURL: url, pages: pages, drawings: drawings, store: store)
         sessions[id] = session
+        await homeworkMarks.mark(session)
         #if DEBUG
         UITestLaunch.writeUntilKilledIfRequested(in: session)
         #endif

@@ -500,8 +500,10 @@ final class SyntheticMac: @unchecked Sendable {
     }
 
     /// Publishes papers by name with a page count; the same name and page count always gives the same bytes.
-    /// `teachers` are the papers that have a paired Teacher copy too, one page longer.
-    func publish(_ papers: [(name: String, pages: Int)], teachers: Set<String> = [], generatedAt: Date) {
+    /// `teachers` are the papers that have a paired Teacher copy too, one page longer. `homework` is made from each
+    /// paper's entry, as the Mac makes it from its Homework folder (EP248).
+    func publish(_ papers: [(name: String, pages: Int)], teachers: Set<String> = [], generatedAt: Date,
+                 homework: ((ManifestEntry) -> HomeworkInstruction?)? = nil) {
         let copies = papers.map { (name: $0.name, file: $0.name, pages: $0.pages, role: DocumentRole.student) }
             + papers.filter { teachers.contains($0.name) }.map {
                 (name: $0.name, file: $0.name + " answers", pages: $0.pages + 1, role: DocumentRole.teacher)
@@ -521,6 +523,7 @@ final class SyntheticMac: @unchecked Sendable {
         }
         lock.withLock {
             manifest = try! Manifest(version: 2, generatedAt: generatedAt, files: entries)
+            if let homework { manifest = try! manifest!.with(homework: entries.compactMap(homework)) }
             for (paper, data) in built {
                 files[.digest(data)] = data
                 byName[paper.file] = .digest(data)
