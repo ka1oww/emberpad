@@ -63,10 +63,13 @@ final class PageOverlayView: UIView {
     private func fitMarks() {
         guard let marksView else { return }
         let turns = Self.quarterTurns(of: transform)
+        let size = turns % 2 == 0 ? bounds.size : CGSize(width: bounds.height, height: bounds.width)
+        let upright = Self.turn(quarterTurns: (4 - turns) % 4).concatenating(transform)
+        guard marksView.transform != upright || marksView.bounds.size != size || marksView.center != center else { return }
         marksView.transform = .identity
-        marksView.bounds = CGRect(origin: .zero, size: turns % 2 == 0 ? bounds.size : CGSize(width: bounds.height, height: bounds.width))
+        marksView.bounds = CGRect(origin: .zero, size: size)
         marksView.center = center
-        marksView.transform = Self.turn(quarterTurns: (4 - turns) % 4).concatenating(transform)
+        marksView.transform = upright
     }
 
     override func layoutSubviews() {
