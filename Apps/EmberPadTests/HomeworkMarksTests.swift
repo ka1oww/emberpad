@@ -242,15 +242,17 @@ final class HomeworkMarksTests: XCTestCase {
 
     /// A worksheet left open past a lesson's end changes by itself.
     func testTheNextLessonsMarksComeWhenThisOneEnds() async throws {
-        let marks = HomeworkMarks(defaults: defaults)
+        clock = start
+        let marks = HomeworkMarks(defaults: defaults, now: { [unowned self] in clock })
         let sheet = try await worksheet([Page(), Page()], marks: marks)
-        let ends = Date().addingTimeInterval(1.5)
+        let ends = start.addingTimeInterval(1)
         try marks.take([instruction(sheet, [mark(sheet, page: 0)], begins: ends.addingTimeInterval(-3_600)),
                         instruction(sheet, [mark(sheet, page: 1)], letter: "b", begins: ends)])
         let session = try await sheet.library.open(sheet.id)
         XCTAssertEqual(session.homeworkMarks.keys.sorted(), [0])
+        // Only the lesson's end timer looks again: nothing else refreshes before the clock passes the end.
+        clock = ends
         try await wait { session.homeworkMarks.keys.sorted() == [1] }
-        XCTAssertGreaterThanOrEqual(Date(), ends)
     }
 
     /// The whole way: the Mac lists homework, the iPad syncs, and a new version of the worksheet starts without the old
