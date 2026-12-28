@@ -321,12 +321,13 @@ public struct WireServerSession: Sendable {
         return true
     }
 
-    /// The manifest as this peer may see it: the imports list (EP165) only from version 6 and its folders (EP242) only
-    /// from version 7. An older iPad files the manifest without the keys it does not know, so sending it one would
+    /// The manifest as this peer may see it: the imports list (EP165) only from version 6, its folders (EP242) only
+    /// from version 7 and the homework list (EP247) only from version 8. An older iPad files the manifest without the keys it does not know, so sending it one would
     /// leave its digest never matching the Mac's and make it sync again at every check.
     private func servedManifestJSON() throws -> Data {
         var manifest = try provider.manifest()
         if case .ready(let version) = phase {
+            if version < WireProtocol.homeworkVersion, manifest.homework != nil { manifest = try manifest.with(homework: nil) }
             if version < WireProtocol.importsVersion, manifest.imports != nil {
                 manifest = try manifest.with(imports: nil)
             } else if version < WireProtocol.importFoldersVersion {
