@@ -210,8 +210,9 @@ public struct DeliveryReport: Equatable, Sendable {
     public var refused: [SourcePath: String] = [:]
     /// Archives held back because the delivery was not complete.
     public var archivesDeferred = 0
-    /// Worksheets whose new bytes are here and wait for `ConfirmedInkQueue`: ones with ink, and open ones, which are
-    /// in `refused` as well. Nothing about them has changed.
+    /// Worksheets whose new bytes are here and wait for `ConfirmedInkQueue`: ones with ink, and open ones. Only an
+    /// in-place replace that the library refused as in use is also in `refused`; the others are here alone. Nothing
+    /// about them has changed.
     public var waiting: [WaitingReplacement] = []
 
     /// Every copy the plan needed arrived, matched its hash and was filed, or only waits for the Mac to confirm its ink.
