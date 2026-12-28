@@ -280,11 +280,16 @@ public struct Manifest: Equatable, Codable, Sendable {
     /// Outbox, so the nightly Inbox copy never carries it. Encoded only when present, so a manifest without it keeps
     /// exactly the bytes it had.
     public let imports: [ImportOffer]?
+    /// EP247: the homework questions of coming lessons, in lesson order. Like `imports`, only a sync server adds them,
+    /// only for an iPad at protocol version 8, and they are encoded only when present.
+    public let homework: [HomeworkInstruction]?
 
-    public init(version: Int = 1, generatedAt: Date, files: [ManifestEntry], imports: [ImportOffer]? = nil) throws {
+    public init(version: Int = 1, generatedAt: Date, files: [ManifestEntry], imports: [ImportOffer]? = nil,
+                homework: [HomeworkInstruction]? = nil) throws {
         guard Self.supportedVersions.contains(version), generatedAt.timeIntervalSince1970.isFinite,
               Set(files.map(\.source)).count == files.count,
-              Set((imports ?? []).map(\.place)).count == (imports ?? []).count else { throw LibraryError.invalidManifest }
+              Set((imports ?? []).map(\.place)).count == (imports ?? []).count,
+              Self.areValid(homework ?? [], in: files) else { throw LibraryError.invalidManifest }
         if version == 1 {
             guard files.allSatisfy({ $0.publication == nil }) else { throw LibraryError.invalidManifest }
         } else {
@@ -295,11 +300,17 @@ public struct Manifest: Equatable, Codable, Sendable {
         self.generatedAt = generatedAt
         self.files = files
         self.imports = imports
+        self.homework = homework
     }
 
     /// The same manifest with `imports` in place of its own list.
     public func with(imports: [ImportOffer]?) throws -> Manifest {
-        try Manifest(version: version, generatedAt: generatedAt, files: files, imports: imports)
+        try Manifest(version: version, generatedAt: generatedAt, files: files, imports: imports, homework: homework)
+    }
+
+    /// The same manifest with `homework` in place of its own list.
+    public func with(homework: [HomeworkInstruction]?) throws -> Manifest {
+        try Manifest(version: version, generatedAt: generatedAt, files: files, imports: imports, homework: homework)
     }
 
     /// EP242: the manifest for an iPad from before import folders, which files every offer under Imports: each offer
@@ -320,12 +331,13 @@ public struct Manifest: Equatable, Codable, Sendable {
         })
     }
 
-    enum CodingKeys: String, CodingKey { case version, generatedAt, files, imports }
+    enum CodingKeys: String, CodingKey { case version, generatedAt, files, imports, homework }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         try self.init(version: c.decode(Int.self, forKey: .version), generatedAt: c.decode(Date.self, forKey: .generatedAt),
                       files: c.decode([ManifestEntry].self, forKey: .files),
-                      imports: c.decodeIfPresent([ImportOffer].self, forKey: .imports))
+                      imports: c.decodeIfPresent([ImportOffer].self, forKey: .imports),
+                      homework: c.decodeIfPresent([HomeworkInstruction].self, forKey: .homework))
     }
 }
 

@@ -144,7 +144,7 @@ struct PDFImportTests {
         let provider = ImportsContentProvider(base: base, imports: folder)
 
         var current = SessionPair(serving: provider)
-        #expect(current.client.version == WireProtocol.importFoldersVersion && current.client.supportsImports)
+        #expect(current.client.version == WireProtocol.homeworkVersion && current.client.supportsImports)
         let (id, request) = try current.client.requestManifest(now: wireT0)
         guard case .manifest(id, let served)? = current.toClient(current.toServer(request)).events.first else {
             Issue.record("no manifest")
