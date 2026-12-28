@@ -392,6 +392,7 @@ struct HomeworkFolderTests {
             let sync = try await iPad.sync(mac)
             #expect(sync.isComplete && sync.filesNeeded == 0, "only the list is fetched")
             #expect(try iPad.homework()?.count == expected, comment)
+            #expect(try sync.homework == iPad.homework(), "the app is told the list it was sent")
             for _ in 0..<2 { #expect(try await iPad.isSettled(mac), comment) }
             #expect(try await iPad.store.documents() == library, "nothing on the iPad changes yet")
         }
@@ -628,7 +629,7 @@ private struct HomeworkIPad {
         return result
     }
 
-    /// The homework list the iPad now holds, read as step 3 will read it.
+    /// The homework list the iPad now holds, as it was filed.
     func homework() throws -> [HomeworkInstruction]? { try folder.delivery()?.manifest.homework }
 
     /// The iPad's minute check: the digest the Mac answers equals the delivery the library last filed.

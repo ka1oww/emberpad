@@ -128,6 +128,9 @@ public struct LibrarySyncDownload: Equatable, Sendable {
     public var imports: [ImportOffer] = []
     /// EP165: PDFs from the Mac's Imports folder that did not arrive; they are asked for again on the next sync.
     public var importsFailed = 0
+    /// EP248: which questions are homework, as the Mac lists them beside the library (`Manifest.homework`); nil when it
+    /// lists none, or is from before protocol version 8. Never part of `isComplete`.
+    public var homework: [HomeworkInstruction]? = nil
 
     /// Every PDF the library needed arrived. Says nothing about the backup.
     public var isComplete: Bool { failed.isEmpty }
@@ -455,6 +458,7 @@ public struct LibrarySyncDownloader: Sendable {
             result.macVersion = session.version ?? negotiatedVersion
             result.imports = importsArrived
             result.importsFailed = importsFailed
+            result.homework = manifest.homework
             return result
         }
 
