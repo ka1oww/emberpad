@@ -412,6 +412,172 @@ struct EmberLibrarySourceTests {
         #expect(actions.filter { if case .replace = $0 { true } else { false } }.count == 1)
     }
 
+    // MARK: A moved worksheet is never listed twice (EP245)
+
+    /// Where the manifest lists each copy, for one look at what stayed and what went.
+    private func paths(_ snapshot: LibrarySnapshot) -> Set<String> { Set(snapshot.manifest.files.map(\.source.key)) }
+
+    @Test func aMovedFileWithTheSameBytesDropsItsOldPath() throws {
+        let tree = try SyntheticDriveTree(); defer { tree.remove() }
+        try tree.write("EMBER MATH/Topic/Synthetic Sheet.pdf", "questions")
+        try tree.write("EMBER MATH/Topic/Synthetic Sheet (Teacher).pdf", "answers")
+        let first = try read(tree)
+
+        try tree.delete("EMBER MATH/Topic/Synthetic Sheet.pdf")
+        try tree.delete("EMBER MATH/Topic/Synthetic Sheet (Teacher).pdf")
+        try tree.write("EMBER MATH/Topic/Week 1/Renamed Sheet.pdf", "questions")
+        try tree.write("EMBER MATH/Topic/Week 1/Renamed Sheet (Teacher).pdf", "answers")
+        let second = try read(tree, previous: first.manifest)
+
+        #expect(paths(second) == ["Math/Topic/Week 1/Renamed Sheet.pdf", "Math/Topic/Week 1/Renamed Sheet (Teacher).pdf"])
+        #expect(second.retained.isEmpty)
+        #expect(Set(second.moved.map(\.source.key)) == ["Math/Topic/Synthetic Sheet.pdf", "Math/Topic/Synthetic Sheet (Teacher).pdf"])
+        // The iPad's own copy follows its bytes, so its ink goes with it and nothing is archived.
+        var local = first.manifest.files.map { DocumentRecord(source: $0, pageCount: 1, importedAt: fixtureDate) }
+        local[0].hasInk = true
+        let actions = try DiffPlanner.plan(remote: second.manifest, local: local, now: fixtureDate)
+        #expect(actions.count == 2 && actions.allSatisfy { if case .relink = $0 { true } else { false } })
+    }
+
+    @Test func aMovedFileWithNewBytesDropsItsOldPathByItsWholeName() throws {
+        let tree = try SyntheticDriveTree(); defer { tree.remove() }
+        try tree.write("EMBER MATH/Topic/Synthetic Sheet.pdf", "old questions")
+        let first = try read(tree)
+        try tree.delete("EMBER MATH/Topic/Synthetic Sheet.pdf")
+        try tree.write("EMBER MATH/Topic/Week 1/Synthetic Sheet.pdf", "new questions")
+        #expect(paths(try read(tree, previous: first.manifest)) == ["Math/Topic/Week 1/Synthetic Sheet.pdf"])
+    }
+
+    @Test func oldPathsCarriedByAnEarlierPrepareAreDroppedByTheirBytes() throws {
+        let tree = try SyntheticDriveTree(); defer { tree.remove() }
+        try tree.write("EMBER MATH/A/Synthetic Sheet.pdf", "questions")
+        let old = try read(tree).manifest.files
+        try tree.delete("EMBER MATH/A/Synthetic Sheet.pdf")
+        try tree.write("EMBER MATH/B/Synthetic Sheet.pdf", "questions")
+        // The list an older Companion left behind: the new path and the old one, side by side.
+        let both = try Manifest(version: 2, generatedAt: fixtureDate, files: try read(tree).manifest.files + old)
+        #expect(both.files.count == 2)
+        #expect(paths(try read(tree, previous: both)) == ["Math/B/Synthetic Sheet.pdf"])
+    }
+
+    @Test func aWorksheetFiledOneFolderDownDropsAnOldPathThatWasAlreadyListedBesideIt() throws {
+        let tree = try SyntheticDriveTree(); defer { tree.remove() }
+        try tree.write("EMBER MATH/Topic/Synthetic Sheet.pdf", "old questions")
+        try tree.write("EMBER MATH/Synthetic Loose.pdf", "one")
+        let old = try read(tree).manifest.files
+        try tree.delete("EMBER MATH/Topic/Synthetic Sheet.pdf")
+        try tree.delete("EMBER MATH/Synthetic Loose.pdf")
+        try tree.write("EMBER MATH/Topic/Week 1/Synthetic Sheet.pdf", "new questions")
+        try tree.write("EMBER MATH/Topic/Synthetic Loose.pdf", "two")
+        let both = try Manifest(version: 2, generatedAt: fixtureDate, files: try read(tree).manifest.files + old)
+        // Every folder is below the subject's own folder, so that says nothing: the loose one stays.
+        #expect(paths(try read(tree, previous: both)) == ["Math/Topic/Week 1/Synthetic Sheet.pdf", "Math/Topic/Synthetic Loose.pdf",
+                                                          "Math/Synthetic Loose.pdf"])
+    }
+
+    @Test func aNameThatOnlyLooksAlikeIsNotADouble() throws {
+        let tree = try SyntheticDriveTree(); defer { tree.remove() }
+        try tree.write("EMBER MATH/A/Synthetic Paper 2.pdf", "paper two")
+        let first = try read(tree)
+        try tree.delete("EMBER MATH/A/Synthetic Paper 2.pdf")
+        try tree.write("EMBER MATH/B/Synthetic Paper.pdf", "paper one")
+        try tree.write("EMBER PHYSICS/B/Synthetic Paper 2.pdf", "another subject")
+        let second = try read(tree, previous: first.manifest)
+        #expect(paths(second).contains("Math/A/Synthetic Paper 2.pdf"))
+        #expect(second.retained.map(\.reason) == [.sourceVanished])
+        #expect(second.moved.isEmpty)
+    }
+
+    @Test func anOldSyllabusOrPutAwayFileIsNotADoubleByItsNameAlone() throws {
+        for shelf in ["9999 (OLD SYLLABUS - SYNTH)", "Syllabus 9999", "OLD PACKAGE (2026-01-01)", "_replaced 2026-01-01"] {
+            for (gone, stays) in [("\(shelf)/Synthetic Sheet.pdf", "Topic/Synthetic Sheet.pdf"),
+                                  ("Topic/Synthetic Sheet.pdf", "\(shelf)/Synthetic Sheet.pdf")] {
+                let tree = try SyntheticDriveTree(); defer { tree.remove() }
+                try tree.write("EMBER CHEMISTRY/" + gone, "one syllabus")
+                let first = try read(tree)
+                try tree.delete("EMBER CHEMISTRY/" + gone)
+                try tree.write("EMBER CHEMISTRY/" + stays, "the other syllabus")
+                #expect(paths(try read(tree, previous: first.manifest)) == ["Chemistry/" + gone, "Chemistry/" + stays])
+            }
+        }
+    }
+
+    @Test func aNameUsedInMoreThanOneFolderSaysNothing() throws {
+        let tree = try SyntheticDriveTree(); defer { tree.remove() }
+        try tree.write("EMBER MATH/A/Notes.pdf", "a notes")
+        try tree.write("EMBER MATH/B/Notes.pdf", "b notes")
+        let first = try read(tree)
+
+        // Folder A is not there this time (Drive is half there): B's Notes was always another worksheet.
+        try tree.delete("EMBER MATH/A")
+        #expect(paths(try read(tree, previous: first.manifest)) == ["Math/A/Notes.pdf", "Math/B/Notes.pdf"])
+
+        // Both went and one new Notes came: which of the two moved cannot be told, so both stay.
+        try tree.delete("EMBER MATH/B")
+        try tree.write("EMBER MATH/C/Notes.pdf", "c notes")
+        #expect(paths(try read(tree, previous: first.manifest)) == ["Math/A/Notes.pdf", "Math/B/Notes.pdf", "Math/C/Notes.pdf"])
+    }
+
+    @Test func oneOldNameWithTwoNewPathsStays() throws {
+        let tree = try SyntheticDriveTree(); defer { tree.remove() }
+        try tree.write("EMBER MATH/A/Notes.pdf", "a notes")
+        let first = try read(tree)
+        try tree.delete("EMBER MATH/A")
+        try tree.write("EMBER MATH/B/Notes.pdf", "b notes")
+        try tree.write("EMBER MATH/C/Notes.pdf", "c notes")
+        #expect(paths(try read(tree, previous: first.manifest)) == ["Math/A/Notes.pdf", "Math/B/Notes.pdf", "Math/C/Notes.pdf"])
+    }
+
+    @Test func aTeacherCopyIsNotADoubleOfAStudentCopy() throws {
+        let tree = try SyntheticDriveTree(); defer { tree.remove() }
+        try tree.write("EMBER MATH/A/Synthetic Sheet.pdf", "questions")
+        try tree.write("EMBER MATH/A/Synthetic Sheet (Teacher).pdf", "answers")
+        let first = try read(tree)
+        // Only the Student copy moved. The Teacher copy has gone with nothing in its place, so it stays.
+        try tree.delete("EMBER MATH/A")
+        try tree.write("EMBER MATH/B/Synthetic Sheet.pdf", "questions")
+        let second = try read(tree, previous: first.manifest)
+        #expect(paths(second) == ["Math/B/Synthetic Sheet.pdf", "Math/A/Synthetic Sheet (Teacher).pdf"])
+        #expect(second.retained.map(\.entry.role) == [.teacher])
+    }
+
+    @Test func anUnreadableOrHeldBackFileIsCarriedEvenBesideItsDouble() throws {
+        let tree = try SyntheticDriveTree(); defer { tree.remove() }
+        try tree.write("EMBER MATH/A/Synthetic Sheet.pdf", "questions")
+        try tree.write("EMBER MATH/Folder/Synthetic Other.pdf", "other questions")
+        let first = try read(tree)
+        try tree.write("EMBER MATH/B/Synthetic Sheet.pdf", "questions")
+        try tree.write("EMBER MATH/B/Synthetic Other.pdf", "other questions")
+        try tree.lock("EMBER MATH/A/Synthetic Sheet.pdf")
+        try tree.lock("EMBER MATH/Folder")
+        let second = try read(tree, previous: first.manifest)
+        try tree.unlock("EMBER MATH/Folder")
+        #expect(second.retained.map(\.reason) == [.sourceUnreadable, .sourceUnreadable])
+        #expect(second.manifest.files.count == 4 && second.moved.isEmpty)
+    }
+
+    @Test func twoVanishedDoublesNeverStandInForEachOther() throws {
+        let tree = try SyntheticDriveTree(); defer { tree.remove() }
+        try tree.write("EMBER MATH/A/Synthetic Sheet.pdf", "questions")
+        try tree.write("EMBER MATH/B/Synthetic Sheet.pdf", "questions")
+        try tree.write("EMBER MATH/C/Synthetic Kept.pdf", "kept")
+        let first = try read(tree)
+        try tree.delete("EMBER MATH/A")
+        try tree.delete("EMBER MATH/B")
+        #expect(paths(try read(tree, previous: first.manifest)) == paths(first))
+    }
+
+    @Test func anEmptyDriveFolderCarriesEverything() throws {
+        let tree = try SyntheticDriveTree(); defer { tree.remove() }
+        try tree.write("EMBER MATH/A/Synthetic Sheet.pdf")
+        try tree.write("EMBER PHYSICS/A/Synthetic Sheet.pdf")
+        let first = try read(tree)
+        try tree.delete("EMBER MATH")
+        try tree.delete("EMBER PHYSICS")
+        let second = try read(tree, previous: first.manifest)
+        #expect(paths(second) == paths(first) && second.moved.isEmpty)
+    }
+
     @Test func aMissingOrSymlinkedRootFailsTheReadAndSymlinksBelowAreNotFollowed() throws {
         let tree = try SyntheticDriveTree(); defer { tree.remove() }
         try tree.write("EMBER CHEMISTRY/Topic/Synthetic Paper.pdf")
@@ -645,6 +811,39 @@ struct EmberLibrarySourceTests {
         #expect(second.retained.isEmpty)
         #expect(second.manifest.files.map(\.role) == [.teacher])
         #expect(second.misses.map(\.reason) == [.studentMatchesTeacher])
+    }
+
+    /// EP245, opt-in: what this read drops from a saved manifest over a real EMBER folder, read-only. Only counts are
+    /// printed. EMBERPAD_MOVED_DRY_RUN_MANIFEST is the saved manifest, EMBERPAD_MOVED_DRY_RUN_CLEARED a JSON list of
+    /// the entries taken off by hand, and EMBERPAD_LIBRARY_DRY_RUN_ROOT the folder.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["EMBERPAD_MOVED_DRY_RUN_MANIFEST"] != nil))
+    func movedDryRunOnARealFolder() throws {
+        let env = ProcessInfo.processInfo.environment
+        let path = env["EMBERPAD_LIBRARY_DRY_RUN_ROOT"] ?? "discover"
+        let root = try path == "discover" ? #require(EmberLibrarySource.discoverDriveRoot()) : URL(fileURLWithPath: path, isDirectory: true)
+        let aliases = try env["EMBERPAD_LIBRARY_DRY_RUN_ALIASES"].map { try ClassAliasTable.load(from: URL(fileURLWithPath: $0)) } ?? .empty
+        let saved = try ManifestCodec.decode(Data(contentsOf: URL(fileURLWithPath: #require(env["EMBERPAD_MOVED_DRY_RUN_MANIFEST"]))))
+        let cleared = try env["EMBERPAD_MOVED_DRY_RUN_CLEARED"].map {
+            Set(try ManifestCodec.decoder().decode([ManifestEntry].self, from: Data(contentsOf: URL(fileURLWithPath: $0))).map(\.identity))
+        } ?? []
+        let source = EmberLibrarySource(root: root, aliases: aliases)
+        func report(_ name: String, _ previous: Manifest) throws -> LibrarySnapshot {
+            let snapshot = try source.read(previous: previous)
+            let delivered = snapshot.documents.map(\.entry)
+            let hashes = Set(delivered.map { "\($0.sha256.rawValue)/\($0.role.rawValue)" })
+            let moved = Set(snapshot.moved.map(\.identity))
+            let kept = Dictionary(snapshot.retained.filter { cleared.contains($0.entry.identity) }.map { ($0.reason.rawValue, 1) }, uniquingKeysWith: +)
+            print("MOVED \(name) previous=\(previous.files.count) delivered=\(delivered.count) dropped=\(moved.count) " +
+                  "byBytes=\(snapshot.moved.filter { hashes.contains("\($0.sha256.rawValue)/\($0.role.rawValue)") }.count) " +
+                  "byHand=\(cleared.count) both=\(moved.intersection(cleared).count) onlyHere=\(moved.subtracting(cleared).count) " +
+                  "onlyByHand=\(cleared.subtracting(moved).count) keptOfByHand=\(kept.sorted { $0.key < $1.key }) " +
+                  "retained=\(Dictionary(snapshot.retained.map { ($0.reason.rawValue, 1) }, uniquingKeysWith: +).sorted { $0.key < $1.key })")
+            return snapshot
+        }
+        let snapshot = try report("saved-list", saved)
+        // As the read on the day of the move would have been: the new paths were not on the list yet.
+        let now = Set(snapshot.documents.map(\.entry.identity))
+        _ = try report("day-of-move", Manifest(version: 2, generatedAt: saved.generatedAt, files: saved.files.filter { !now.contains($0.identity) }))
     }
 
     // MARK: Read-only dry run on a real folder (opt-in)
