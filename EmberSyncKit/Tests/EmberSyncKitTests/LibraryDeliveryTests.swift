@@ -248,13 +248,25 @@ struct LibraryDeliveryTests {
         #expect(documents.contains { $0.source.source.relativePath == "Synthetic Chemistry Sheet.pdf" })
         #expect(!documents.contains { $0.subject == "Physics" })
 
-        // The rest arrives: the inked notes gain a new version beside them, and only now is the booklet archived.
+        // The rest arrives: only now is the booklet archived. The inked notes wait for their ink to be confirmed, with
+        // nothing filed beside them, so the delivery is not recorded as applied.
         try await fixture.deliver()
-        let finished = try await fixture.apply(store, now: fixtureDate.addingTimeInterval(2 * 86_400))
-        #expect(finished.isComplete && finished.versionsAdded == 1 && finished.imported == 1 && finished.archived == 1)
-        #expect(try await store.document(notes.id).status == .olderVersion)
+        let arrived = try await fixture.apply(store, now: fixtureDate.addingTimeInterval(2 * 86_400))
+        #expect(!arrived.isComplete && arrived.versionsAdded == 0 && arrived.imported == 1 && arrived.archived == 1)
+        #expect(arrived.waiting.map(\.documentID) == [notes.id] && arrived.missing.isEmpty && arrived.refused.isEmpty)
+        #expect(try await store.documents().filter { $0.subject == "Math" } == [keptNotes])
         #expect(try await store.drawing(documentID: notes.id, page: 0) == Data("synthetic-ink".utf8))
         #expect(try await store.documents().first { $0.subject == "Booklets" }?.status == .archived)
+        #expect(try await store.appliedDeliveryDigest() == firstReceipt)
+
+        // Confirmed: the notes are replaced where they are, and the next apply has nothing left to do but record it.
+        let confirmed = ConfirmedInk(documentID: notes.id, inkHash: try await store.inkSnapshot(documentID: notes.id).hash)
+        try await LibraryDeliveryApplier.replace(arrived.waiting[0], confirmed: confirmed, in: store, pageCount: { _ in 1 })
+        #expect(try await fixture.apply(store, now: fixtureDate.addingTimeInterval(2 * 86_400)).isComplete)
+        let revised = try await store.document(notes.id)
+        #expect(revised.source.sha256 == hash("revised synthetic notes") && !revised.hasInk && revised.status == .current)
+        #expect(try await store.documents().filter { $0.subject == "Math" }.count == 1)
+        #expect(try await store.appliedDeliveryDigest() != firstReceipt)
     }
 
     @Test(arguments: LibraryDeliveryRoute.allCases)

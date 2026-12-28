@@ -325,7 +325,7 @@ struct GridNotebookTests {
 private extension SyncAction {
     func names(_ id: UUID) -> Bool {
         switch self {
-        case .unchanged(let d), .archive(let d), .replace(let d, _, _), .relink(let d, _): d == id
+        case .unchanged(let d), .archive(let d), .replace(let d, _, _), .replaceAfterBackup(let d, _, _), .relink(let d, _): d == id
         case .addVersion(let d, _): d == id
         case .importNew: false
         }

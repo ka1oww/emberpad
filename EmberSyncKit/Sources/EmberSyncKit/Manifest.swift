@@ -4,7 +4,8 @@ import CryptoKit
 public enum LibraryError: Error, LocalizedError, Sendable, Equatable {
     case invalidPath, invalidHash, invalidManifest, invalidDocument, documentMissing, pageOutOfRange, hashMismatch, documentInUse
     case folderNameCollision
-    case inkProtected, teacherCopyReadOnly, pageNotRemovable, pageKeepsItsPaper, pageKeepsItsSize, gridNotebookOpen
+    case inkProtected, inkChangedSinceBackup, worksheetReplaced
+    case teacherCopyReadOnly, pageNotRemovable, pageKeepsItsPaper, pageKeepsItsSize, gridNotebookOpen
     public var errorDescription: String? {
         switch self {
         case .folderNameCollision: "A worksheet with this name is already in that folder. Keep both copies?"
@@ -16,7 +17,9 @@ public enum LibraryError: Error, LocalizedError, Sendable, Equatable {
         case .pageOutOfRange: "The drawing page is outside this document."
         case .hashMismatch: "The worksheet changed during import. Please try again."
         case .documentInUse: "Close the open worksheet before filing its updated PDF. The delivered copy is kept for the next Inbox check."
-        case .inkProtected: "This worksheet has ink, so it is kept as it is and an update is filed beside it."
+        case .inkProtected: "This worksheet has ink, so its update waits until the Mac has a backup of that ink."
+        case .inkChangedSinceBackup: "This worksheet was written on after its ink was backed up. It is backed up again first."
+        case .worksheetReplaced: "This worksheet was updated from the Mac. Open it again to write on it."
         case .teacherCopyReadOnly: "A Teacher copy keeps its pages as delivered: pages cannot be added, moved, changed or deleted on it."
         case .pageNotRemovable: "Only pages added in Ember Slate can be deleted. The worksheet's own pages stay."
         case .pageKeepsItsPaper: "Only paper pages added in Ember Slate can change template. The worksheet's own pages keep theirs."

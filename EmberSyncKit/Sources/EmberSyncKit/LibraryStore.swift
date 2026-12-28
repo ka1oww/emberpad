@@ -170,7 +170,8 @@ public actor LibraryStore {
 
     /// Files one delivered entry against the current document with the same path and role, using the planner's
     /// same-path rule. It also applies `.importNew` and `.addVersion` actions. Absence of other paths is never
-    /// treated as an archive or a rename.
+    /// treated as an archive or a rename. A delivered worksheet with ink is refused: only `replaceDocument` with the
+    /// Mac's confirmation of that ink changes it (EP245).
     @discardableResult
     public func importPDF(data: Data, entry: ManifestEntry, pageCount: Int, now: Date = Date()) throws -> DocumentRecord {
         try validate(data, entry: entry, pageCount: pageCount)
@@ -183,6 +184,7 @@ public actor LibraryStore {
         case .unchanged: return existing
         case .relink: try relink(documentID: existing.id, entry: entry); return try read(existing.id)
         case .addVersion: return try addVersion(olderDocumentID: existing.id, data: data, entry: entry, pageCount: pageCount, now: now)
+        case .replaceAfterBackup: throw LibraryError.inkProtected
         default: return try replaceDocument(existing.id, data: data, entry: entry, pageCount: pageCount, now: now)
         }
     }
@@ -202,8 +204,8 @@ public actor LibraryStore {
         return try read(record.id)
     }
 
-    /// Applies `.addVersion`: files the new bytes beside an inked current copy, which keeps its ink and bytes and
-    /// becomes the older version.
+    /// Applies `.addVersion`: files the new bytes beside an inked current copy that no delivery brought, which keeps its
+    /// ink and bytes and becomes the older version.
     @discardableResult
     public func addVersion(olderDocumentID: UUID, data: Data, entry: ManifestEntry, pageCount: Int, now: Date = Date()) throws -> DocumentRecord {
         try validate(data, entry: entry, pageCount: pageCount)
@@ -219,20 +221,64 @@ public actor LibraryStore {
         return try refreshedPairs(record.id)
     }
 
-    /// Applies `.replace`: swaps an uninked document's bytes in place, keeping its id and retaining the previous
-    /// folder for 30 days. An inked document is never replaced.
+    /// Applies `.replace` and `.replaceAfterBackup`: swaps a document's bytes in place, keeping its id and retaining the
+    /// previous folder, ink and all, for 30 days or more.
+    ///
+    /// A document with ink is replaced only when a delivery brought it and `confirmed` proves the Mac holds the very
+    /// ink it has now (EP245); ink written since that backup throws `inkChangedSinceBackup` and nothing changes. An
+    /// open document is replaced only for a caller that says so with `isOpen`, having stopped its editor's ink first.
     @discardableResult
-    public func replaceDocument(_ documentID: UUID, data: Data, entry: ManifestEntry, pageCount: Int, now: Date = Date()) throws -> DocumentRecord {
+    public func replaceDocument(_ documentID: UUID, data: Data, entry: ManifestEntry, pageCount: Int,
+                                confirmed: ConfirmedInk? = nil, isOpen: Bool = false, now: Date = Date()) throws -> DocumentRecord {
         try validate(data, entry: entry, pageCount: pageCount)
         let existing = try read(documentID)
         guard existing.role == entry.role, existing.status != .olderVersion, !existing.isOutsideDeliveries else { throw LibraryError.invalidDocument }
-        guard !existing.hasInk else { throw LibraryError.inkProtected }
-        guard documentPins[documentID, default: 0] == 0 else { throw LibraryError.documentInUse }
+        guard !existing.hasInk || (confirmed != nil && existing.paperKey != nil) else { throw LibraryError.inkProtected }
+        guard documentPins[documentID, default: 0] == 0 || (isOpen && confirmed != nil) else { throw LibraryError.documentInUse }
+        if let confirmed { try requireSameInk(documentID, as: confirmed) }
         guard try !documents().contains(where: { $0.id != documentID && $0.status == .current && $0.identity == entry.identity })
         else { throw LibraryError.invalidDocument }
         let record = DocumentRecord(id: documentID, source: entry, pageCount: pageCount, importedAt: now)
         try replace(existing, with: record, pdf: data, now: now)
         return try refreshedPairs(documentID)
+    }
+
+    // MARK: Ink confirmed by the Mac (EP245)
+
+    /// Everything an update of this document would take away, as it is saved now.
+    public func inkSnapshot(documentID: UUID) throws -> InkSnapshot {
+        let record = try read(documentID)
+        let manifest = try pageManifest(for: record)
+        var drawings: [Int: Data] = [:]
+        for (index, page) in manifest.pages.enumerated() where page.hasInk {
+            if let data = try readInk(documentID, page.id) { drawings[index] = data }
+        }
+        return try InkSnapshot(record: record, manifest: manifest, drawings: drawings)
+    }
+
+    private func requireSameInk(_ documentID: UUID, as confirmed: ConfirmedInk) throws {
+        guard confirmed.documentID == documentID, try inkSnapshot(documentID: documentID).hash == confirmed.inkHash
+        else { throw LibraryError.inkChangedSinceBackup }
+    }
+
+    /// The older versions a changed delivery left beside its current worksheet before EP245, which now go to Archived.
+    /// A worksheet imported on the iPad that no delivery ever named keeps its older versions.
+    public func olderVersionsToArchive() throws -> [UUID] {
+        let documents = try documents()
+        let delivered = Set(documents.filter { $0.status == .current && $0.paperKey != nil }.map(\.identity))
+        return documents.filter {
+            $0.status == .olderVersion && !$0.isOutsideDeliveries && ($0.paperKey != nil || delivered.contains($0.identity))
+        }.map(\.id)
+    }
+
+    /// Moves an older version to Archived with its ink, once `confirmed` proves the Mac holds that ink too. Nothing is
+    /// deleted. An open one waits.
+    public func archiveOlderVersion(_ confirmed: ConfirmedInk) throws {
+        let record = try read(confirmed.documentID)
+        guard record.status == .olderVersion, !record.isOutsideDeliveries else { throw LibraryError.invalidDocument }
+        guard documentPins[record.id, default: 0] == 0 else { throw LibraryError.documentInUse }
+        try requireSameInk(record.id, as: confirmed)
+        try archive(documentID: record.id)
     }
 
     /// The saved ink of the page at zero-based `page` in reading order (added pages included), if any.
@@ -257,9 +303,11 @@ public actor LibraryStore {
         try saveDrawing(data, documentID: documentID, pageID: manifest.pages[page].id, hasInk: hasInk)
     }
 
-    /// Saves the ink of the page with id `pageID`. Ink follows the page, wherever it moves in the worksheet.
-    public func saveDrawing(_ data: Data, documentID: UUID, pageID: String, hasInk: Bool) throws {
+    /// Saves the ink of the page with id `pageID`. Ink follows the page, wherever it moves in the worksheet. `pdf` is
+    /// the PDF version the ink was drawn on, when the caller knows it: ink never lands on another version (EP245).
+    public func saveDrawing(_ data: Data, documentID: UUID, pageID: String, hasInk: Bool, pdf: ContentHash? = nil) throws {
         var record = try read(documentID)
+        guard pdf == nil || pdf == record.source.sha256 else { throw LibraryError.worksheetReplaced }
         var manifest = try pageManifest(for: record)
         guard let index = manifest.index(of: pageID) else { throw LibraryError.pageOutOfRange }
         // EP177: a Teacher copy takes ink too, once the teacher flips the worksheet to it. Its pages stay as delivered.
@@ -766,6 +814,10 @@ public actor LibraryStore {
         let stageID: UUID
     }
 
+    /// Test hook: called at each step of a replacement, so a test can look at the library as a crash there leaves it.
+    private var replacementStep: (@Sendable (Int) -> Void)?
+    func setReplacementStep(_ step: (@Sendable (Int) -> Void)?) { replacementStep = step }
+
     private func replace(_ old: DocumentRecord, with new: DocumentRecord, pdf: Data, now: Date) throws {
         let journal = Replacement(documentID: old.id, previousID: UUID(), stageID: UUID())
         let stage = root.appendingPathComponent(".staging-" + journal.stageID.uuidString)
@@ -777,13 +829,18 @@ public actor LibraryStore {
         try files.createDirectory(at: stage, withIntermediateDirectories: false)
         try pdf.write(to: stage.appendingPathComponent("original.pdf"), options: .atomic)
         try ManifestCodec.encoder().encode(new).write(to: stage.appendingPathComponent("doc.json"), options: .atomic)
+        replacementStep?(0)
         try ManifestCodec.encoder().encode(journal).write(to: journalURL, options: .atomic)
+        replacementStep?(1)
         do {
             let retention = PreviousVersion(id: journal.previousID, documentID: old.id, expiresAt: now.addingTimeInterval(DiffPlanner.previousRetention))
             // Write retention before the move; recovery never leaves an untracked old version.
             try ManifestCodec.encoder().encode(retention).write(to: folder(old.id).appendingPathComponent("retention.json"), options: .atomic)
+            replacementStep?(2)
             try files.moveItem(at: folder(old.id), to: previous)
+            replacementStep?(3)
             try files.moveItem(at: stage, to: folder(new.id))
+            replacementStep?(4)
             try files.removeItem(at: journalURL)
         } catch {
             try? Self.recoverReplacement(in: root)

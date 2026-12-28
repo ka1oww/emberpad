@@ -248,31 +248,33 @@ public actor InkBackupQueue: InkBackupSource {
     }
 
     private func enqueue(_ record: DocumentRecord) async {
-        var drawings: [Int: Data] = [:]
-        let manifest: PageManifest
-        do {
-            manifest = try await store.pageManifest(documentID: record.id)
-            for (index, page) in manifest.pages.enumerated() where page.hasInk {
-                if let data = try await store.drawing(documentID: record.id, pageID: page.id) { drawings[index] = data }
-            }
-        } catch {
+        guard let snapshot = try? await store.inkSnapshot(documentID: record.id) else {
             skipped += 1
             return
         }
-        guard !drawings.isEmpty,
-              let package = try? InkPackage(record: record, manifest: manifest, drawings: drawings).encoded() else { return }
-        let inkHash = ContentHash.digest(package)
-        if !ledger.holds(record.id, .ink, inkHash: inkHash) {
-            queued.append(InkBackupUpload(header: InkBackupHeader(kind: .ink, record: record), bytes: package, inkHash: inkHash))
+        guard !snapshot.drawings.isEmpty else { return }
+        let made = await uploads(of: snapshot)
+        queued += made.uploads
+        if !made.isComplete { skipped += 1 }
+    }
+
+    /// `snapshot` as its ink package and its flattened PDF, without the ones the ledger says the Mac holds, except those
+    /// in `always`. `isComplete` is false when the flattened PDF was needed and could not be made.
+    func uploads(of snapshot: InkSnapshot, always: Set<InkBackupHeader.Kind> = []) async -> (uploads: [InkBackupUpload], isComplete: Bool) {
+        let record = snapshot.record
+        var uploads: [InkBackupUpload] = []
+        func needs(_ kind: InkBackupHeader.Kind) -> Bool {
+            always.contains(kind) || !ledger.holds(record.id, kind, inkHash: snapshot.hash)
         }
-        if !ledger.holds(record.id, .flattened, inkHash: inkHash) {
-            do {
-                let pdf = try await flatten(record, manifest, drawings)
-                queued.append(InkBackupUpload(header: InkBackupHeader(kind: .flattened, record: record), bytes: pdf, inkHash: inkHash))
-            } catch {
-                skipped += 1
-            }
+        if needs(.ink) {
+            uploads.append(InkBackupUpload(header: InkBackupHeader(kind: .ink, record: record), bytes: snapshot.package,
+                                           inkHash: snapshot.hash))
         }
+        if needs(.flattened) {
+            guard let pdf = try? await flatten(record, snapshot.manifest, snapshot.drawings) else { return (uploads, false) }
+            uploads.append(InkBackupUpload(header: InkBackupHeader(kind: .flattened, record: record), bytes: pdf, inkHash: snapshot.hash))
+        }
+        return (uploads, true)
     }
 }
 
