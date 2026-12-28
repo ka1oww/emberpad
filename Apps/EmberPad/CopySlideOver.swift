@@ -742,7 +742,9 @@ struct CopyPagesView: UIViewRepresentable {
 }
 
 final class CopyPagesPDFView: PDFView, PDFPageOverlayViewProvider {
+    private let session: DocumentSession
     private let drawings: [Int: PKDrawing]
+    private var marksObserver: NSObjectProtocol?
     private var overlays: [Int: PageOverlayView] = [:]
     private var startPage: Int?
     private var scaleObserver: NSObjectProtocol?
@@ -750,6 +752,7 @@ final class CopyPagesPDFView: PDFView, PDFPageOverlayViewProvider {
 
     init(session: DocumentSession, startPage: Int?) {
         let pageCount = session.pdf.pageCount
+        self.session = session
         drawings = Dictionary(uniqueKeysWithValues: (0..<pageCount).map { ($0, session.drawing(on: $0)) })
         self.startPage = startPage
         super.init(frame: .zero)
@@ -766,6 +769,15 @@ final class CopyPagesPDFView: PDFView, PDFPageOverlayViewProvider {
             copy.insert(page, at: copy.pageCount)
         }
         document = copy
+        // EP248: a Student copy here shows the homework marks its own page shows, as they are now.
+        marksObserver = NotificationCenter.default.addObserver(
+            forName: DocumentSession.homeworkMarksDidChange, object: session, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                for (index, overlay) in self.overlays { overlay.homeworkMarks = self.session.homeworkMarks[index] ?? [] }
+            }
+        }
         scaleObserver = NotificationCenter.default.addObserver(forName: .PDFViewScaleChanged, object: self, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -778,6 +790,7 @@ final class CopyPagesPDFView: PDFView, PDFPageOverlayViewProvider {
 
     deinit {
         if let scaleObserver { NotificationCenter.default.removeObserver(scaleObserver) }
+        if let marksObserver { NotificationCenter.default.removeObserver(marksObserver) }
     }
 
     /// Names the page in view, as the worksheet's page pill does.
@@ -820,6 +833,7 @@ final class CopyPagesPDFView: PDFView, PDFPageOverlayViewProvider {
         canvas.maximumSupportedContentVersion = .latest
         canvas.drawing = drawings[index] ?? PKDrawing()
         let overlay = PageOverlayView(inkView: ink)
+        overlay.homeworkMarks = session.homeworkMarks[index] ?? []
         // Read only: touches pass through to the PDF view, so a finger scrolls and Pencil writes nothing.
         overlay.isUserInteractionEnabled = false
         overlays[index] = overlay

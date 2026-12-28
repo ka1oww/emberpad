@@ -55,6 +55,11 @@ final class DocumentSession: ObservableObject {
     private var inFlight: Task<Void, Error>?
     private var inFlightID: UUID?
     var drawingDidChange: ((Int, PKDrawing) -> Void)?
+    /// EP248: the homework marks each page shows, by page index, in the page's displayed space as its ink is. Whatever
+    /// draws the page for the teacher or the class reads them here. They are never ink, never in `pdf` and never saved.
+    private(set) var homeworkMarks: [Int: [CGRect]] = [:]
+    /// Posted, with the session as its object, when `homeworkMarks` changed.
+    static let homeworkMarksDidChange = Notification.Name("EmberPad.DocumentSession.homeworkMarksDidChange")
     /// Told of each page's ink once it is on disk, for tests that time the saves.
     var inkDidSave: ((InkSave) -> Void)?
     var hasUnsavedInk: Bool { !dirty.isEmpty }
@@ -90,6 +95,13 @@ final class DocumentSession: ObservableObject {
         deadline?.cancel()
         deadline = nil
         drawingDidChange = nil
+    }
+
+    /// Shows `homeworkMarks` in place of the ones before, everywhere the worksheet is shown.
+    func show(homeworkMarks: [Int: [CGRect]]) {
+        guard homeworkMarks != self.homeworkMarks else { return }
+        self.homeworkMarks = homeworkMarks
+        NotificationCenter.default.post(name: Self.homeworkMarksDidChange, object: self)
     }
 
     func drawing(on page: Int) -> PKDrawing { drawings[page] ?? PKDrawing() }

@@ -14,6 +14,13 @@ import UIKit
 @MainActor
 final class PageOverlayView: UIView {
     let inkView: PageInkView
+    /// EP248: the page's homework marks, in its displayed space. Their view exists only on a page with some. It lies in
+    /// PDFKit's page view, just below this overlay, and not in the overlay: a layer multiplies only into what its own
+    /// superlayer holds, so from in here the pink would cover the printed label instead of lying behind it.
+    var homeworkMarks: [CGRect] = [] {
+        didSet { if homeworkMarks != oldValue { placeMarks() } }
+    }
+    private(set) var marksView: HomeworkMarksView?
 
     init(inkView: PageInkView) {
         self.inkView = inkView
@@ -29,17 +36,55 @@ final class PageOverlayView: UIView {
         didSet { if transform != oldValue { setNeedsLayout() } }
     }
 
+    override var center: CGPoint {
+        didSet { if center != oldValue, marksView != nil { fitMarks() } }
+    }
+
+    override func didMoveToSuperview() {
+        super.didMoveToSuperview()
+        if !homeworkMarks.isEmpty || marksView != nil { placeMarks() }
+    }
+
+    /// Puts the marks on the page this overlay is on, or takes them away with it.
+    private func placeMarks() {
+        guard let superview, !homeworkMarks.isEmpty else {
+            marksView?.removeFromSuperview()
+            marksView = nil
+            return
+        }
+        let marks = marksView ?? HomeworkMarksView()
+        marks.boxes = homeworkMarks
+        marksView = marks
+        superview.insertSubview(marks, belowSubview: self)
+        fitMarks()
+    }
+
+    /// Lays the marks exactly over the ink view, upright on the page as displayed.
+    private func fitMarks() {
+        guard let marksView else { return }
+        let turns = Self.quarterTurns(of: transform)
+        let size = turns % 2 == 0 ? bounds.size : CGSize(width: bounds.height, height: bounds.width)
+        let upright = Self.turn(quarterTurns: (4 - turns) % 4).concatenating(transform)
+        guard marksView.transform != upright || marksView.bounds.size != size || marksView.center != center else { return }
+        marksView.transform = .identity
+        marksView.bounds = CGRect(origin: .zero, size: size)
+        marksView.center = center
+        marksView.transform = upright
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
         let turns = Self.quarterTurns(of: transform)
         let size = turns % 2 == 0 ? bounds.size : CGSize(width: bounds.height, height: bounds.width)
         let upright = Self.turn(quarterTurns: (4 - turns) % 4)
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
-        guard inkView.transform != upright || inkView.bounds.size != size || inkView.center != center else { return }
-        inkView.transform = .identity
-        inkView.bounds = CGRect(origin: .zero, size: size)
-        inkView.center = center
-        inkView.transform = upright
+        if inkView.transform != upright || inkView.bounds.size != size || inkView.center != center {
+            inkView.transform = .identity
+            inkView.bounds = CGRect(origin: .zero, size: size)
+            inkView.center = center
+            inkView.transform = upright
+        }
+        fitMarks()
     }
 
     /// The quarter turns clockwise `transform` turns by, 0 to 3, read from its angle (PDFKit's carries rounding noise).

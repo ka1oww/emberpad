@@ -1141,6 +1141,7 @@ extension EditorScreen {
             ClassViewFreezeRows(presentation: presentation, present: presentation.present, freeze: presentation.student.freeze)
             // EP209: the recording column over every worksheet, for a talk-over recorded on notes or a worksheet.
             RecordingOutlineRow(setting: .shared)
+            HomeworkMarksRow(marks: library.homeworkMarks)
             exportRows
             NewInkRow()
         } label: {

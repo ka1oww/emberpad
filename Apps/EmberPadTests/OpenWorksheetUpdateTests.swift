@@ -44,7 +44,8 @@ final class OpenWorksheetUpdateTests: XCTestCase {
     private func relaunch() throws {
         store = try LibraryStore(root: root.appendingPathComponent("Library", isDirectory: true))
         let folder = LibrarySyncFolder(root: root.appendingPathComponent("Sync", isDirectory: true))
-        library = LibraryController(store: store, inbox: root.appendingPathComponent("Inbox", isDirectory: true), syncFolder: folder)
+        library = LibraryController(store: store, inbox: root.appendingPathComponent("Inbox", isDirectory: true), syncFolder: folder,
+                                    homeworkMarks: HomeworkMarks(url: root.appendingPathComponent("Homework/kept.json")))
         library.quietAfterInk = 0
         let mac = self.mac!, credential = self.credential
         sync = SyncClient(library: library, folder: folder, credential: { credential }, connect: { _ in try await mac.connect() },
@@ -261,7 +262,76 @@ final class OpenWorksheetUpdateTests: XCTestCase {
         XCTAssertEqual(count, 2)
     }
 
+    /// EP248: homework marks go with the bytes they were made for. The old pages keep theirs for as long as they are
+    /// shown, also when the new version's have come already; the new pages show their own from the start, or none.
+    func testHomeworkMarksChangeWithTheOpenWorksheetsUpdate() async throws {
+        let old = CGRect(x: 40, y: 100, width: 12, height: 12), new = CGRect(x: 120, y: 200, width: 12, height: 12)
+        func publish(pages: Int, after seconds: TimeInterval, marks: [(page: Int, label: CGRect)]) {
+            mac.publish([("sheet", pages)], teachers: ["sheet"], generatedAt: generatedAt.addingTimeInterval(seconds)) { entry in
+                guard entry.role == .student, let paper = entry.paperKey, !marks.isEmpty else { return nil }
+                return try! HomeworkInstruction(
+                    id: "2027-01-15-1600-a", paperKey: paper, sha256: entry.sha256, lessonStart: self.generatedAt,
+                    lessonEnd: self.generatedAt.addingTimeInterval(3_600), clearInkBefore: self.generatedAt,
+                    marks: marks.enumerated().map { number, mark in
+                        try HomeworkMark(question: "\(number + 1)", page: mark.page, top: mark.label.minY,
+                                         label: HomeworkLabel(left: mark.label.minX, top: mark.label.minY, right: mark.label.maxX, bottom: mark.label.maxY))
+                    })
+            }
+        }
+        let ids = try await syncPair()
+        publish(pages: 3, after: 1, marks: [(1, old)])
+        await syncOnce()
+        let flip = try await openEditor(ids.student)
+        try await show(page: 1)
+        try await assertMarks(flip, [1: old], "before the update")
+
+        // The new version and its marks are on the iPad, and the update has to wait.
+        library.holdsUpdates = { true }
+        publish(pages: 5, after: 60, marks: [(1, new), (4, new)])
+        await syncOnce()
+        XCTAssertEqual(library.waitingUpdates.count, 2)
+        XCTAssertEqual(flip.studentSession?.pdf.pageCount, 3)
+        try await assertMarks(flip, [1: old], "while the update waits")
+
+        library.holdsUpdates = { false }
+        await syncOnce()
+        XCTAssertEqual(flip.studentSession?.pdf.pageCount, 5)
+        try await assertMarks(flip, [1: new, 4: new], "updated")
+
+        // The next version has no homework yet, and the Mac lists none for the one before it either.
+        publish(pages: 4, after: 120, marks: [])
+        await syncOnce()
+        XCTAssertEqual(flip.studentSession?.pdf.pageCount, 4)
+        try await assertMarks(flip, [:], "updated without homework")
+        publish(pages: 4, after: 180, marks: [(1, new)])
+        await syncOnce()
+        try await assertMarks(flip, [1: new], "its homework came later")
+
+        await closeEditor()
+        try relaunch()
+        try await assertMarks(openEditor(ids.student), [1: new], "after a relaunch")
+    }
+
     // MARK: - Helpers
+
+    /// The worksheet's session, the page's own view and what the class gets all show `labels` marked, by page, and nothing else.
+    private func assertMarks(_ flip: CopyFlip, _ labels: [Int: CGRect], _ label: String, line: UInt = #line) async throws {
+        await pause(0.5)
+        let session = try XCTUnwrap(flip.studentSession, line: line), page = chrome.currentPage
+        XCTAssertEqual(session.homeworkMarks.keys.sorted(), labels.keys.sorted(), label, line: line)
+        for (page, box) in labels {
+            let marks = session.homeworkMarks[page] ?? []
+            XCTAssertEqual(marks.count, 1, label, line: line)
+            XCTAssertTrue(marks.first.map { $0.contains(box) && box.insetBy(dx: -6, dy: -6).contains($0) } == true, "\(label): \(marks)", line: line)
+        }
+        let renderer = try XCTUnwrap(flip.studentRenderer as? PDFOverlayPageController, line: line)
+        let overlay = try XCTUnwrap(renderer.canvases[page]?.superview?.superview as? PageOverlayView, line: line)
+        XCTAssertEqual(overlay.marksView?.boxes ?? [], session.homeworkMarks[page] ?? [], "\(label), on the page", line: line)
+        let snapshot = try XCTUnwrap(presentation.student.snapshot, line: line)
+        XCTAssertEqual(snapshot.pageIndex, page, label, line: line)
+        XCTAssertEqual(snapshot.homeworkMarks, session.homeworkMarks[page] ?? [], "\(label), for the class", line: line)
+        XCTAssertEqual(flip.teacherSession?.homeworkMarks, [:], "\(label), the Teacher copy", line: line)
+    }
 
     private func assertUntouched(_ flip: CopyFlip, _ session: DocumentSession, _ ids: (student: UUID, teacher: UUID),
                                  line: UInt = #line) async throws {

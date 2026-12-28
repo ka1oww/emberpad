@@ -292,6 +292,8 @@ final class SyncClient: ObservableObject {
                 progress: { progress in Task { @MainActor [weak self] in self?.show(progress, id) } },
                 knownImports: registry.map { url in { LibraryController.knownImportHashes(url) } },
                 whileConnected: { [weak self] download in
+                    // EP248: marks are for exact bytes, so they need nothing filed and can never land on another version.
+                    await self?.takeHomework(from: download, run: id)
                     // File and record the sync first, so nothing about the backup can hold the library up.
                     guard let self, await self.file(download, run: id) else { return nil }
                     await self.library.fileMacImports(download.imports, from: folder)
@@ -325,6 +327,11 @@ final class SyncClient: ObservableObject {
         let queue = ConfirmedInkQueue(store: store, backup: backup, requests: await library.inkClearRequests())
         confirmedInk = queue
         return queue
+    }
+
+    private func takeHomework(from download: LibrarySyncDownload, run id: Int) {
+        guard runID == id, !Task.isCancelled else { return }
+        library.homeworkMarks.take(download.homework)
     }
 
     /// The last run whose download the library filed completely.

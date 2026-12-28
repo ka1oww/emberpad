@@ -347,7 +347,7 @@ The student view's page snapshot can only be built through `StudentSafeDocument`
 
 ### Homework marks for a lesson
 
-Another program on the Mac can say, before a class, which questions of a worksheet are homework (EP247). It writes one JSON file per lesson and worksheet into `~/Library/Application Support/EmberPad/Homework`, beside the Outbox. The Companion only reads those files. It checks them against the library it serves whenever the iPad asks and once a minute otherwise, offers the good ones to the iPad in the manifest, and writes `result.json` in the same folder saying what became of each. The iPad app receives the list and does nothing with it yet.
+Another program on the Mac can say, before a class, which questions of a worksheet are homework (EP247). It writes one JSON file per lesson and worksheet into `~/Library/Application Support/EmberPad/Homework`, beside the Outbox. The Companion only reads those files. It checks them against the library it serves whenever the iPad asks and once a minute otherwise, offers the good ones to the iPad in the manifest, and writes `result.json` in the same folder saying what became of each.
 
 ```json
 {"format": 1, "id": "2027-01-04-1600-a", "made": "2027-01-03T21:00:00+08:00", "confirmed": true,
@@ -368,6 +368,15 @@ Another program on the Mac can say, before a class, which questions of a workshe
 - At most 64 KiB and 200 marks a file, and 100 files, the latest lessons first.
 
 `result.json` lists every file as accepted or refused, with a short code from `HomeworkRefusal.Reason` and the SHA-256 of the bytes it answers for. It is written whole, and only when an answer changes. A refused file never holds up another file or the sync, and is never changed or deleted. A missing folder is not created.
+
+On the iPad (EP248) each question's label gets a baby pink box behind it, on the Student copy of the one worksheet with that paper key and those exact bytes. The class sees them too: on the projector, on the Mac and so in the lesson recording. They are not ink and not in the PDF, so exports, the ink backup and page thumbnails have none.
+
+- The marks shown are those of the lesson on now, else of the next one. After the last lesson they stay until newer ones for that worksheet come: a manifest without them takes nothing away. The iPad keeps them in `Homework/kept.json` in its Application Support folder, outside the library.
+- When a sync updates a worksheet in place (EP245), also an open one, the old pages keep their marks until the new ones take their place, and the new pages show only marks the Mac made for them.
+- A mark follows its page when pages are moved, turned or added on the iPad. An added or duplicated page has none, and neither has a label that is not wholly on the page as shown.
+- A box has a little room round the label, less where other print is near, so it never touches the next label.
+- **Hide homework marks**, in the worksheet's More menu, hides them everywhere at once.
+- New marks reach a worksheet that is open at the next sync, which does not run by itself while a worksheet is open: use Sync now, or leave the app and come back.
 
 ### Present on Mac (EP93)
 
