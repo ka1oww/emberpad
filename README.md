@@ -372,6 +372,7 @@ Another program on the Mac can say, before a class, which questions of a workshe
 On the iPad (EP248) each question's label gets a baby pink box behind it, on the Student copy of the one worksheet with that paper key and those exact bytes. The class sees them too: on the projector, on the Mac and so in the lesson recording. They are not ink and not in the PDF, so exports, the ink backup and page thumbnails have none.
 
 - The marks shown are those of the lesson on now, else of the next one. After the last lesson they stay until newer ones for that worksheet come: a manifest without them takes nothing away. The iPad keeps them in `Homework/kept.json` in its Application Support folder, outside the library.
+- When a sync updates a worksheet in place (EP245), also an open one, the old pages keep their marks until the new ones take their place, and the new pages show only marks the Mac made for them.
 - A mark follows its page when pages are moved, turned or added on the iPad. An added or duplicated page has none, and neither has a label that is not wholly on the page as shown.
 - A box has a little room round the label, less where other print is near, so it never touches the next label.
 - **Hide homework marks**, in the worksheet's More menu, hides them everywhere at once.
