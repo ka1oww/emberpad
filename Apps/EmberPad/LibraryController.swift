@@ -614,13 +614,16 @@ final class LibraryController: ObservableObject {
     }
 
     /// Whether worksheet `id` may change now: its ink is at least `quietAfterInk` old, and if it is open, one editor
-    /// shows it and is ready. The time comes from the saved ink, so it also holds after a tab change or a relaunch.
+    /// shows it and is ready, and nothing else open (its other copy, in the same editor) is being written on either.
+    /// The time comes from the saved ink, so it also holds after a tab change or a relaunch.
     private func mayUpdate(_ id: UUID) async -> Bool {
-        if let saved = try? await store.lastInkSave(documentID: id),
-           (0..<quietAfterInk).contains(Date().timeIntervalSince(saved)) { return false }
+        for written in openWorksheets[id] == nil ? [id] : Array(openWorksheets.keys) {
+            if let saved = try? await store.lastInkSave(documentID: written),
+               (0..<quietAfterInk).contains(Date().timeIntervalSince(saved)) { return false }
+        }
         guard let count = openWorksheets[id] else { return true }
-        guard count == 1, let session = sessions[id], let editor = openEditors[id] else { return false }
-        return !session.hasUnsavedInk && editor.isReady()
+        guard count == 1, sessions[id] != nil, let editor = openEditors[id] else { return false }
+        return !openWorksheets.keys.contains { sessions[$0]?.hasUnsavedInk == true } && editor.isReady()
     }
 
     /// Puts the new PDF in place of the worksheet's old one, whose ink the Mac holds. In an open worksheet the ink is

@@ -159,6 +159,44 @@ final class OpenWorksheetUpdateTests: XCTestCase {
         XCTAssertNil(sync.notice)
     }
 
+    /// Writing on the worksheet also holds back an update of the Teacher copy under it, and the other way round.
+    func testWritingOnOneCopyHoldsBackBoth() async throws {
+        let ids = try await syncPair()
+        let flip = try await openEditor(ids.student)
+        library.quietAfterInk = 300
+        revise()
+        // The new pages arrive; nothing may change yet.
+        library.holdsUpdates = { true }
+        await syncOnce()
+        library.holdsUpdates = { false }
+        for copy in [ClassCopy.student, .teacher] {
+            try ageSavedInk()
+            let ready = await library.inkClearRequests()
+            XCTAssertEqual(Set(ready.map(\.documentID)), [ids.student, ids.teacher])
+            let session = try XCTUnwrap(copy == .student ? flip.studentSession : flip.teacherSession)
+            session.update(Self.ink(at: 150), page: 2)
+            await syncOnce()
+            XCTAssertEqual(flip.studentSession?.pdf.pageCount, 3, "\(copy) was just written on")
+            XCTAssertEqual(flip.teacherSession?.pdf.pageCount, 4, "\(copy) was just written on")
+            XCTAssertEqual(library.waitingUpdates.count, 2)
+        }
+        try ageSavedInk()
+        await syncOnce()
+        XCTAssertEqual(flip.studentSession?.pdf.pageCount, 5)
+        XCTAssertEqual(flip.teacherSession?.pdf.pageCount, 6)
+    }
+
+    /// Makes every saved page of ink look ten minutes old.
+    private func ageSavedInk() throws {
+        let files = FileManager.default.enumerator(at: root.appendingPathComponent("Library"), includingPropertiesForKeys: nil)
+        var aged = 0
+        for case let file as URL in try XCTUnwrap(files) where file.pathExtension == "drawing" {
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -600)], ofItemAtPath: file.path)
+            aged += 1
+        }
+        XCTAssertGreaterThanOrEqual(aged, 2)
+    }
+
     /// A stroke written after the Mac took the ink and before the update: that worksheet keeps every stroke.
     func testInkWrittenAfterTheBackupIsNeverCleared() async throws {
         let ids = try await syncPair()
