@@ -15,6 +15,9 @@ import SwiftUI
 /// EP165: the same server keeps a copy of every PDF imported on the iPad in `~/Documents/Ember Slate Imports`
 /// (`ImportsFolder`, created at launch), and offers the iPad every PDF dropped into that folder. It is a plain local
 /// folder, never the Drive EMBER folder, which the Companion only ever reads.
+///
+/// EP247: the same server offers the iPad the homework questions another program on this Mac wrote for coming lessons
+/// (`HomeworkFolder`), and says in that folder's `result.json` which files it took, whether or not an iPad is near.
 @MainActor
 final class CompanionSyncModel: ObservableObject {
     /// The server's latest status, or nil while there is no pairing and so no server.
@@ -27,6 +30,10 @@ final class CompanionSyncModel: ObservableObject {
     @Published private(set) var backupMessage: String?
     /// EP165: the Ember Slate Imports folder, both ways between the iPad and this Mac.
     let imports: ImportsFolder
+    private let homework: HomeworkFolder
+
+    /// Seconds between two checks of the Homework folder while no iPad asks (EP247).
+    private static let homeworkInterval: TimeInterval = 60
 
     static let backupFolderKey = "EmberPadCompanion.inkBackupFolderPath"
 
@@ -39,9 +46,10 @@ final class CompanionSyncModel: ObservableObject {
     private let presentHost: PresentHost?
 
     init(outbox: LibraryOutbox = LibraryOutbox(), defaults: UserDefaults = .standard, presentHost: PresentHost? = nil,
-         imports: ImportsFolder = ImportsFolder()) {
+         imports: ImportsFolder = ImportsFolder(), homework: HomeworkFolder = HomeworkFolder()) {
         self.outbox = outbox
         self.imports = imports
+        self.homework = homework
         try? imports.prepare()
         self.defaults = defaults
         self.presentHost = presentHost
@@ -61,6 +69,12 @@ final class CompanionSyncModel: ObservableObject {
         backupMessage = message
         backup = CompanionBackupReceiver(InkBackupStore(root: folder))
         refreshOutbox()
+        Task.detached(priority: .utility) { [weak self] in
+            while self != nil {
+                homework.check(serving: OutboxContentProvider(outbox: outbox))
+                try? await Task.sleep(for: .seconds(Self.homeworkInterval))
+            }
+        }
     }
 
     var statusLine: SyncStatusLine { SyncStatusLine(status: status, servingDocuments: servingDocuments) }
@@ -76,8 +90,8 @@ final class CompanionSyncModel: ObservableObject {
             presentHost?.dismiss()
             return
         }
-        let server = SyncServer(credential: credential,
-                                provider: ImportsContentProvider(base: OutboxContentProvider(outbox: outbox), imports: imports),
+        let library = ImportsContentProvider(base: OutboxContentProvider(outbox: outbox), imports: imports)
+        let server = SyncServer(credential: credential, provider: HomeworkContentProvider(base: library, homework: homework),
                                 putReceiver: ImportsRoutingReceiver(imports: imports, others: backup),
                                 presentHost: presentHost) { [weak self] status in
             Task { @MainActor in
