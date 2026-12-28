@@ -271,6 +271,13 @@ public actor LibraryStore {
         }.map(\.id)
     }
 
+    /// When ink was last saved in this document, or nil when it holds none.
+    public func lastInkSave(documentID: UUID) throws -> Date? {
+        try pageManifest(for: try read(documentID)).pages.filter(\.hasInk).compactMap {
+            try? FileManager.default.attributesOfItem(atPath: inkURL(documentID, $0.id).path)[.modificationDate] as? Date
+        }.max()
+    }
+
     /// Moves an older version to Archived with its ink, once `confirmed` proves the Mac holds that ink too. Nothing is
     /// deleted. An open one waits.
     public func archiveOlderVersion(_ confirmed: ConfirmedInk) throws {

@@ -59,7 +59,7 @@ final class DocumentSession: ObservableObject {
     var inkDidSave: ((InkSave) -> Void)?
     var hasUnsavedInk: Bool { !dirty.isEmpty }
 
-    /// Set once a page edit replaced this session. A retired session takes no more ink.
+    /// Set once a page edit, or an update of the worksheet (EP245), replaced this session. A retired session takes no more ink.
     private(set) var isRetired = false
 
     init(record: DocumentRecord, pdf: PDFDocument, originalURL: URL, pages: PageManifest? = nil,
@@ -155,7 +155,8 @@ final class DocumentSession: ObservableObject {
                 // Checked last thing before the write, so ink encoded before a page edit never lands after it (EP239).
                 guard !isRetired else { return }
                 let encoded = CACurrentMediaTime()
-                try await store.saveDrawing(stored.data, documentID: record.id, pageID: entry.id, hasInk: stored.hasInk)
+                try await store.saveDrawing(stored.data, documentID: record.id, pageID: entry.id, hasInk: stored.hasInk,
+                                            pdf: record.source.sha256)
                 inkDidSave?(InkSave(page: value.page, bytes: stored.data.count, began: began, encoded: encoded,
                                     finished: CACurrentMediaTime(), byDeadline: onePass))
                 if pageRevisions[value.page] == value.revision { dirty.remove(value.page) }

@@ -65,6 +65,15 @@ final class LibraryController: ObservableObject {
     /// is opened again rather than a second session made over the same files.
     private let closedSessions = NSMapTable<NSUUID, DocumentSession>.strongToWeakObjects()
     private var failedOperation: FailedOperation?
+    /// EP245: updates that arrived whole and wait for `inkClearRequests`, as the last filing left them.
+    private(set) var waitingUpdates: [WaitingReplacement] = []
+    /// EP245: true when the last `inkClearRequests` left an update out because the worksheet was in use just then.
+    private(set) var updatesWaitForWriting = false
+    /// EP245: true while no worksheet may be updated under its ink: presenting, or recording a lesson.
+    var holdsUpdates: () -> Bool = { false }
+    /// EP245: a worksheet written on more recently than this is still being written on.
+    var quietAfterInk: TimeInterval = 300
+    private var openEditors: [UUID: OpenWorksheetEditor] = [:]
     /// Worksheets open in the editor now, with how many times each is open (EP91).
     private var openWorksheets: [UUID: Int] = [:]
     /// A worksheet is open in the editor. The quiet change check (EP91) leaves the library alone meanwhile.
@@ -566,6 +575,114 @@ final class LibraryController: ObservableObject {
         }
     }
 
+    // MARK: - Updates of worksheets with ink, or open (EP245)
+
+    /// The editor showing worksheet `id` can take an update of it from now on.
+    func editorOpened(_ id: UUID, _ editor: OpenWorksheetEditor) { openEditors[id] = editor }
+
+    /// That editor closed. One opened on the same worksheet since keeps its place.
+    func editorClosed(_ id: UUID, token: UUID) {
+        if openEditors[id]?.token == token { openEditors[id] = nil }
+    }
+
+    /// What this sync may change once the Mac has confirmed the ink: each waiting update that nothing holds back now,
+    /// and each older version still beside its current worksheet, which goes to Archived.
+    func inkClearRequests() async -> [InkClearRequest] {
+        updatesWaitForWriting = false
+        guard !holdsUpdates() else {
+            updatesWaitForWriting = !waitingUpdates.isEmpty
+            return []
+        }
+        var requests: [InkClearRequest] = []
+        for update in waitingUpdates {
+            guard await mayUpdate(update.documentID) else {
+                updatesWaitForWriting = true
+                continue
+            }
+            requests.append(InkClearRequest(documentID: update.documentID) { [weak self] confirmed in
+                guard let self else { throw WorksheetInUse() }
+                try await self.replace(update, confirmed: confirmed)
+            })
+        }
+        for id in (try? await store.olderVersionsToArchive()) ?? [] where openWorksheets[id] == nil {
+            requests.append(InkClearRequest(documentID: id) { [weak self] confirmed in
+                guard let self else { throw WorksheetInUse() }
+                try await self.archiveOlderVersion(confirmed)
+            })
+        }
+        return requests
+    }
+
+    /// Whether worksheet `id` may change now: its ink is at least `quietAfterInk` old, and if it is open, one editor
+    /// shows it and is ready. The time comes from the saved ink, so it also holds after a tab change or a relaunch.
+    private func mayUpdate(_ id: UUID) async -> Bool {
+        if let saved = try? await store.lastInkSave(documentID: id),
+           (0..<quietAfterInk).contains(Date().timeIntervalSince(saved)) { return false }
+        guard let count = openWorksheets[id] else { return true }
+        guard count == 1, let session = sessions[id], let editor = openEditors[id] else { return false }
+        return !session.hasUnsavedInk && editor.isReady()
+    }
+
+    /// Puts the new PDF in place of the worksheet's old one, whose ink the Mac holds. In an open worksheet the ink is
+    /// stopped first, and the editor then shows the new pages. If anything fails, the worksheet is left as it was.
+    private func replace(_ update: WaitingReplacement, confirmed: ConfirmedInk) async throws {
+        let id = update.documentID
+        // The app is leaving the foreground, or class has started since the backup was sent.
+        try Task.checkCancellation()
+        guard !holdsUpdates(), await mayUpdate(id) else { throw WorksheetInUse() }
+        if openWorksheets[id] == nil {
+            for session in [sessions[id], closedSessions.object(forKey: id as NSUUID)] { try await session?.flush() }
+            try await apply(update, confirmed: confirmed, isOpen: false)
+            forgetSession(id)
+        } else {
+            guard let session = sessions[id], let editor = openEditors[id] else { throw WorksheetInUse() }
+            await editor.stopInk()
+            do {
+                try await session.flush()
+                guard try await store.inkSnapshot(documentID: id).hash == confirmed.inkHash, !session.hasUnsavedInk
+                else { throw LibraryError.inkChangedSinceBackup }
+                try await apply(update, confirmed: confirmed, isOpen: true)
+            } catch {
+                editor.resumeInk()
+                throw error
+            }
+            forgetSession(id)
+            await show(id, in: editor)
+        }
+        await refresh()
+    }
+
+    private func apply(_ update: WaitingReplacement, confirmed: ConfirmedInk, isOpen: Bool) async throws {
+        try await LibraryDeliveryApplier.replace(update, confirmed: confirmed, isOpen: isOpen, in: store,
+                                                 read: { try await CoordinatedPDFReader.read($0) }, pageCount: Self.pageCount)
+        waitingUpdates.removeAll { $0 == update }
+    }
+
+    /// Opens the updated worksheet in the editor that showed the old one, unless that editor closed meanwhile.
+    private func show(_ id: UUID, in editor: OpenWorksheetEditor) async {
+        var next: DocumentSession?
+        do { next = try await loadSession(id) } catch { showError(error.localizedDescription) }
+        guard openWorksheets[id] != nil, openEditors[id]?.token == editor.token else {
+            if openWorksheets[id] == nil { sessions[id] = nil }
+            return
+        }
+        editor.show(next)
+    }
+
+    private func archiveOlderVersion(_ confirmed: ConfirmedInk) async throws {
+        try Task.checkCancellation()
+        guard !holdsUpdates() else { throw WorksheetInUse() }
+        try await closedSessions.object(forKey: confirmed.documentID as NSUUID)?.flush()
+        try await store.archiveOlderVersion(confirmed)
+    }
+
+    /// The document's PDF changed: no session over the old one takes or saves ink again.
+    private func forgetSession(_ id: UUID) {
+        sessions.removeValue(forKey: id)?.retire()
+        closedSessions.object(forKey: id as NSUUID)?.retire()
+        closedSessions.removeObject(forKey: id as NSUUID)
+    }
+
     // MARK: - Grid notebooks (EP188)
 
     /// The library's New › Grid Notebook: a notebook of A3 squared paper that lives on this iPad only, filed under
@@ -811,15 +928,14 @@ final class LibraryController: ObservableObject {
     /// Applies the Mac's library delivery through the manifest planner: the newer of the nightly Inbox copy
     /// (`Inbox/EmberLibrary`) and the sync download, both by `LibraryDeliveryApplier.applyNewest`. A delivery that
     /// is still arriving files only the PDFs that arrived intact and archives nothing; the next check finishes it.
-    /// The store's ink rules hold for both: an inked copy gets a new version beside it and an open worksheet waits.
+    /// The ink rules hold for both: a worksheet with ink, or open, stays as it is and waits in `waitingUpdates` until
+    /// a sync has its ink confirmed by the Mac (EP245).
     private func applyLibraryDelivery() async -> PendingDeliveryOutcome? {
         do {
             let outcome = try await LibraryDeliveryApplier.applyNewest(
                 inbox: inbox, sync: syncFolder, to: store, read: { try await CoordinatedPDFReader.read($0) },
-                pageCount: { data in
-                    guard let pdf = PDFDocument(data: data), !pdf.isLocked, pdf.pageCount > 0 else { return nil }
-                    return pdf.pageCount
-                })
+                pageCount: Self.pageCount)
+            waitingUpdates = outcome.report?.waiting ?? []
             guard let report = outcome.report else {
                 if outcome.unreadable[.inbox] != nil {
                     errorMessage = "The Mac library delivery in the Inbox could not be read yet. Nothing was changed."
@@ -828,12 +944,15 @@ final class LibraryController: ObservableObject {
             }
             if outcome.route == .inbox { lastInboxImport = Date() }
             await dropReplacedSessions()
+            // An open worksheet only waits; the sync says so (EP245).
+            let waiting = Set(report.waiting.map(\.entry.source))
+            let refused = report.refused.filter { !waiting.contains($0.key) }
             let next = outcome.route == .sync ? "the next sync" : "the next Inbox check"
             if !report.missing.isEmpty {
                 errorMessage = "The Mac library is still arriving: \(report.missing.count) worksheet(s) not here yet. " +
                     "Nothing was archived; they will be filed on \(next)."
-            } else if let reason = report.refused.values.sorted().first {
-                errorMessage = "\(report.refused.count) worksheet(s) from the Mac library could not be filed yet. " +
+            } else if let reason = refused.values.sorted().first {
+                errorMessage = "\(refused.count) worksheet(s) from the Mac library could not be filed yet. " +
                     "Nothing was archived. " + reason
             }
             return outcome
@@ -843,11 +962,17 @@ final class LibraryController: ObservableObject {
         }
     }
 
+    private nonisolated static func pageCount(_ data: Data) -> Int? {
+        guard let pdf = PDFDocument(data: data), !pdf.isLocked, pdf.pageCount > 0 else { return nil }
+        return pdf.pageCount
+    }
+
     /// Keeps annotated editors alive; only sessions whose document bytes changed are dropped from the cache.
     private func dropReplacedSessions() async {
-        for (id, session) in sessions {
-            guard let record = try? await store.document(id) else { continue }
-            if record.source.sha256 != session.record.source.sha256 { sessions.removeValue(forKey: id) }
+        let closed = (closedSessions.objectEnumerator()?.allObjects as? [DocumentSession]) ?? []
+        for session in Array(sessions.values) + closed {
+            guard let record = try? await store.document(session.record.id) else { continue }
+            if record.source.sha256 != session.record.source.sha256 { forgetSession(record.id) }
         }
     }
 
@@ -859,6 +984,24 @@ final class LibraryController: ObservableObject {
             sessions.removeValue(forKey: record.id)
         }
     }
+}
+
+/// EP245: what an update of an open worksheet needs of the editor showing it.
+struct OpenWorksheetEditor {
+    let token = UUID()
+    /// False while the Pencil is down, ink is landing, a page edit saves, or the worksheet is leaving for another tab.
+    let isReady: @MainActor () -> Bool
+    /// Lands every stroke in flight into the session and takes no more.
+    let stopInk: @MainActor () async -> Void
+    /// The worksheet did not change after all: writing goes on.
+    let resumeInk: @MainActor () -> Void
+    /// Shows the updated worksheet, or stops where it is when it could not be opened (nil).
+    let show: @MainActor (DocumentSession?) -> Void
+}
+
+/// The worksheet is being written on, presented or recorded, so its update waits for a later sync (EP245).
+struct WorksheetInUse: LocalizedError {
+    var errorDescription: String? { "The worksheet is in use." }
 }
 
 enum CoordinatedPDFReader {

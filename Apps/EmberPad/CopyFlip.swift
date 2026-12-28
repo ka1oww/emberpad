@@ -58,9 +58,13 @@ protocol CopyFlipRenderer: WorksheetPageRenderer {
     func clearInkForLessonEnd()
     /// The tool row's tool and Clear Page reach this copy's pages from now on.
     func claimTools()
+    /// EP245: no Pencil is down and every ink change has landed, so the worksheet may be updated under this copy.
+    var isInkSettled: Bool { get }
 }
 
 extension PDFOverlayPageController: CopyFlipRenderer {
+    var isInkSettled: Bool { inkEditsMayLand && !hasPendingInk }
+
     func flipPosition() -> ReadingPosition? {
         ReadingPosition.capture(from: pdfView, pageID: { [session] in session.page(at: $0)?.id }, notesFit: notesFit)
     }
@@ -245,7 +249,7 @@ final class CopyFlip: ObservableObject {
         controller.setStudent(renderer.viewController)
     }
 
-    /// The paired Teacher copy's session and renderer, put under the Student copy, landed on the question in view.
+    /// The paired Teacher copy's session and renderer, on open and after an update of it (EP245), put under the Student copy, landed on the question in view.
     func installTeacher(_ session: DocumentSession, renderer: any CopyFlipRenderer, match: TeacherCopyPageMatch?) {
         teacherSession = session
         teacherRenderer = renderer

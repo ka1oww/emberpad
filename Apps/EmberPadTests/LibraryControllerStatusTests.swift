@@ -12,10 +12,10 @@ final class LibraryControllerStatusTests: XCTestCase {
         let archivedEntry = try entry(classFolder: "Synthetic Class", path: "archived.pdf", key: "paper", bytes: "archived")
         let archived = try await store.importPDF(data: Data("archived".utf8), entry: archivedEntry, pageCount: 1)
         try await store.saveDrawing(Data("ink".utf8), documentID: archived.id, page: 0, hasInk: true)
+        try await store.archive(documentID: archived.id)
         _ = try await store.importPDF(data: Data("current".utf8),
                                      entry: entry(classFolder: "Synthetic Class", path: "archived.pdf", key: "paper", bytes: "current"),
                                      pageCount: 1)
-        try await store.archive(documentID: archived.id)
         let library = LibraryController(store: store, inbox: inbox)
 
         await library.unarchiveDocument(archived.id)

@@ -13,6 +13,11 @@ import EmberSyncKit
 /// flattened PDF (EP-32's export). The backup only reads saved ink. Its outcome has its own notice and time; it can
 /// never fail, undo or delay the library sync it follows, and whatever did not reach the Mac is sent next sync.
 ///
+/// EP245: first in that backup go the worksheets a delivery wants to change but that hold ink or are open, and the older
+/// versions still beside a current worksheet. Each one changes only once the Mac has confirmed that very ink on this
+/// connection (`ConfirmedInkQueue`), and never while the teacher presents, records or writes on it. Then the download is
+/// filed once more, so the sync counts as done. Whatever could not be confirmed stays as it was for the next sync.
+///
 /// EP91: `checkForChanges` is the quiet check `LibraryChangeMonitor` runs about once a minute while EmberPad is in
 /// the foreground. It asks the Mac only for the SHA-256 of its prepared manifest (protocol version 3) and runs the
 /// sync above only when that differs from the manifest the library last filed. It shares the one sync slot, so a
@@ -220,7 +225,8 @@ final class SyncClient: ObservableObject {
             settledDigest = nil
             return .synced
         case .unfiled:
-            settledDigest = digest
+            // An update that only waits for the writing to pause is tried again at the next check (EP245).
+            settledDigest = library.updatesWaitForWriting ? nil : digest
             return .synced
         case .incomplete, .failed:
             return .syncFailed
@@ -259,6 +265,7 @@ final class SyncClient: ObservableObject {
             return .failed
         }
         phase = .connecting
+        confirmedInk = nil
         // A run cancelled by `suspend` must not reset the phase of the run that replaced it.
         defer { if runID == id { phase = .idle } }
         do {
@@ -290,11 +297,14 @@ final class SyncClient: ObservableObject {
                     await self.library.fileMacImports(download.imports, from: folder)
                     guard let backup else { return nil }
                     await self.prepareBackup(run: id)
-                    if let importUploads, (download.macVersion ?? 0) >= WireProtocol.importsVersion {
-                        return ChainedBackupSource([backup, importUploads])
-                    }
-                    return backup
+                    let confirmed = await self.confirmedInkQueue(store, backup)
+                    var sources: [any InkBackupSource] = [confirmed, backup]
+                    if let importUploads, (download.macVersion ?? 0) >= WireProtocol.importsVersion { sources.append(importUploads) }
+                    return ChainedBackupSource(sources)
                 })
+            try Task.checkCancellation()
+            // EP245: with those worksheets changed, the same download files completely.
+            if await confirmedInk?.cleared.isEmpty == false { _ = await file(download, run: id) }
             try Task.checkCancellation()
             if let backup, let report = download.backup { await record(report, skipped: backup.skipped) }
             if !download.isComplete { return .incomplete }
@@ -306,6 +316,15 @@ final class SyncClient: ObservableObject {
             if runID == id { notice = Self.notice(for: error) }
             return .failed
         }
+    }
+
+    /// This run's worksheets that change once their ink is confirmed (EP245).
+    private var confirmedInk: ConfirmedInkQueue?
+
+    private func confirmedInkQueue(_ store: LibraryStore, _ backup: InkBackupQueue) async -> ConfirmedInkQueue {
+        let queue = ConfirmedInkQueue(store: store, backup: backup, requests: await library.inkClearRequests())
+        confirmedInk = queue
+        return queue
     }
 
     /// The last run whose download the library filed completely.
@@ -327,10 +346,18 @@ final class SyncClient: ObservableObject {
             filedRun = id
         } else if !download.isComplete {
             notice = "\(download.failed.count) worksheet(s) did not arrive from the Mac. Nothing was archived; Sync now to finish."
+        } else if !library.waitingUpdates.isEmpty {
+            notice = Self.waitingNotice(library.waitingUpdates.count)
         } else {
             notice = "The Mac library arrived but could not all be filed yet. Close any open worksheet, then Sync now."
         }
         return runID == id && !Task.isCancelled
+    }
+
+    /// Why `count` updated worksheets are not in the library yet (EP245).
+    nonisolated static func waitingNotice(_ count: Int) -> String {
+        "\(count) updated worksheet(s) wait until their ink is backed up on the Mac and you have not written on them for "
+            + "five minutes, nor are presenting or recording. Nothing was changed; the next sync tries again."
     }
 
     /// Saves open worksheets' latest strokes, so the backup reads the ink as it is now.
