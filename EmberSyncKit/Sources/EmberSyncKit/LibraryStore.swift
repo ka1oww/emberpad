@@ -238,7 +238,8 @@ public actor LibraryStore {
         if let confirmed { try requireSameInk(documentID, as: confirmed) }
         guard try !documents().contains(where: { $0.id != documentID && $0.status == .current && $0.identity == entry.identity })
         else { throw LibraryError.invalidDocument }
-        let record = DocumentRecord(id: documentID, source: entry, pageCount: pageCount, importedAt: now)
+        var record = DocumentRecord(id: documentID, source: entry, pageCount: pageCount, importedAt: now)
+        record.clearedLessons = existing.clearedLessons
         try replace(existing, with: record, pdf: data, now: now)
         return try refreshedPairs(documentID)
     }
@@ -273,9 +274,11 @@ public actor LibraryStore {
 
     /// When ink was last saved in this document, or nil when it holds none.
     public func lastInkSave(documentID: UUID) throws -> Date? {
-        try pageManifest(for: try read(documentID)).pages.filter(\.hasInk).compactMap {
-            try? FileManager.default.attributesOfItem(atPath: inkURL(documentID, $0.id).path)[.modificationDate] as? Date
-        }.max()
+        try pageManifest(for: try read(documentID)).pages.filter(\.hasInk).compactMap { inkSaveDate(documentID, $0.id) }.max()
+    }
+
+    private func inkSaveDate(_ id: UUID, _ pageID: String) -> Date? {
+        try? files.attributesOfItem(atPath: inkURL(id, pageID).path)[.modificationDate] as? Date
     }
 
     /// Moves an older version to Archived with its ink, once `confirmed` proves the Mac holds that ink too. Nothing is
@@ -287,6 +290,51 @@ public actor LibraryStore {
         try requireSameInk(record.id, as: confirmed)
         try archive(documentID: record.id)
     }
+
+    /// EP249: takes the old ink off the worksheet for its next lesson, once `confirmed` proves the Mac holds all of it.
+    /// Every page stays, added ones too, in its place and turned as it was; only ink goes. A page that was changed at or
+    /// after `clearInkBefore`, or holds a stroke made then (`newestStroke` reads its date), keeps all its ink.
+    ///
+    /// The cleared worksheet, with the note that this instruction is done, takes the old one's place in one move, and the
+    /// old one is kept aside for 30 days or more, as `replaceDocument` does. An open worksheet is cleared only for a caller
+    /// that says so with `isOpen`, having stopped its editor's ink first. Returns whether any ink went.
+    @discardableResult
+    public func clearInk(for instruction: HomeworkInstruction, _ confirmed: ConfirmedInk, isOpen: Bool = false, now: Date = Date(),
+                         newestStroke: @Sendable (Data) throws -> Date?) throws -> Bool {
+        let old = try read(confirmed.documentID)
+        guard instruction.mayClearInk(of: old, at: now) else { throw LibraryError.invalidDocument }
+        guard documentPins[old.id, default: 0] == 0 || isOpen else { throw LibraryError.documentInUse }
+        let ink = try inkSnapshot(documentID: old.id)
+        guard ink.hash == confirmed.inkHash else { throw LibraryError.inkChangedSinceBackup }
+        var manifest = ink.manifest, new = old
+        var cleared: [String] = []
+        for (index, drawing) in ink.drawings {
+            let page = manifest.pages[index]
+            // A page whose dates cannot be told keeps its ink.
+            guard let changed = inkSaveDate(old.id, page.id), changed < instruction.clearInkBefore,
+                  try newestStroke(drawing).map({ $0 < instruction.clearInkBefore }) ?? true else { continue }
+            cleared.append(page.id)
+            manifest.pages[index].hasInk = false
+            if page.isOriginal, let pdfPage = page.pdfPage { new.inkPages.remove(pdfPage) }
+        }
+        new.clearedLessons = (old.clearedLessons + [instruction.id]).suffix(Self.maximumClearedLessons)
+        guard !cleared.isEmpty else {
+            try write(new)
+            return false
+        }
+        new.hasInk = manifest.hasTeacherContent
+        new.inkClearing = UUID()
+        try swap(old.id, now: now) { stage in
+            try files.copyItem(at: folder(old.id), to: stage)
+            for page in cleared { try files.removeItem(at: stage.appendingPathComponent("ink/\(page).drawing")) }
+            try ManifestCodec.encoder().encode(manifest).write(to: stage.appendingPathComponent("pages.json"), options: .atomic)
+            try ManifestCodec.encoder().encode(new).write(to: stage.appendingPathComponent("doc.json"), options: .atomic)
+        }
+        return true
+    }
+
+    /// Lessons of the last months; an instruction whose lesson has ended clears nothing anyway.
+    private static let maximumClearedLessons = 50
 
     /// The saved ink of the page at zero-based `page` in reading order (added pages included), if any.
     public func drawing(documentID: UUID, page: Int) throws -> Data? {
@@ -311,10 +359,12 @@ public actor LibraryStore {
     }
 
     /// Saves the ink of the page with id `pageID`. Ink follows the page, wherever it moves in the worksheet. `pdf` is
-    /// the PDF version the ink was drawn on, when the caller knows it: ink never lands on another version (EP245).
-    public func saveDrawing(_ data: Data, documentID: UUID, pageID: String, hasInk: Bool, pdf: ContentHash? = nil) throws {
+    /// the PDF version the ink was drawn on, when the caller knows it: ink never lands on another version (EP245), nor on
+    /// this one if old ink was cleared since the caller opened it with `inkClearing` (EP249).
+    public func saveDrawing(_ data: Data, documentID: UUID, pageID: String, hasInk: Bool, pdf: ContentHash? = nil,
+                            inkClearing: UUID? = nil) throws {
         var record = try read(documentID)
-        guard pdf == nil || pdf == record.source.sha256 else { throw LibraryError.worksheetReplaced }
+        guard pdf == nil || (pdf == record.source.sha256 && inkClearing == record.inkClearing) else { throw LibraryError.worksheetReplaced }
         var manifest = try pageManifest(for: record)
         guard let index = manifest.index(of: pageID) else { throw LibraryError.pageOutOfRange }
         // EP177: a Teacher copy takes ink too, once the teacher flips the worksheet to it. Its pages stay as delivered.
@@ -826,27 +876,38 @@ public actor LibraryStore {
     func setReplacementStep(_ step: (@Sendable (Int) -> Void)?) { replacementStep = step }
 
     private func replace(_ old: DocumentRecord, with new: DocumentRecord, pdf: Data, now: Date) throws {
-        let journal = Replacement(documentID: old.id, previousID: UUID(), stageID: UUID())
+        try swap(old.id, now: now) { stage in
+            try files.createDirectory(at: stage, withIntermediateDirectories: false)
+            try pdf.write(to: stage.appendingPathComponent("original.pdf"), options: .atomic)
+            try ManifestCodec.encoder().encode(new).write(to: stage.appendingPathComponent("doc.json"), options: .atomic)
+        }
+    }
+
+    /// Puts the folder `build` makes in the place of document `id`'s, which is kept aside. Wherever the app stops, the
+    /// next launch has the whole old one or the whole new one.
+    private func swap(_ id: UUID, now: Date, build: (URL) throws -> Void) throws {
+        let journal = Replacement(documentID: id, previousID: UUID(), stageID: UUID())
         let stage = root.appendingPathComponent(".staging-" + journal.stageID.uuidString)
         let previousRoot = root.appendingPathComponent(".Previous", isDirectory: true)
         try files.createDirectory(at: previousRoot, withIntermediateDirectories: true)
         try Self.requireDirectory(previousRoot)
         let previous = previousRoot.appendingPathComponent(journal.previousID.uuidString)
         let journalURL = root.appendingPathComponent(".replacement.json")
-        try files.createDirectory(at: stage, withIntermediateDirectories: false)
-        try pdf.write(to: stage.appendingPathComponent("original.pdf"), options: .atomic)
-        try ManifestCodec.encoder().encode(new).write(to: stage.appendingPathComponent("doc.json"), options: .atomic)
+        do { try build(stage) } catch {
+            try? files.removeItem(at: stage)
+            throw error
+        }
         replacementStep?(0)
         try ManifestCodec.encoder().encode(journal).write(to: journalURL, options: .atomic)
         replacementStep?(1)
         do {
-            let retention = PreviousVersion(id: journal.previousID, documentID: old.id, expiresAt: now.addingTimeInterval(DiffPlanner.previousRetention))
+            let retention = PreviousVersion(id: journal.previousID, documentID: id, expiresAt: now.addingTimeInterval(DiffPlanner.previousRetention))
             // Write retention before the move; recovery never leaves an untracked old version.
-            try ManifestCodec.encoder().encode(retention).write(to: folder(old.id).appendingPathComponent("retention.json"), options: .atomic)
+            try ManifestCodec.encoder().encode(retention).write(to: folder(id).appendingPathComponent("retention.json"), options: .atomic)
             replacementStep?(2)
-            try files.moveItem(at: folder(old.id), to: previous)
+            try files.moveItem(at: folder(id), to: previous)
             replacementStep?(3)
-            try files.moveItem(at: stage, to: folder(new.id))
+            try files.moveItem(at: stage, to: folder(id))
             replacementStep?(4)
             try files.removeItem(at: journalURL)
         } catch {

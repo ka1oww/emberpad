@@ -69,6 +69,9 @@ final class LibraryController: ObservableObject {
     private(set) var waitingUpdates: [WaitingReplacement] = []
     /// EP245: true when the last `inkClearRequests` left an update out because the worksheet was in use just then.
     private(set) var updatesWaitForWriting = false
+    /// EP249: true when old ink stayed only because the worksheet was in use at the last sync. The quiet check then tries
+    /// again, also while a worksheet is open; ink the Mac did not take waits for the next sync instead.
+    private(set) var inkClearWaitsForWriting = false
     /// EP245: true while no worksheet may be updated under its ink: presenting, or recording a lesson.
     var holdsUpdates: () -> Bool = { false }
     /// EP245: a worksheet written on more recently than this is still being written on.
@@ -598,11 +601,15 @@ final class LibraryController: ObservableObject {
     }
 
     /// What this sync may change once the Mac has confirmed the ink: each waiting update that nothing holds back now,
-    /// and each older version still beside its current worksheet, which goes to Archived.
+    /// each worksheet whose old ink goes for its next lesson (EP249), and each older version still beside its current
+    /// worksheet, which goes to Archived.
     func inkClearRequests() async -> [InkClearRequest] {
         updatesWaitForWriting = false
+        let homework = await homeworkToClear()
+        inkClearWaitsForWriting = false
         guard !holdsUpdates() else {
             updatesWaitForWriting = !waitingUpdates.isEmpty
+            inkClearWaitsForWriting = !homework.isEmpty
             return []
         }
         var requests: [InkClearRequest] = []
@@ -614,6 +621,16 @@ final class LibraryController: ObservableObject {
             requests.append(InkClearRequest(documentID: update.documentID) { [weak self] confirmed in
                 guard let self else { throw WorksheetInUse() }
                 try await self.replace(update, confirmed: confirmed)
+            })
+        }
+        for (id, instruction) in homework {
+            guard await mayUpdate(id) else {
+                inkClearWaitsForWriting = true
+                continue
+            }
+            requests.append(InkClearRequest(documentID: id) { [weak self] confirmed in
+                guard let self else { throw WorksheetInUse() }
+                try await self.clearOldInk(for: instruction, confirmed: confirmed)
             })
         }
         for id in (try? await store.olderVersionsToArchive()) ?? [] where openWorksheets[id] == nil {
@@ -638,17 +655,66 @@ final class LibraryController: ObservableObject {
         return !openWorksheets.keys.contains { sessions[$0]?.hasUnsavedInk == true } && editor.isReady()
     }
 
-    /// Puts the new PDF in place of the worksheet's old one, whose ink the Mac holds. In an open worksheet the ink is
-    /// stopped first, and the editor then shows the new pages. If anything fails, the worksheet is left as it was.
+    /// Puts the new PDF in place of the worksheet's old one, whose ink the Mac holds.
     private func replace(_ update: WaitingReplacement, confirmed: ConfirmedInk) async throws {
-        let id = update.documentID
+        try await change(confirmed, .update) { isOpen in
+            try await self.apply(update, confirmed: confirmed, isOpen: isOpen)
+            return true
+        }
+    }
+
+    // MARK: Old ink cleared for the next lesson (EP249)
+
+    /// The worksheets whose old ink should go now, each with the instruction that says so.
+    private func homeworkToClear() async -> [(id: UUID, instruction: HomeworkInstruction)] {
+        ((try? await store.documents()) ?? []).compactMap { record in
+            homeworkMarks.instructionToClear(record).map { (record.id, $0) }
+        }
+    }
+
+    /// How many worksheets still have the old ink that should go.
+    func inkClearsLeft() async -> Int { await homeworkToClear().count }
+
+    /// The quiet check goes on with a worksheet open while old ink waits, from when the class view and recording stop.
+    var inkClearIsLookedAtAgain: Bool { inkClearWaitsForWriting && !holdsUpdates() }
+
+    /// Whether a sync now could clear a worksheet that was in use at the last one.
+    func inkClearMayRunNow() async -> Bool {
+        guard inkClearIsLookedAtAgain else { return false }
+        for (id, _) in await homeworkToClear() where await mayUpdate(id) { return true }
+        return false
+    }
+
+    private func clearOldInk(for instruction: HomeworkInstruction, confirmed: ConfirmedInk) async throws {
+        do {
+            try await change(confirmed, .inkCleared) { isOpen in
+                try await self.store.clearInk(for: instruction, confirmed, isOpen: isOpen, now: self.homeworkMarks.now(),
+                                              newestStroke: Self.newestStroke)
+            }
+        } catch {
+            if error is WorksheetInUse || [.inkChangedSinceBackup, .documentInUse].contains(error as? LibraryError) {
+                inkClearWaitsForWriting = true
+            }
+            throw error
+        }
+    }
+
+    /// When the newest stroke of a page's saved ink was made. PencilKit keeps the time with the stroke.
+    nonisolated static func newestStroke(_ ink: Data) throws -> Date? {
+        try PKDrawing(data: ink).strokes.map(\.path.creationDate).max()
+    }
+
+    /// Makes a change that takes ink off a worksheet the Mac holds the ink of. In an open worksheet the ink is stopped
+    /// first, and the editor then shows the pages afresh, unless `apply` says that they did not change. If anything fails,
+    /// the worksheet is left as it was.
+    private func change(_ confirmed: ConfirmedInk, _ change: WorksheetChange, apply: (_ isOpen: Bool) async throws -> Bool) async throws {
+        let id = confirmed.documentID
         // The app is leaving the foreground, or class has started since the backup was sent.
         try Task.checkCancellation()
         guard !holdsUpdates(), await mayUpdate(id) else { throw WorksheetInUse() }
         if openWorksheets[id] == nil {
             for session in [sessions[id], closedSessions.object(forKey: id as NSUUID)] { try await session?.flush() }
-            try await apply(update, confirmed: confirmed, isOpen: false)
-            forgetSession(id)
+            if try await apply(false) { forgetSession(id) }
         } else {
             guard let session = sessions[id], let editor = openEditors[id] else { throw WorksheetInUse() }
             await editor.stopInk()
@@ -656,13 +722,18 @@ final class LibraryController: ObservableObject {
                 try await session.flush()
                 guard try await store.inkSnapshot(documentID: id).hash == confirmed.inkHash, !session.hasUnsavedInk
                 else { throw LibraryError.inkChangedSinceBackup }
-                try await apply(update, confirmed: confirmed, isOpen: true)
+                // EP249: the Mac holds the very bytes saved here, but if they are not what he sees, nothing is cleared.
+                if change == .inkCleared, !editor.savesInkAsShown() { throw WorksheetInUse() }
+                guard try await apply(true) else {
+                    editor.resumeInk()
+                    return
+                }
             } catch {
                 editor.resumeInk()
                 throw error
             }
             forgetSession(id)
-            await show(id, in: editor)
+            await show(id, in: editor, after: change)
         }
         await refresh()
     }
@@ -673,15 +744,15 @@ final class LibraryController: ObservableObject {
         waitingUpdates.removeAll { $0 == update }
     }
 
-    /// Opens the updated worksheet in the editor that showed the old one, unless that editor closed meanwhile.
-    private func show(_ id: UUID, in editor: OpenWorksheetEditor) async {
+    /// Opens the changed worksheet in the editor that showed the old one, unless that editor closed meanwhile.
+    private func show(_ id: UUID, in editor: OpenWorksheetEditor, after change: WorksheetChange) async {
         var next: DocumentSession?
         do { next = try await loadSession(id) } catch { showError(error.localizedDescription) }
         guard openWorksheets[id] != nil, openEditors[id]?.token == editor.token else {
             if openWorksheets[id] == nil { sessions[id] = nil }
             return
         }
-        editor.show(next)
+        editor.show(next, change)
     }
 
     private func archiveOlderVersion(_ confirmed: ConfirmedInk) async throws {
@@ -691,7 +762,7 @@ final class LibraryController: ObservableObject {
         try await store.archiveOlderVersion(confirmed)
     }
 
-    /// The document's PDF changed: no session over the old one takes or saves ink again.
+    /// The document's PDF changed, or its old ink went: no session over the old one takes or saves ink again.
     private func forgetSession(_ id: UUID) {
         sessions.removeValue(forKey: id)?.retire()
         closedSessions.object(forKey: id as NSUUID)?.retire()
@@ -1001,6 +1072,14 @@ final class LibraryController: ObservableObject {
     }
 }
 
+/// What the library changed in a worksheet once the Mac had its ink.
+enum WorksheetChange {
+    /// New pages from the Mac (EP245).
+    case update
+    /// The old ink went, for the next lesson (EP249).
+    case inkCleared
+}
+
 /// EP245: what an update of an open worksheet needs of the editor showing it.
 struct OpenWorksheetEditor {
     let token = UUID()
@@ -1008,10 +1087,12 @@ struct OpenWorksheetEditor {
     let isReady: @MainActor () -> Bool
     /// Lands every stroke in flight into the session and takes no more.
     let stopInk: @MainActor () async -> Void
+    /// EP249: whether this copy's saved ink is, stroke by stroke, the ink its pages show.
+    let savesInkAsShown: @MainActor () -> Bool
     /// The worksheet did not change after all: writing goes on.
     let resumeInk: @MainActor () -> Void
     /// Shows the updated worksheet, or stops where it is when it could not be opened (nil).
-    let show: @MainActor (DocumentSession?) -> Void
+    let show: @MainActor (DocumentSession?, WorksheetChange) -> Void
 }
 
 /// The worksheet is being written on, presented or recorded, so its update waits for a later sync (EP245).

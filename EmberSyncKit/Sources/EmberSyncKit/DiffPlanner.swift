@@ -36,6 +36,13 @@ public struct DocumentRecord: Identifiable, Equatable, Codable, Sendable {
     /// Left out of every library delivery: never relinked, replaced, versioned or archived by one.
     var isOutsideDeliveries: Bool { isGridNotebook || isMacFolderImport }
 
+    /// EP249: the homework instructions that have cleared this worksheet's old ink, latest last, so that none does it
+    /// twice. Written only when there are some.
+    public internal(set) var clearedLessons: [String] = []
+    /// EP249: a new value each time old ink was taken off some pages. Ink from an editor that opened the worksheet before
+    /// that is refused (`LibraryStore.saveDrawing`), so the old ink cannot come back. Written only when set.
+    public internal(set) var inkClearing: UUID?
+
     /// Local provenance only. Legacy loose imports are recognized from their Inbox or Files receipts.
     public var isLooseImport: Bool = false
     public var canMoveToFolder: Bool { isLooseImport && paperKey == nil && !isGridNotebook && status == .current }
@@ -72,7 +79,7 @@ public struct DocumentRecord: Identifiable, Equatable, Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case formatVersion, id, source, title, pageCount, importedAt, hasInk, status, isUpdated, inkPages, pairedDocumentID
-        case isLooseImport
+        case isLooseImport, clearedLessons, inkClearing
         case isGridNotebook = "gridNotebook"
         case isMacFolderImport = "macFolderImport"
     }
@@ -97,6 +104,8 @@ public struct DocumentRecord: Identifiable, Equatable, Codable, Sendable {
         isGridNotebook = try c.decodeIfPresent(Bool.self, forKey: .isGridNotebook) ?? false
         isMacFolderImport = try c.decodeIfPresent(Bool.self, forKey: .isMacFolderImport) ?? false
         isLooseImport = try c.decodeIfPresent(Bool.self, forKey: .isLooseImport) ?? false
+        clearedLessons = try c.decodeIfPresent([String].self, forKey: .clearedLessons) ?? []
+        inkClearing = try c.decodeIfPresent(UUID.self, forKey: .inkClearing)
         // Neither comes from a library delivery, so neither carries a publication record.
         guard !(isGridNotebook || isMacFolderImport) || source.publication == nil else { throw LibraryError.invalidDocument }
     }
@@ -117,6 +126,8 @@ public struct DocumentRecord: Identifiable, Equatable, Codable, Sendable {
         if isGridNotebook { try c.encode(true, forKey: .isGridNotebook) }
         if isMacFolderImport { try c.encode(true, forKey: .isMacFolderImport) }
         if isLooseImport { try c.encode(true, forKey: .isLooseImport) }
+        if !clearedLessons.isEmpty { try c.encode(clearedLessons, forKey: .clearedLessons) }
+        try c.encodeIfPresent(inkClearing, forKey: .inkClearing)
     }
 }
 

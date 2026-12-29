@@ -30,12 +30,15 @@ final class HomeworkMarks {
     @ObservationIgnored var sessions: () -> [DocumentSession] = { [] }
 
     @ObservationIgnored private var kept: KeptHomework
+    /// EP249: what the Mac listed in this launch's last sync. Only those may clear ink: a file that has gone since is kept
+    /// for its marks, and may have been taken back.
+    @ObservationIgnored private var listed: [HomeworkInstruction] = []
     /// The boxes made for each worksheet's latest instruction, by its bytes and in the PDF's own pages, so that turning a
     /// page or opening the worksheet again draws nothing over.
     @ObservationIgnored private var made: [ContentHash: (marks: [HomeworkMark], boxes: [Int: [CGRect]])] = [:]
     @ObservationIgnored private let file: KeptHomeworkFile?
     @ObservationIgnored private let defaults: UserDefaults
-    @ObservationIgnored private let now: () -> Date
+    @ObservationIgnored let now: () -> Date
     @ObservationIgnored private var lessonEnd: Task<Void, Never>?
     @ObservationIgnored private var unsaved = false
 
@@ -52,6 +55,7 @@ final class HomeworkMarks {
     /// The Mac's list came with a sync. No list, or one without a worksheet, takes nothing away.
     func take(_ list: [HomeworkInstruction]?) {
         let before = kept
+        listed = list ?? []
         if let list { kept.take(list, now: now()) }
         if kept != before || unsaved, let file {
             // One that cannot be written now is shown all the same, and written with the next sync.
@@ -79,6 +83,15 @@ final class HomeworkMarks {
             made[hash] = (marks, await Task.detached(priority: .userInitiated) { job.boxes() }.value)
         }
         session.show(homeworkMarks: [:])
+    }
+
+    /// EP249: the instruction that wants `record`'s old ink gone now, if any: the one whose marks the worksheet shows, or
+    /// would without the switch, while the Mac still lists it.
+    func instructionToClear(_ record: DocumentRecord) -> HomeworkInstruction? {
+        let now = now()
+        guard let paper = record.paperKey, let own = kept.instruction(paperKey: paper, sha256: record.source.sha256, now: now),
+              listed.contains(own), own.mayClearInk(of: record, at: now) else { return nil }
+        return own
     }
 
     /// Only ever for a Student copy the Mac prepared, by its paper and its exact bytes.

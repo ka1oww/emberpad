@@ -474,12 +474,14 @@ struct BackupHarness {
     let base = temporaryRoot()
     let store: LibraryStore
     let largeFlattened: Bool
+    let pageCount: Int
     var folder: LibrarySyncFolder { LibrarySyncFolder(root: base.appendingPathComponent("Sync", isDirectory: true)) }
     var ledgerURL: URL { base.appendingPathComponent("Backup/ledger.json") }
     var macFolder: URL { base.appendingPathComponent("Mac Ink Backup", isDirectory: true) }
 
-    init(largeFlattened: Bool = false) throws {
+    init(largeFlattened: Bool = false, pageCount: Int = 1) throws {
         self.largeFlattened = largeFlattened
+        self.pageCount = pageCount
         store = try LibraryStore(root: base.appendingPathComponent("Library", isDirectory: true))
     }
 
@@ -526,20 +528,31 @@ struct BackupHarness {
 
     @discardableResult
     func file() async -> DeliveryReport? {
-        try? await LibraryDeliveryApplier.applyNewest(inbox: nil, sync: folder, to: store, now: fixtureDate, pageCount: { _ in 1 }).report
+        let pages = pageCount
+        return try? await LibraryDeliveryApplier.applyNewest(inbox: nil, sync: folder, to: store, now: fixtureDate, pageCount: { _ in pages }).report
     }
 
     /// What `SyncClient` does on the same connection: file the download, then hand over the worksheets that wait for
-    /// their ink to be confirmed (EP245) and the backup queue. `beforeClearing` runs once a worksheet's ink is confirmed.
+    /// their ink to be confirmed (EP245), the ones whose old ink goes (EP249) and the backup queue. `beforeClearing` runs
+    /// once a worksheet's ink is confirmed.
     func whileConnected(beforeClearing: @escaping @Sendable (UUID) async throws -> Void = { _ in }) -> LibrarySyncDownloader.WhileConnected {
         let harness = self
         let store = self.store
         let queue = self.queue()
-        return { _ in
+        let pages = pageCount
+        return { download in
             var requests = (await harness.file()?.waiting ?? []).map { waiting in
                 InkClearRequest(documentID: waiting.documentID) { confirmed in
                     try await beforeClearing(waiting.documentID)
-                    try await LibraryDeliveryApplier.replace(waiting, confirmed: confirmed, in: store, now: fixtureDate, pageCount: { _ in 1 })
+                    try await LibraryDeliveryApplier.replace(waiting, confirmed: confirmed, in: store, now: fixtureDate, pageCount: { _ in pages })
+                }
+            }
+            for record in (try? await store.documents()) ?? [] {
+                for lesson in download.homework ?? [] where lesson.mayClearInk(of: record, at: fixtureDate) {
+                    requests.append(InkClearRequest(documentID: record.id) { confirmed in
+                        try await beforeClearing(record.id)
+                        try await store.clearInk(for: lesson, confirmed, now: fixtureDate, newestStroke: DatedInk.newest)
+                    })
                 }
             }
             requests += ((try? await store.olderVersionsToArchive()) ?? []).map { id in
