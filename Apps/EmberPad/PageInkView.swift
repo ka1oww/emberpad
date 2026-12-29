@@ -654,6 +654,9 @@ final class PageInkView: UIView {
         view.drawingGestureRecognizer.isEnabled = false
         view.maximumSupportedContentVersion = .latest
         view.delegate = self
+        // EP253: PencilKit makes its own selection's recognisers with every canvas, turned on. A layer can be made after
+        // the page's input rules last settled, as a page opens, so they are off before the layer goes on the page.
+        PDFOverlayPageController.turnOffPencilKitSelection(on: view)
         addSetAsideInk(view)
         return view
     }
