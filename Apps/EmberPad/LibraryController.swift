@@ -723,7 +723,8 @@ final class LibraryController: ObservableObject {
                 guard try await store.inkSnapshot(documentID: id).hash == confirmed.inkHash, !session.hasUnsavedInk
                 else { throw LibraryError.inkChangedSinceBackup }
                 // EP249: the Mac holds the very bytes saved here, but if they are not what he sees, nothing is cleared.
-                if change == .inkCleared, !editor.savesInkAsShown() { throw WorksheetInUse() }
+                // Nor when the class view or a recording began while the strokes landed.
+                if change == .inkCleared, holdsUpdates() || !editor.savesInkAsShown() { throw WorksheetInUse() }
                 guard try await apply(true) else {
                     editor.resumeInk()
                     return
