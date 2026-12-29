@@ -384,7 +384,7 @@ On the iPad (EP248) each question's label gets a baby pink box behind it, on the
 - Each page answers for itself. A page that was saved, or has a stroke made, at or after `clearInkBefore` keeps all its ink. The others are cleared.
 - Each instruction clears a worksheet once. Its id is noted in the worksheet's `doc.json` (`clearedLessons`) in the same step, so ink written in class is safe however often the Mac lists it.
 - Only an instruction in the list of the last sync clears. One the Mac refused or no longer lists clears nothing.
-- An open worksheet is cleared too, and shows its pages afresh with nothing to undo. It waits while the class sees the student view, a lesson records, the Pencil is down, or either copy was written on in the last five minutes. The quiet check then looks again once a minute, also with the worksheet open, and the line under Mac sync says that the ink is still there.
+- An open worksheet is cleared too, and shows its pages afresh with nothing to undo. It waits while the class sees the student view, a lesson records, the Pencil is down, or either copy was written on in the last five minutes. The quiet check then looks again once a minute, also with the worksheet open, and the line under Mac sync says that the ink is still there. Saved ink that is not what the page shows does not pass by itself, so it waits for the next sync instead, and the pen is not stopped for it.
 - An editor opened before the clearing cannot save its ink back (`inkClearing`).
 - **Hide homework marks** hides the marks only. It does not stop the clearing.
 

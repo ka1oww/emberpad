@@ -70,7 +70,8 @@ final class LibraryController: ObservableObject {
     /// EP245: true when the last `inkClearRequests` left an update out because the worksheet was in use just then.
     private(set) var updatesWaitForWriting = false
     /// EP249: true when old ink stayed only because the worksheet was in use at the last sync. The quiet check then tries
-    /// again, also while a worksheet is open; ink the Mac did not take waits for the next sync instead.
+    /// again, also while a worksheet is open; ink the Mac did not take, or that is not saved as its page shows it, waits
+    /// for the next sync instead.
     private(set) var inkClearWaitsForWriting = false
     /// EP245: true while no worksheet may be updated under its ink: presenting, or recording a lesson.
     var holdsUpdates: () -> Bool = { false }
@@ -717,14 +718,19 @@ final class LibraryController: ObservableObject {
             if try await apply(false) { forgetSession(id) }
         } else {
             guard let session = sessions[id], let editor = openEditors[id] else { throw WorksheetInUse() }
+            // EP249: the Mac holds the very bytes saved here, but if they are not what he sees, nothing is cleared. Looked
+            // at before the pen is stopped, so it is not stopped for nothing, and again with the last strokes landed.
+            if change == .inkCleared, !editor.savesInkAsShown() { throw InkNotAsShown() }
             await editor.stopInk()
             do {
                 try await session.flush()
                 guard try await store.inkSnapshot(documentID: id).hash == confirmed.inkHash, !session.hasUnsavedInk
                 else { throw LibraryError.inkChangedSinceBackup }
-                // EP249: the Mac holds the very bytes saved here, but if they are not what he sees, nothing is cleared.
-                // Nor when the class view or a recording began while the strokes landed.
-                if change == .inkCleared, holdsUpdates() || !editor.savesInkAsShown() { throw WorksheetInUse() }
+                if change == .inkCleared {
+                    // The class view or a recording may have begun while the strokes landed.
+                    guard !holdsUpdates() else { throw WorksheetInUse() }
+                    guard editor.savesInkAsShown() else { throw InkNotAsShown() }
+                }
                 guard try await apply(true) else {
                     editor.resumeInk()
                     return
@@ -1099,6 +1105,12 @@ struct OpenWorksheetEditor {
 /// The worksheet is being written on, presented or recorded, so its update waits for a later sync (EP245).
 struct WorksheetInUse: LocalizedError {
     var errorDescription: String? { "The worksheet is in use." }
+}
+
+/// EP249: the saved ink of the open worksheet is not, stroke by stroke, what its pages show. That does not pass by
+/// itself, so its old ink waits for the next sync and not for the quiet check.
+struct InkNotAsShown: LocalizedError {
+    var errorDescription: String? { "The saved ink is not the ink the page shows." }
 }
 
 enum CoordinatedPDFReader {
