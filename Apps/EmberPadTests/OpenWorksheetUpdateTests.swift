@@ -392,6 +392,7 @@ final class OpenWorksheetUpdateTests: XCTestCase {
             await syncOnce()
             try await assertUntouched(flip, session, ids, line: line)
             XCTAssertEqual(sync.notice, SyncClient.oldInkNotice(1), why, line: line)
+            XCTAssertEqual(session.homeworkMarks.keys.sorted(), [1], "\(why): the homework is marked all the same", line: line)
             XCTAssertEqual(library.inkClearWaitsForWriting, looksAgain, why, line: line)
             let check = await sync.checkForChanges()
             XCTAssertEqual(check, .unchanged, why, line: line)
