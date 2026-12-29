@@ -527,6 +527,62 @@ final class OpenWorksheetUpdateTests: XCTestCase {
         XCTAssertEqual(Set(backedUp.map(\.path.creationDate)).count, shown.count, "none twice")
     }
 
+    /// Saved ink that is not what the page shows does not mend itself, so the quiet check does not try again each minute,
+    /// which would stop the pen each time. The next ordinary sync looks again, and the pen is not stopped for that either.
+    func testInkThatIsNotAsShownWaitsForTheNextSyncAndLeavesThePenAlone() async throws {
+        let ids = try await syncPair()
+        let flip = try await openEditor(ids.student)
+        let session = try XCTUnwrap(flip.studentSession)
+        try write(Self.ink(at: 20), page: 0, in: flip)
+        let shown = session.drawing(on: 0).strokes
+        XCTAssertEqual(shown.count, 1)
+        try await library.flush()
+        try ageSavedInk()
+        publishHomework(after: 60)
+        let pdfView = try XCTUnwrap(flip.studentRenderer as? PDFOverlayPageController).pdfView
+        var stops = 0
+        let watch = pdfView.observe(\.isUserInteractionEnabled, options: .new) { _, change in
+            if change.newValue == false { stops += 1 }
+        }
+        defer { watch.invalidate() }
+        func staysUntilTheNextSync(stopped: Int, _ when: String, line: UInt = #line) async throws {
+            await syncOnce()
+            for _ in 0..<3 {
+                let check = await sync.checkForChanges()
+                XCTAssertEqual(check, .unchanged, when, line: line)
+            }
+            XCTAssertEqual(stops, stopped, "how often the pen was stopped, \(when)", line: line)
+            XCTAssertFalse(library.inkClearIsLookedAtAgain, when, line: line)
+            XCTAssertEqual(sync.notice, SyncClient.oldInkNotice(1), when, line: line)
+            XCTAssertTrue(flip.studentSession === session, when, line: line)
+            XCTAssertTrue(pdfView.isUserInteractionEnabled, when, line: line)
+            let record = try await store.document(ids.student)
+            XCTAssertEqual(record.clearedLessons, [], when, line: line)
+        }
+
+        // It shows only once the last strokes have landed: the pen is stopped that one time.
+        var asked = 0
+        library.holdsUpdates = {
+            asked += 1
+            if asked == 3 { session.update(PKDrawing(strokes: shown + shown), page: 0) }
+            return false
+        }
+        try await staysUntilTheNextSync(stopped: 1, "found with the pen stopped")
+        library.holdsUpdates = { false }
+        try await library.flush()
+        try ageSavedInk()
+        stops = 0
+        try await staysUntilTheNextSync(stopped: 0, "found before")
+        try await assertSavedInk(ids.student, [2, 1, 0])
+
+        session.update(PKDrawing(strokes: shown), page: 0)
+        try await library.flush()
+        try ageSavedInk()
+        await syncOnce()
+        XCTAssertNil(sync.notice)
+        try await assertSavedInk(ids.student, [0, 0, 0])
+    }
+
     /// The iPad was asleep all night with the worksheet open, and starts again in the morning.
     func testAWorksheetReopenedAtLaunchIsClearedByTheLaunchSync() async throws {
         let ids = try await syncPair()
