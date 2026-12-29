@@ -5,10 +5,11 @@ import Foundation
 /// question and a 41-byte answer), so a worksheet the Companion prepares while the app stays open appears without
 /// Sync now. Only a changed library starts a sync, which downloads only the changed PDFs, as every sync does.
 ///
-/// Battery rules: it runs only between becoming active and resigning active (the foreground sync covers the moment
-/// it starts); it skips its turn while Low Power Mode is on or while a worksheet is open (unless old ink waits to be
-/// cleared for the next lesson, EP249), and checks as soon as the last open worksheet closes; when the Mac cannot be reached, or a sync it started did not finish, it waits twice
-/// as long each time, up to five minutes, and goes back to a minute after the next answer. It shows nothing itself.
+/// Battery rules: it runs only between becoming active and resigning active (the foreground sync covers the moment it
+/// starts); it skips its turn while Low Power Mode is on or while a worksheet is open (unless old ink waits to be
+/// cleared for the next lesson, EP249), and checks as soon as the last open worksheet closes; when the Mac cannot be
+/// reached, or a sync it started did not finish, it waits twice as long each time, up to five minutes, and goes back to
+/// a minute after the next answer. It shows nothing itself.
 @MainActor
 final class LibraryChangeMonitor {
     typealias Check = @MainActor () async -> SyncClient.ChangeCheck
