@@ -45,6 +45,36 @@ final class PencilKitSelectionOffTests: XCTestCase {
         }
     }
 
+    /// EP253: a page coming on screen makes its spare live pen layer, a PencilKit canvas of its own, a turn of the main
+    /// queue later. When the worksheet had already appeared by then, nothing settled the input rules after it, and the
+    /// layer's selection recognisers stayed on. Here the rules always settle first, and the layer is made after.
+    func testPencilKitsSelectionIsOffOnALayerMadeAfterThePageOpened() throws {
+        let (controller, _) = try page()
+        let pdfPage = try XCTUnwrap(controller.pdfView.document?.page(at: 0))
+        // A canvas lies in its page's ink view, and that in the overlay PDFKit was given.
+        let old = try XCTUnwrap(controller.canvases[0]?.superview?.superview as? PageOverlayView)
+        let holder = try XCTUnwrap(old.superview)
+        // The page leaves the screen and comes back, with a new canvas.
+        controller.pdfView(controller.pdfView, willEndDisplayingOverlayView: old, for: pdfPage)
+        old.removeFromSuperview()
+        let overlay = try XCTUnwrap(controller.pdfView(controller.pdfView, overlayViewFor: pdfPage) as? PageOverlayView)
+        overlay.frame = old.frame
+        holder.addSubview(overlay)
+        let canvas = overlay.inkView.canvas
+        // As `viewDidAppear` does.
+        controller.focus(canvas)
+        XCTAssertEqual(Self.livePenLayers(on: canvas), 0, "the rules settled before the layer was made")
+        check(controller, "with the page back on screen")
+        HoldPage.turn(0.3)
+        XCTAssertEqual(Self.livePenLayers(on: canvas), 1, "the layer is made after")
+        check(controller, "with the layer made after the rules settled")
+    }
+
+    /// The PencilKit canvases on `canvas` that only show ink, not the capture canvas the Pencil writes on.
+    private static func livePenLayers(on canvas: PKCanvasView) -> Int {
+        canvas.subviews.filter { $0 is PKCanvasView && !$0.isUserInteractionEnabled }.count
+    }
+
     /// EP117: the Pencil's side of PencilKit's selection (its Pencil long-press, its lasso and the drags on a selection
     /// it made) is off too, with the lasso chosen and after the pages' canvases are redrawn for a zoom or a new page
     /// comes on screen, so a Pencil held still for a straight line can never start PencilKit's selection and take the
