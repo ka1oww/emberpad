@@ -32,8 +32,9 @@ struct InkFlights {
         var quietChecks = 0
     }
 
-    /// How far apart a flight's begin and its committed stroke's creation date can be and still be the same stroke.
-    /// Measured within 0.2 ms on iOS 26.5; two strokes never begin this close together.
+    /// How far apart a pen-down and its committed stroke's creation date can be and still be the same stroke. Measured
+    /// within 0.2 ms on iOS 26.5. On a slow page the touches wait and then come together, and strokes begin 3 to 20 ms
+    /// apart (EP252): several pen-downs can be this near one stroke, so a stroke is always matched to the nearest.
     static let matchTolerance: TimeInterval = 0.02
     /// The time between quiet checks, in seconds the app was running.
     static let checkInterval: TimeInterval = 0.5
@@ -47,11 +48,51 @@ struct InkFlights {
     static let quietChecksBeforeGivingUp = 6
 
     private(set) var flights: [Flight] = []
+    /// EP252: when each recent stroke began, on any canvas, oldest first. It stays here once its flight is closed or
+    /// given up, so the stroke PencilKit committed for it is never taken for a neighbour's that it did not commit.
+    private(set) var penDowns: [Date] = []
+    /// How many are kept at least: far more than are ever written before the ink lands.
+    static let mostPenDowns = 512
 
     var isEmpty: Bool { flights.isEmpty }
 
     mutating func began(canvas: ObjectIdentifier, at date: Date, liveID: UInt64? = nil, onCapture: Bool = false) {
         flights.append(Flight(canvas: canvas, began: date, liveID: liveID, onCapture: onCapture))
+        penDowns.append(date)
+        if penDowns.count >= 2 * Self.mostPenDowns { penDowns.removeFirst(penDowns.count - Self.mostPenDowns) }
+    }
+
+    /// EP252: which of `penDowns` each stroke `created` then is, one to one and nearest first, none further apart than
+    /// `matchTolerance`; a stroke that is none of them is left out. Strokes with one creation date are pieces of one
+    /// stroke (cut by the eraser, or a shape and its fill).
+    static func owners(of created: [Date], among penDowns: [Date]) -> [Date: Date] {
+        let strokes = Set(created).sorted(), downs = Set(penDowns).sorted()
+        var near: [(gap: TimeInterval, stroke: Date, down: Date)] = []
+        var first = 0
+        for stroke in strokes {
+            while first < downs.count, stroke.timeIntervalSince(downs[first]) > matchTolerance { first += 1 }
+            for down in downs[first...].prefix(while: { $0.timeIntervalSince(stroke) <= matchTolerance }) {
+                near.append((abs(stroke.timeIntervalSince(down)), stroke, down))
+            }
+        }
+        var owners: [Date: Date] = [:]
+        var taken: Set<Date> = []
+        for pair in near.sorted(by: { $0.gap < $1.gap }) where owners[pair.stroke] == nil && !taken.contains(pair.down) {
+            owners[pair.stroke] = pair.down
+            taken.insert(pair.down)
+        }
+        return owners
+    }
+
+    /// EP252: takes out and returns the lifted flights on `canvas` whose strokes are among those `created` then:
+    /// PencilKit committed them in one change with others, which closes no flight.
+    mutating func closeCommitted(canvas: ObjectIdentifier, created: [Date]) -> [Flight] {
+        guard flights.contains(where: { $0.canvas == canvas && $0.ended }) else { return [] }
+        let committed = Set(Self.owners(of: created, among: penDowns).values)
+        let isDone: (Flight) -> Bool = { $0.canvas == canvas && $0.ended && committed.contains($0.began) }
+        let done = flights.filter(isDone)
+        flights.removeAll(where: isDone)
+        return done
     }
 
     /// The live pen began `liveID` for a touch PencilKit had already begun: the newest flight on `canvas` still
@@ -77,16 +118,19 @@ struct InkFlights {
         flights[index].cancelled = true
     }
 
-    /// PencilKit committed a stroke created at `creationDate` on `canvas`: the flight that began then is done, and
-    /// is returned. Older flights on that canvas still lifted and uncommitted are overtaken: given up soon after
-    /// (`overtakenChecks`) unless their own commits follow. A commit that matches no flight closes the oldest one
-    /// begun before it (one whose begin was reported at a slightly different moment), so a commit never leaves more
-    /// flights than strokes really in flight; it never closes one begun after it, which a late commit cannot be.
+    /// PencilKit committed a stroke created at `creationDate` on `canvas`: the flight that began then, the nearest of
+    /// all the pen-downs, is done, and is returned. When that one was closed or given up already, the commit closes no
+    /// other: a neighbour closed for it would never be missed (EP252). Older flights on that canvas still lifted and
+    /// uncommitted are overtaken: given up soon after (`overtakenChecks`) unless their own commits follow. A commit
+    /// near no pen-down closes the oldest flight begun before it (one whose begin was reported at a slightly different
+    /// moment); it never closes one begun after it, which a late commit cannot be.
     @discardableResult
     mutating func committed(canvas: ObjectIdentifier, creationDate: Date) -> Flight? {
         let mine = flights.indices.filter { flights[$0].canvas == canvas }
         let done: Int
-        if let match = mine.first(where: { abs(flights[$0].began.timeIntervalSince(creationDate)) <= Self.matchTolerance }) {
+        let gap: (Date) -> TimeInterval = { abs($0.timeIntervalSince(creationDate)) }
+        if let nearest = penDowns.min(by: { gap($0) < gap($1) }), gap(nearest) <= Self.matchTolerance {
+            guard let match = mine.first(where: { flights[$0].began == nearest }) else { return nil }
             for index in mine where index < match && flights[index].ended && !flights[index].overtaken {
                 flights[index].overtaken = true
                 flights[index].quietChecks = 0

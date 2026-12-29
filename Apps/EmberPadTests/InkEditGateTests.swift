@@ -71,6 +71,68 @@ final class InkEditGateTests: XCTestCase {
         XCTAssertNil(none.committed(canvas: a, creationDate: t0))
     }
 
+    /// EP252: on a slow page strokes begin 3 to 20 ms apart. A commit closes the flight begun nearest it, not the
+    /// oldest within reach, and none at all when its own was closed or given up already.
+    func testACommitClosesTheNearestFlightAndNeverANeighbours() {
+        var flights = InkFlights()
+        for n in 0..<3 {
+            flights.began(canvas: a, at: t0 + Double(n) * 0.005, liveID: UInt64(n + 1))
+            flights.ended(canvas: a, cancelled: false)
+        }
+        XCTAssertEqual(flights.committed(canvas: a, creationDate: t0 + 0.01005)?.liveID, 3)
+        XCTAssertEqual(flights.committed(canvas: a, creationDate: t0 + 0.00505)?.liveID, 2)
+        XCTAssertNil(flights.committed(canvas: a, creationDate: t0 + 0.00505), "its flight is closed")
+        XCTAssertEqual(flights.flights.map(\.liveID), [1], "the first stroke is still missed")
+
+        XCTAssertTrue(flights.quietCheck().isEmpty)
+        XCTAssertEqual(flights.quietCheck().map(\.liveID), [1])
+        flights.began(canvas: a, at: t0 + 0.019, liveID: 4)
+        XCTAssertNil(flights.committed(canvas: a, creationDate: t0), "the first stroke's commit, after it was given up")
+        XCTAssertEqual(flights.flights.map(\.liveID), [4])
+    }
+
+    /// EP252: each stroke is one pen-down and each pen-down one stroke, the nearest pairs first.
+    func testStrokesArePairedWithPenDownsOneToOneNearestFirst() {
+        let downs = (0..<3).map { t0 + Double($0) * 0.005 }
+        XCTAssertEqual(InkFlights.owners(of: [t0 + 0.0051], among: downs), [t0 + 0.0051: downs[1]])
+        // The first stroke is dated 6 ms late, nearer the second pen-down, which has its own.
+        XCTAssertEqual(InkFlights.owners(of: [t0 + 0.006, t0 + 0.005, t0 + 0.01], among: downs),
+                       [t0 + 0.006: downs[0], t0 + 0.005: downs[1], t0 + 0.01: downs[2]])
+        XCTAssertEqual(InkFlights.owners(of: [t0, t0], among: downs), [t0: downs[0]], "pieces of one stroke are one stroke")
+        XCTAssertEqual(InkFlights.owners(of: [t0 - 0.021, t0 + 0.031], among: downs), [:], "too far to be any of them")
+        XCTAssertEqual(InkFlights.owners(of: [], among: downs), [:])
+        XCTAssertEqual(InkFlights.owners(of: downs, among: []), [:])
+    }
+
+    /// EP252: pairing a page's strokes grows with their number, not with its square (4 times the strokes would then
+    /// take 16 times as long): 2,000 strokes begun 6 ms apart, all together.
+    func testPairingALongPagesStrokesDoesNotGrowWithTheSquareOfThem() {
+        func time(_ count: Int) -> TimeInterval {
+            let downs = (0..<count).map { t0 + Double($0) * 0.006 }
+            let strokes = downs.map { $0 + 0.000045 }
+            return (0..<7).map { _ in
+                let start = ProcessInfo.processInfo.systemUptime
+                XCTAssertEqual(InkFlights.owners(of: strokes, among: downs).count, count)
+                return ProcessInfo.processInfo.systemUptime - start
+            }.min() ?? 0
+        }
+        let short = time(500), long = time(2000)
+        XCTAssertLessThan(long, short * 10, "500 strokes \(short * 1000) ms, 2,000 strokes \(long * 1000) ms")
+    }
+
+    /// EP252: the pen-downs remembered stay within bounds through a long lesson.
+    func testOnlyTheNewestPenDownsAreRemembered() {
+        var flights = InkFlights()
+        for n in 0..<3000 {
+            flights.began(canvas: a, at: t0 + Double(n))
+            flights.committed(canvas: a, creationDate: t0 + Double(n))
+        }
+        XCTAssertTrue(flights.isEmpty)
+        XCTAssertLessThan(flights.penDowns.count, 2 * InkFlights.mostPenDowns)
+        XCTAssertGreaterThanOrEqual(flights.penDowns.count, InkFlights.mostPenDowns)
+        XCTAssertEqual(flights.penDowns.last, t0 + 2999)
+    }
+
     func testTheLivePensStrokeBindsToTheNewestFlightStillBeingWritten() {
         var flights = InkFlights()
         flights.began(canvas: a, at: t0)

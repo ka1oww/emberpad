@@ -235,9 +235,11 @@ struct LivePenStrokes {
         claim(id: id, startingNear: nil) != nil
     }
 
-    /// Stroke `id` as it goes on the page: lifted, with its end tip.
-    func landingStroke(id: UInt64) -> PKStroke? {
-        strokes.first { $0.id == id }.flatMap { $0.liftedShape ?? $0.stroke(lifted: true) }
+    /// Stroke `id` as it goes on the page: lifted, with its end tip, created at `creationDate` (its own when nil).
+    func landingStroke(id: UInt64, creationDate: Date? = nil) -> PKStroke? {
+        guard let stroke = strokes.first(where: { $0.id == id }) else { return nil }
+        if let creationDate { return stroke.stroke(lifted: true, creationDate: creationDate) }
+        return stroke.liftedShape ?? stroke.stroke(lifted: true)
     }
 
     /// PencilKit committed a pen stroke on `page`: it is the oldest lifted stroke there not yet committed or owed.
