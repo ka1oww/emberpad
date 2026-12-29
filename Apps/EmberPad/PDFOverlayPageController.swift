@@ -152,9 +152,10 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     private var capturedInkPages: Set<Int> = []
     /// EP217: by page, when each stroke the page took from the live pen began (`recoverDiscarded`), while PencilKit
     /// may still commit it late on the capture canvas: that commit is then taken off again (`captureCommitted`).
-    private var recoveredFromCapture: [Int: [Date]] = [:]
-    /// The most such strokes remembered on a page.
-    private static let mostRecoveredFromCapture = 16
+    private(set) var recoveredFromCapture: [Int: [Date]] = [:]
+    /// The most such strokes remembered on a page, the newest. On a slow page a whole burst can go back before PencilKit
+    /// commits any of it, and a late commit of one forgotten would stay as a second copy (EP252; before, 16).
+    static let mostRecoveredFromCapture = 512
     /// Pages with a waiting pen stroke whose landing shape (`PendingInkEdit.landingPenStroke`) was worked out after
     /// the page was last saved: saved again (`saveLandingPenStrokes`) so the save shows it from the lift (EP156).
     private var pagesAwaitingPenStrokes: Set<Int> = []
@@ -1035,7 +1036,10 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         if canvasView.tool is PKInkingTool, case let (page, canvas)? = pageCanvas(of: canvasView) {
             // The live pen's stroke for the same touch, if it began first, so a loss of this one is known to be it.
             let liveID = tools.current == .pen ? livePen.bindNewest(page: page, now: livePenClock()) : nil
-            inkFlights.began(canvas: ObjectIdentifier(canvas), at: Date(), liveID: liveID, onCapture: canvas !== canvasView)
+            let began = Date()
+            inkFlights.began(canvas: ObjectIdentifier(canvas), at: began, liveID: liveID, onCapture: canvas !== canvasView)
+            // EP252: the page's hold recogniser knows its touch, and so a late commit's, by the same moment.
+            Self.holdRecognizer(on: canvas)?.strokeBegan(at: began)
         }
     }
 
@@ -1156,17 +1160,17 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     /// The page's ink as its capture canvas commits a stroke (EP217). On a slow run loop PencilKit can commit a stroke
     /// after the page has already taken it from the live pen (`recoverDiscarded`). On the page canvas, setting the
     /// drawing at that landing made PencilKit drop the stroke; the capture canvas is not set then, so the commit still
-    /// arrives there. It is taken off the capture again, so the stroke is never on the page twice. The live pen dates
-    /// the strokes it lands itself, so the commit is known by when its stroke began.
+    /// arrives there. It is taken off the capture again, so the stroke is never on the page twice. The commit is known
+    /// by when its stroke began, and is never taken for a neighbour begun a few milliseconds away (EP252).
     private func captureCommitted(on canvas: PKCanvasView, page: Int) -> [PKStroke] {
         let onPage = canvas.drawing.strokes
         guard let capture = (canvas.superview as? PageInkView)?.capture,
               var began = recoveredFromCapture[page], !began.isEmpty else { return inkStrokes(of: canvas) }
         let waiting = capture.drawing.strokes
+        let owners = InkFlights.owners(of: waiting.map(\.path.creationDate), among: inkFlights.penDowns + began)
         let kept = waiting.filter { stroke in
-            guard let late = began.firstIndex(where: {
-                abs($0.timeIntervalSince(stroke.path.creationDate)) <= InkFlights.matchTolerance
-            }) else { return true }
+            guard let owner = owners[stroke.path.creationDate],
+                  let late = began.firstIndex(of: owner) else { return true }
             began.remove(at: late)
             return false
         }
@@ -2632,6 +2636,7 @@ extension PDFOverlayPageController {
     /// changes the drawing anyway (undo, a tool change, clearing the page, a page leaving the screen). Without it,
     /// nothing lands until PencilKit is idle and, unless a visible edit waits, the writing has paused.
     func landInkEdits(force: Bool = true) {
+        if force { closeCommittedFlights() }
         guard hasPendingInk else { return }
         if !force {
             guard inkEditsMayLand else { return armInkFlightCheck() }
@@ -2678,7 +2683,7 @@ extension PDFOverlayPageController {
                 landed.append(id)
             }
             for item in recovered where item.page == page && livePen.stroke(id: item.liveID) != nil {
-                livePen.landed(id: item.liveID, now: now)
+                livePen.landed(id: item.liveID, now: now, as: item.began)
                 landed.append(item.liveID)
             }
             showLivePen(page: page)
@@ -2688,6 +2693,17 @@ extension PDFOverlayPageController {
             if let preview = edit.scribblePreview, scribblePreview === preview { clearScribblePreview() }
         }
         scheduleLivePenExpiry()
+    }
+
+    /// EP252: the writer is about to change the ink. A stroke already on the page is not one PencilKit may have thrown
+    /// away, though its flight is open still (it was committed in one change with others): once erased or undone it
+    /// must not be put back.
+    private func closeCommittedFlights() {
+        let open = Set(inkFlights.flights.map(\.canvas))
+        for canvas in canvases.values where open.contains(ObjectIdentifier(canvas)) {
+            let created = inkStrokes(of: canvas).suffix(InkFlights.mostPenDowns).map(\.path.creationDate)
+            recoverDiscarded(inkFlights.closeCommitted(canvas: ObjectIdentifier(canvas), created: created))
+        }
     }
 
     /// Takes the live pen's stroke for every queued pen edit that has none yet, so it stays drawn until its edit
@@ -2779,8 +2795,8 @@ extension PDFOverlayPageController {
         let putBack = recoveredStrokes(lost, missingFrom: strokes, landing: edits.count)
         let lostOnCapture = missing(lost.filter(\.onCapture), from: strokes, landing: edits.count).map(\.began)
         if !lostOnCapture.isEmpty {
-            recoveredFromCapture[page] = (recoveredFromCapture[page] ?? []).suffix(Self.mostRecoveredFromCapture - 1)
-                + lostOnCapture.suffix(Self.mostRecoveredFromCapture)
+            recoveredFromCapture[page] = ((recoveredFromCapture[page] ?? []) + lostOnCapture)
+                .suffix(Self.mostRecoveredFromCapture)
         }
         let recovered = putBack + takenBackStrokes(edits.filter(\.dropped), missingFrom: strokes)
         let edits = edits.filter { !$0.dropped }
@@ -2971,19 +2987,22 @@ extension PDFOverlayPageController {
     static let lateInkStepWait: CFTimeInterval = 3
 
     /// The live pen's copies of the `lost` strokes, leaving out any PencilKit did commit after all (a stroke on the
-    /// page created when it began), so a stroke is never doubled. PencilKit commits a stroke late only among the
-    /// newest: those `landing` now, and a few before them.
+    /// page created when it began), so a stroke is never doubled. Each is dated by when it began, as PencilKit's own
+    /// would be, so it is never taken for another stroke later. PencilKit commits a stroke late only among the newest:
+    /// those `landing` now, the lost ones themselves, and a few before them.
     private func recoveredStrokes(_ lost: [RecoveredInk], missingFrom strokes: [PKStroke], landing: Int) -> [PKStroke] {
-        missing(lost, from: strokes, landing: landing).compactMap { livePen.landingStroke(id: $0.liveID) }
+        missing(lost, from: strokes, landing: landing).compactMap {
+            livePen.landingStroke(id: $0.liveID, creationDate: $0.began)
+        }
     }
 
-    /// Those of the `lost` strokes PencilKit has not committed after all (`recoveredStrokes`).
+    /// Those of the `lost` strokes PencilKit has not committed after all (`recoveredStrokes`). EP252: a stroke on the
+    /// page answers for one pen-down only, the nearest, so a lost stroke is not taken for a neighbour's that is there.
     private func missing(_ lost: [RecoveredInk], from strokes: [PKStroke], landing: Int) -> [RecoveredInk] {
         guard !lost.isEmpty else { return [] }
-        let created = strokes.suffix(64 + landing).map(\.path.creationDate)
-        return lost.filter { item in
-            !created.contains { abs($0.timeIntervalSince(item.began)) <= InkFlights.matchTolerance }
-        }
+        let created = strokes.suffix(64 + landing + lost.count).map(\.path.creationDate)
+        let there = Set(InkFlights.owners(of: created, among: inkFlights.penDowns + lost.map(\.began)).values)
+        return lost.filter { !there.contains($0.began) }
     }
 
     /// Pops PencilKit's undo steps for `strokes[start...]`, newest first. Each must take strokes off the page and

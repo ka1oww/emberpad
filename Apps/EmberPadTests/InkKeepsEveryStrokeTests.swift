@@ -647,7 +647,7 @@ final class InkKeepsEveryStrokeTests: XCTestCase {
         controller.tools.select(.pen)
         var began: [Date] = []
         for _ in 0..<3 {
-            // Strokes begin well apart; within `InkFlights.matchTolerance` they could not be told apart.
+            // Strokes begin well apart, as at normal speed.
             if !began.isEmpty { try await Task.sleep(nanoseconds: 50_000_000) }
             controller.canvasViewDidBeginUsingTool(canvas)
             began.append(try XCTUnwrap(controller.inkFlights.flights.last?.began))
@@ -667,6 +667,429 @@ final class InkKeepsEveryStrokeTests: XCTestCase {
         XCTAssertEqual(canvas.drawing.strokes.count, 2)
         XCTAssertTrue(controller.recoveredInk.isEmpty, "nothing was taken as thrown away")
     }
+
+    // MARK: Strokes begun a few milliseconds apart (EP252)
+
+    /// The slow trial, kept: on a page where every turn took 250 ms longer, the touches of fast writing waited and
+    /// then came together, so strokes began 3 to 20 ms apart, and PencilKit never committed the first of them. These
+    /// are the pen-down times of two such runs and what PencilKit did in each. Every stroke stays, once. Before EP252
+    /// the first run lost stroke 15 (stroke 16's commit closed its flight) and the second strokes 6, 7 and 8 (each
+    /// was taken for stroke 9, there on the page). The same strokes at normal speed are the repeat beside it.
+    func testStrokesASlowPageBeganTogetherAreAllKeptAsAtNormalSpeed() async throws {
+        let givenUpAfterTheCommits: [Double] = [0, 5.6, 10.6, 25, 30.2, 35.3, 293.9, 299.2, 558.5, 563.4, 822.3, 827.5,
+                                                1086.3, 1091.9, 1101.1, 1360.5, 1365.6, 1636, 1642.5, 1899.6, 1905.3,
+                                                2167.1, 2172.2, 2684.8]
+        let givenUpBeforeThem: [Double] = [0, 514.9, 520.5, 525.8, 531.1, 539, 1047.6, 1053.1, 1058.3, 1063.6, 1330.3,
+                                           1335.7, 1596.6, 1602.1, 1861.7, 1867.5, 1873.2, 2133.3, 2139.2, 2400.2, 2406,
+                                           2667.9, 2673.7, 2935]
+        for (times, neverCommitted, giveUpFirst) in [(givenUpAfterTheCommits, 16, false), (givenUpBeforeThem, 9, true)] {
+            for slow in [true, false] {
+                let (controller, session) = try await PenFeelTests.makeController()
+                let canvas = try PenFeelTests.canvas(controller, session)
+                controller.focus(canvas)
+                var committed: [PKStroke] = []
+                for (n, time) in times.enumerated() {
+                    let stroke = try Self.write(n, at: Self.trialStart + time / 1000, on: canvas, controller)
+                    if slow { committed.append(stroke) } else { Self.commit(stroke, on: canvas, controller) }
+                }
+                if giveUpFirst { Self.giveUp(controller) }
+                for stroke in committed.dropFirst(neverCommitted) { Self.commit(stroke, on: canvas, controller) }
+                Self.giveUp(controller)
+                await InkSettle.settle()
+                Self.assertEachOnce(0..<times.count, on: canvas, session,
+                                    "\(neverCommitted) never committed, \(slow ? "slow page" : "normal speed")")
+            }
+        }
+    }
+
+    /// A stroke PencilKit never commits, begun 5 ms before or after one it does, is put back, once.
+    func testAStrokeThrownAwayBesideAKeptOneIsPutBackOnce() async throws {
+        for (gap, giveUpFirst) in [(0.005, true), (-0.005, true), (0.005, false), (-0.005, false)] {
+            let (controller, session) = try await PenFeelTests.makeController()
+            let canvas = try PenFeelTests.canvas(controller, session)
+            controller.focus(canvas)
+            let first = try Self.write(0, at: Self.trialStart, on: canvas, controller)
+            let second = try Self.write(1, at: Self.trialStart + abs(gap), on: canvas, controller)
+            if giveUpFirst { Self.giveUp(controller) }
+            Self.commit(gap > 0 ? second : first, on: canvas, controller)
+            Self.giveUp(controller)
+            await InkSettle.settle()
+            Self.assertEachOnce(0..<2, on: canvas, session, "the kept one begun \(gap) s after, given up first \(giveUpFirst)")
+        }
+    }
+
+    /// A burst PencilKit commits all of, 5 ms apart, in whatever order and however late, or in one change: nothing is
+    /// put back and nothing doubled.
+    func testABurstPencilKitCommitsInAnyOrderIsNeverDoubled() async throws {
+        let orders = [Array(0..<8), Array((0..<8).reversed()), [3, 0, 7, 5, 1, 6, 2, 4]]
+        for order in orders {
+            for (giveUpFirst, together) in [(false, false), (true, false), (false, true), (true, true)] {
+                let (controller, session) = try await PenFeelTests.makeController()
+                let canvas = try PenFeelTests.canvas(controller, session)
+                controller.focus(canvas)
+                let strokes = try (0..<8).map {
+                    try Self.write($0, at: Self.trialStart + Double($0) * 0.005, on: canvas, controller)
+                }
+                if giveUpFirst { Self.giveUp(controller) }
+                if together {
+                    canvas.drawing = PKDrawing(strokes: order.map { strokes[$0] })
+                    controller.canvasViewDrawingDidChange(canvas)
+                } else {
+                    order.forEach { Self.commit(strokes[$0], on: canvas, controller) }
+                }
+                if !together, !giveUpFirst { XCTAssertTrue(controller.inkFlights.isEmpty, "each commit closed its own flight") }
+                Self.giveUp(controller)
+                await InkSettle.settle()
+                Self.assertEachOnce(0..<8, on: canvas, session,
+                                    "order \(order), given up first \(giveUpFirst), together \(together)",
+                                    ink: together ? .visible : .pens)
+            }
+        }
+    }
+
+    /// PencilKit can commit a whole burst on the capture canvas only after every stroke of it went on the page from the
+    /// live pen's copy, in any order: each late commit is taken off again. With 16 remembered, as before EP252, 60
+    /// strokes became 104 and 80 became 144.
+    func testALongBurstCommittedOnlyAfterItWentBackIsNeverDoubled() async throws {
+        for (count, stride) in [(60, 1), (60, 37), (80, 1), (80, 37)] {
+            let (controller, session, canvas, pageView) = try await Self.capturePage()
+            let strokes = try await Self.putBack(count, on: canvas, controller)
+            Self.assertEachOnce(0..<count, on: canvas, session, "\(count) put back")
+            for n in 0..<count { Self.commit(strokes[n * stride % count], on: pageView.prepareCapture(), controller) }
+            await InkSettle.settle()
+            Self.assertEachOnce(0..<count, on: canvas, session, "\(count) committed late, every \(stride)")
+            XCTAssertEqual(pageView.capture?.drawing.strokes.count, 0, "nothing is left on the capture canvas")
+        }
+    }
+
+    /// A new stroke begun a few milliseconds from ones put back, whose own commits come later or never, is not taken off
+    /// as the late commit of one of them.
+    func testANewStrokeBesideAPutBackOneIsNotTakenOffAsItsLateCommit() async throws {
+        for lateCommitsCome in [true, false] {
+            let (controller, session, canvas, pageView) = try await Self.capturePage()
+            let strokes = try await Self.putBack(6, on: canvas, controller)
+            // Between the last two put back, then after the last.
+            let new = try [(6, 0.0225), (7, 0.03)].map {
+                try Self.write($0.0, at: Self.trialStart + $0.1, on: canvas, controller, onCapture: true)
+            }
+            new.forEach { Self.commit($0, on: pageView.prepareCapture(), controller) }
+            if lateCommitsCome { strokes.reversed().forEach { Self.commit($0, on: pageView.prepareCapture(), controller) } }
+            await InkSettle.settle()
+            Self.assertEachOnce(0..<8, on: canvas, session, "late commits come: \(lateCommitsCome)")
+        }
+    }
+
+    /// Strokes put back that the writer then erased, scribbled out, undid or cleared do not come back when PencilKit
+    /// commits them after all.
+    func testPutBackInkTakenOffThePageDoesNotComeBackThroughALateCommit() async throws {
+        for way in ["erased", "scribbled out", "undone", "cleared"] {
+            let (controller, session, canvas, pageView) = try await Self.capturePage()
+            let undo = Self.pencilKitUndo(for: controller)
+            let strokes = try await Self.putBack(20, on: canvas, controller)
+            Self.assertEachOnce(0..<20, on: canvas, session, "20 put back")
+            var left = 19
+            controller.landInkEdits()
+            switch way {
+            case "erased":
+                canvas.drawing = PKDrawing(strokes: Array(canvas.drawing.strokes.dropLast()))
+                controller.canvasViewDrawingDidChange(canvas)
+            case "scribbled out":
+                let scribble = Self.scribble(over: 19)
+                Self.pencilKitStep(undo, on: canvas, removing: [scribble])
+                PDFOverlayPageController.holdRecognizer(on: canvas)?.pencilStroke = true
+                Self.commit(scribble, on: canvas, controller)
+            case "undone":
+                undo.undo()
+            default:
+                controller.clearPage(0, undoManager: undo)
+                left = 0
+            }
+            await InkSettle.settle()
+            Self.assertEachOnce(0..<left, on: canvas, session, way)
+            strokes.forEach { Self.commit($0, on: pageView.prepareCapture(), controller) }
+            await InkSettle.settle()
+            Self.assertEachOnce(0..<left, on: canvas, session, "\(way), then committed late")
+        }
+    }
+
+    /// Looking for a late commit costs each new stroke little more on a page of 2,000 strokes than on one of 500, and
+    /// only the newest strokes put back are remembered, however many PencilKit never commits.
+    func testRememberingPutBackStrokesStaysCheapOnALongPage() async throws {
+        var seconds: [Int: Double] = [:]
+        for base in [500, 2000] {
+            let (controller, _, canvas, pageView) = try await Self.capturePage(base: Self.handwriting(count: base))
+            let most = PDFOverlayPageController.mostRecoveredFromCapture
+            for round in 0..<(most / 80 + 2) {
+                _ = try await Self.putBack(80, from: Self.trialStart + 10_000 + Double(round) * 10, on: canvas, controller)
+            }
+            XCTAssertEqual(controller.recoveredFromCapture[0]?.count, most, "only the newest are remembered")
+            let capture = pageView.prepareCapture()
+            seconds[base] = (0..<5).map { n -> Double in
+                let new = Self.pencilKitStroke(n, at: Self.trialStart + 20_000 + Double(n))
+                capture.drawing = PKDrawing(strokes: capture.drawing.strokes + [new])
+                let start = ProcessInfo.processInfo.systemUptime
+                controller.canvasViewDrawingDidChange(capture)
+                return ProcessInfo.processInfo.systemUptime - start
+            }.min()
+            await InkSettle.settle()
+        }
+        let (short, long) = (try XCTUnwrap(seconds[500]), try XCTUnwrap(seconds[2000]))
+        XCTAssertLessThan(long, 10 * short, "four times the strokes: \(short * 1000) ms, then \(long * 1000) ms")
+    }
+
+    /// PencilKit can begin its stroke a few points late, which cuts the start of a short one: it is still the same
+    /// stroke, and is not put back beside its cut copy, whichever of the two is nearest.
+    func testAStrokePencilKitBeginsLateIsNotDoubled() async throws {
+        for giveUpFirst in [true, false] {
+            let (controller, session) = try await PenFeelTests.makeController()
+            let canvas = try PenFeelTests.canvas(controller, session)
+            controller.focus(canvas)
+            let first = try Self.write(0, at: Self.trialStart, on: canvas, controller)
+            let second = try Self.write(1, at: Self.trialStart + 0.01, on: canvas, controller)
+            let late = PKStroke(ink: first.ink, path: PKStrokePath(controlPoints: Array(first.path.dropFirst(3)),
+                                                                   creationDate: Self.trialStart + 0.006))
+            if giveUpFirst { Self.giveUp(controller) }
+            Self.commit(late, on: canvas, controller)
+            Self.commit(second, on: canvas, controller)
+            Self.giveUp(controller)
+            await InkSettle.settle()
+            Self.assertEachOnce(0..<2, on: canvas, session, "begun 6 ms late, given up first \(giveUpFirst)")
+        }
+    }
+
+    /// Ink the writer took off the page is never brought back beside a neighbour that stays. PencilKit committed both
+    /// strokes in one change, which leaves their flights open: they are given up only after the erase or the undo.
+    func testInkErasedOrUndoneIsNotPutBackBesideItsNeighbour() async throws {
+        for undoes in [false, true] {
+            let (controller, session) = try await PenFeelTests.makeController()
+            let canvas = try PenFeelTests.canvas(controller, session)
+            controller.focus(canvas)
+            let undo = Self.pencilKitUndo(for: controller)
+            let strokes = try (0..<2).map { try Self.write($0, at: Self.trialStart + Double($0) * 0.005, on: canvas, controller) }
+            strokes.forEach { Self.pencilKitStep(undo, on: canvas, removing: [$0]) }
+            canvas.drawing = PKDrawing(strokes: strokes)
+            controller.canvasViewDrawingDidChange(canvas)
+            // As choosing the eraser, or tapping undo, does first.
+            controller.landInkEdits()
+            XCTAssertEqual(canvas.drawing.strokes.count, 2)
+            if undoes {
+                undo.undo()
+            } else {
+                canvas.drawing = PKDrawing(strokes: Array(canvas.drawing.strokes.dropLast()))
+                controller.canvasViewDrawingDidChange(canvas)
+            }
+            Self.giveUp(controller)
+            await InkSettle.settle()
+            Self.assertEachOnce(0..<1, on: canvas, session, undoes ? "undone" : "erased", ink: .visible)
+        }
+    }
+
+    /// Nor is ink a scribble erased, or Clear Page took, though PencilKit committed it only after it was given up, or
+    /// in one change with its neighbour, which leaves both flights open.
+    func testInkScribbledOutOrClearedIsNotPutBack() async throws {
+        for (clears, together) in [(false, false), (true, false), (false, true), (true, true)] {
+            let (controller, session) = try await PenFeelTests.makeController()
+            let canvas = try PenFeelTests.canvas(controller, session)
+            controller.focus(canvas)
+            let undo = Self.pencilKitUndo(for: controller)
+            let strokes = try (0..<2).map { try Self.write($0, at: Self.trialStart + Double($0) * 0.005, on: canvas, controller) }
+            if !together { Self.giveUp(controller) }
+            strokes.forEach { Self.pencilKitStep(undo, on: canvas, removing: [$0]) }
+            if together {
+                canvas.drawing = PKDrawing(strokes: strokes)
+                controller.canvasViewDrawingDidChange(canvas)
+            } else {
+                strokes.forEach { Self.commit($0, on: canvas, controller) }
+            }
+            if clears {
+                controller.clearPage(0, undoManager: undo)
+            } else {
+                let scribble = Self.scribble(over: 1)
+                Self.pencilKitStep(undo, on: canvas, removing: [scribble])
+                PDFOverlayPageController.holdRecognizer(on: canvas)?.pencilStroke = true
+                Self.commit(scribble, on: canvas, controller)
+            }
+            await InkSettle.settle()
+            Self.giveUp(controller)
+            await InkSettle.settle()
+            Self.assertEachOnce(clears ? 0..<0 : 0..<1, on: canvas, session,
+                                "\(clears ? "cleared" : "scribbled out"), together \(together)", ink: together ? .any : .pens)
+        }
+    }
+
+    /// The slow trial's third loss, kept: PencilKit committed a stroke after more than 8 later touches, one of them held
+    /// into a shape, and the stroke was redrawn as that shape on top of it. It stays as written, and the held stroke
+    /// still becomes its shape, whether PencilKit commits that one or it goes back from the live pen.
+    func testAStrokeCommittedAfterManyLaterTouchesTakesNoOtherStrokesShape() async throws {
+        for heldIsCommitted in [true, false] {
+            let (controller, session) = try await PenFeelTests.makeController()
+            let canvas = try PenFeelTests.canvas(controller, session)
+            controller.focus(canvas)
+            let written = try (0..<12).map { try Self.touch($0, held: $0 == 10 ? .shape : .no, on: canvas, controller) }
+            for (n, stroke) in written.enumerated() where heldIsCommitted || n != 10 {
+                Self.commit(stroke.committed, on: canvas, controller)
+            }
+            Self.giveUp(controller)
+            await InkSettle.settle()
+            Self.assertDrawn(written, on: canvas, session, "the held one committed: \(heldIsCommitted)")
+        }
+    }
+
+    /// Held lines and held shapes of a long burst PencilKit commits late and out of order each keep their own line or
+    /// shape, and no other stroke gets it.
+    func testHeldLinesAndShapesCommittedLateAndOutOfOrderKeepTheirs() async throws {
+        let held: [Int: Held] = [7: .line, 22: .shape, 40: .line, 61: .shape]
+        for order in [(0..<80).map { $0 * 37 % 80 }, Array((0..<80).reversed())] {
+            let (controller, session) = try await PenFeelTests.makeController()
+            let canvas = try PenFeelTests.canvas(controller, session)
+            controller.focus(canvas)
+            let written = try (0..<80).map { try Self.touch($0, held: held[$0] ?? .no, on: canvas, controller) }
+            for n in order { Self.commit(written[n].committed, on: canvas, controller) }
+            Self.giveUp(controller)
+            await InkSettle.settle()
+            Self.assertDrawn(written, on: canvas, session, "first \(order[0]), then \(order[1])")
+        }
+    }
+
+    /// "Always straight" highlights, a scribble to erase and a circle to lasso do the same when PencilKit commits them
+    /// only after many later touches.
+    func testHighlightsScribblesAndLassosCommittedLateStillWork() async throws {
+        // Highlights, out of order.
+        var (controller, session) = try await PenFeelTests.makeController()
+        var canvas = try PenFeelTests.canvas(controller, session)
+        controller.tools.select(.highlighter)
+        XCTAssertTrue(controller.tools.settings.highlighterAlwaysStraight)
+        let markers = try (0..<12).map { n -> PKStroke in
+            let from = CGPoint(x: 40, y: 100 + CGFloat(n) * 40), to = CGPoint(x: 400, y: 100 + CGFloat(n) * 40)
+            let began = try Self.touch(from: from, to: to, on: canvas)
+            return StraightHighlighterTests.wobblyMarker(from: from, to: to, created: began)
+        }
+        for n in 0..<12 { Self.commit(markers[n * 5 % 12], on: canvas, controller) }
+        await InkSettle.settle()
+        XCTAssertEqual(session.drawing(on: 0).strokes.count, 12)
+        for stroke in canvas.drawing.strokes {
+            let y = try XCTUnwrap(stroke.path.first).location.y
+            XCTAssertTrue(stroke.path.allSatisfy { abs($0.location.y - y) < 0.001 }, "the highlight at \(y) lies flat")
+        }
+
+        // A scribble over stroke 1, then nine more strokes before PencilKit commits any of them.
+        (controller, session) = try await PenFeelTests.makeController()
+        canvas = try PenFeelTests.canvas(controller, session)
+        controller.focus(canvas)
+        let undo = Self.pencilKitUndo(for: controller)
+        for n in 0..<2 {
+            let stroke = try Self.touch(n, on: canvas, controller).committed
+            Self.pencilKitStep(undo, on: canvas, removing: [stroke])
+            Self.commit(stroke, on: canvas, controller)
+        }
+        controller.landInkEdits()
+        let points = Self.scribble(over: 1).path
+        let began = try Self.touch(from: points[0].location, to: points[points.count - 1].location, on: canvas)
+        let scribble = PKStroke(ink: Self.scribble(over: 1).ink,
+                                path: PKStrokePath(controlPoints: Array(points), creationDate: began))
+        let later = try (2..<11).map { try Self.touch($0, on: canvas, controller).committed }
+        for stroke in [scribble] + later {
+            Self.pencilKitStep(undo, on: canvas, removing: [stroke])
+            Self.commit(stroke, on: canvas, controller)
+        }
+        await InkSettle.settle()
+        let left = canvas.drawing.strokes.compactMap(\.path.first).map { Self.nearestStart(to: $0.location) }
+        XCTAssertEqual(left.sorted(), [0] + Array(2..<11), "the scribble erased stroke 1, and nothing else")
+        XCTAssertEqual(session.drawing(on: 0).strokes.count, 10)
+
+        // A held loop round stroke 0, then nine touches before PencilKit commits it.
+        (controller, session) = try await PenFeelTests.makeController()
+        canvas = try PenFeelTests.canvas(controller, session)
+        controller.focus(canvas)
+        let steps = Self.pencilKitUndo(for: controller)
+        let inside = try Self.touch(0, on: canvas, controller).committed
+        Self.pencilKitStep(steps, on: canvas, removing: [inside])
+        Self.commit(inside, on: canvas, controller)
+        controller.landInkEdits()
+        let circle = (0...60).map { k -> CGPoint in
+            let angle = CGFloat(k) / 61 * 2 * .pi
+            return CGPoint(x: Self.start(of: 0).x + 15 + 45 * cos(angle), y: Self.start(of: 0).y + 45 * sin(angle))
+        }
+        let hold = try XCTUnwrap(PDFOverlayPageController.holdRecognizer(on: canvas))
+        let loop = PKStroke(ink: inside.ink, path: PKStrokePath(
+            controlPoints: LivePenTests.points(LivePenTests.samples(circle)),
+            creationDate: try Self.touch(from: circle[0], to: circle[60], on: canvas) { _ in hold.heldAtEnd = true }))
+        for n in 1..<10 { try Self.touch(from: Self.start(of: n), to: Self.start(of: n + 1), on: canvas) }
+        Self.pencilKitStep(steps, on: canvas, removing: [loop])
+        Self.commit(loop, on: canvas, controller)
+        await InkSettle.settle()
+        XCTAssertEqual(controller.inkSelection.selection?.indices, [0], "the loop selects the ink inside it")
+        XCTAssertEqual(session.drawing(on: 0).strokes.count, 1, "and is not kept as ink")
+    }
+
+    /// A commit reads and spends the hold of its own touch only. One whose touch's hold is spent, or that is near no
+    /// touch, was drawn but not held, and leaves every other touch's alone; a change without a date is the newest's.
+    func testACommitSpendsOnlyItsOwnTouchesHold() throws {
+        let hold = HoldRecognizer(), view = UIView(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        view.addGestureRecognizer(hold)
+        func touch(held: Bool) throws -> Date {
+            try Self.touch(from: CGPoint(x: 20, y: 20), to: CGPoint(x: 60, y: 20), hold, on: view) { _ in hold.heldAtEnd = held }
+        }
+        func commit(_ date: Date?, drawn: Bool = true, held: Bool, _ label: String, line: UInt = #line) {
+            hold.beginCommit(createdAt: date)
+            XCTAssertEqual(hold.pencilStroke, drawn, "\(label): drawn", line: line)
+            XCTAssertEqual(hold.heldAtEnd, held, "\(label): held", line: line)
+            hold.consumeHold()
+            XCTAssertFalse(hold.pencilStroke || hold.heldAtEnd, "\(label): spent", line: line)
+            hold.endCommit()
+        }
+        let first = try touch(held: true), second = try touch(held: false), third = try touch(held: true)
+        let last = try touch(held: true)
+        XCTAssertLessThan(last.timeIntervalSince(first), 1)
+        commit(second, held: false, "beside two held ones")
+        commit(second, held: false, "its own spent")
+        commit(last.addingTimeInterval(5), held: false, "near no touch")
+        commit(third, held: true, "after a later one")
+        commit(first, held: true, "the oldest, last")
+        commit(nil, held: true, "no date, the newest's")
+        commit(nil, drawn: false, held: false, "nothing left")
+        XCTAssertTrue(hold.earlier.isEmpty)
+
+        for _ in 0..<HoldRecognizer.mostEarlier + 20 { try Self.touch(from: .zero, to: .zero, pause: 0, hold, on: view) }
+        XCTAssertEqual(hold.earlier.count, HoldRecognizer.mostEarlier, "touches never committed are forgotten in the end")
+    }
+
+    /// PencilKit and the hold recogniser see a touch in one turn, in either order and up to 3.5 ms apart on a slow page,
+    /// where the next touch can follow as closely. Each stroke is still known by its own touch.
+    func testATouchIsDatedByItsStrokeWhicheverIsSeenFirst() throws {
+        let hold = HoldRecognizer(), view = UIView(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        view.addGestureRecognizer(hold)
+        var strokes: [(began: Date, held: Bool)] = []
+        for n in 0..<12 {
+            let held = n % 3 == 1
+            // The recogniser first, then PencilKit first, in turn; PencilKit's strokes begin 3.5 ms apart.
+            if n % 2 == 1 {
+                Thread.sleep(forTimeInterval: 0.0035)
+                strokes.append((Date(), held))
+                hold.strokeBegan(at: strokes[n].began)
+                Thread.sleep(forTimeInterval: 0.0035)
+            }
+            try Self.touch(from: .zero, to: .zero, pause: 0, hold, on: view) { _ in
+                if n % 2 == 0 {
+                    Thread.sleep(forTimeInterval: 0.0035)
+                    strokes.append((Date(), held))
+                    hold.strokeBegan(at: strokes[n].began)
+                }
+                hold.heldAtEnd = held
+            }
+        }
+        XCTAssertEqual(hold.earlier.map(\.began), strokes.dropLast().map(\.began), "each touch has its stroke's date")
+        for n in (0..<12).map({ $0 * 5 % 12 }) {
+            hold.beginCommit(createdAt: strokes[n].began + 0.000045)
+            XCTAssertEqual(hold.heldAtEnd, strokes[n].held, "stroke \(n)")
+            hold.consumeHold()
+            hold.endCommit()
+        }
+        XCTAssertTrue(hold.earlier.isEmpty)
+        XCTAssertFalse(hold.pencilStroke)
+    }
+
+    // MARK: The pen's swaps and the pause
 
     /// A commit changes nothing on its own turn; the pen's swap then waits for a pause in the writing, while the
     /// page saves the stroke visible.
@@ -753,6 +1176,194 @@ final class InkKeepsEveryStrokeTests: XCTestCase {
         controller.recoverDiscarded(flights)
         XCTAssertEqual(controller.recoveredInk.count, waiting + 1, "the live pen's copy waits to go on the page",
                        file: file, line: line)
+    }
+
+    /// EP252: when the strokes of the slow trial began.
+    private static let trialStart = Date(timeIntervalSince1970: 1_800_000_000)
+
+    /// Where stroke `n` of the slow trial begins: rows of eight, well apart.
+    private static func start(of n: Int) -> CGPoint { CGPoint(x: 60 + CGFloat(n % 8) * 60, y: 120 + CGFloat(n / 8) * 60) }
+
+    /// The Pencil's samples for stroke `n` of the slow trial.
+    private static func samples(_ n: Int) -> [LiveInkSample] {
+        let origin = start(of: n)
+        return LivePenTests.samples((0...60).map {
+            CGPoint(x: origin.x + CGFloat($0) / 2, y: origin.y + 5 * sin(CGFloat($0) / 20))
+        })
+    }
+
+    /// Stroke `n` as PencilKit commits it, begun at `began`: clear, and dated as close to it as measured on a slow page.
+    private static func pencilKitStroke(_ n: Int, at began: Date, samples drawn: [LiveInkSample]? = nil) -> PKStroke {
+        PKStroke(ink: PKInk(PenFeel.liveInkType, color: UIColor.black.withAlphaComponent(0)),
+                 path: PKStrokePath(controlPoints: LivePenTests.points(drawn ?? samples(n)), creationDate: began + 0.000045))
+    }
+
+    private static func scribble(over n: Int) -> PKStroke {
+        let start = start(of: n)
+        return ScribbleEraseTests.liveScribble(ScribbleEraseTests.zigzag(
+            from: start.x - 5, to: start.x + 35, top: start.y - 14, bottom: start.y + 14, peaks: 4))
+    }
+
+    /// A page to write on, already holding `base`, with its capture canvas.
+    private static func capturePage(base: [PKStroke] = []) async throws
+        -> (PDFOverlayPageController, DocumentSession, PKCanvasView, PageInkView) {
+        let (controller, session) = try await PenFeelTests.makeController()
+        if !base.isEmpty { session.update(PKDrawing(strokes: base), page: 0) }
+        let canvas = try PenFeelTests.canvas(controller, session)
+        controller.focus(canvas)
+        return (controller, session, canvas, try XCTUnwrap(canvas.superview as? PageInkView))
+    }
+
+    /// Writes the first `count` strokes 5 ms apart from `began` on the capture canvas, and lets them all go on the page
+    /// from the live pen's copies. Returns them as PencilKit may commit them later.
+    private static func putBack(_ count: Int, from began: Date = trialStart, on canvas: PKCanvasView,
+                                _ controller: PDFOverlayPageController) async throws -> [PKStroke] {
+        let strokes = try (0..<count).map {
+            try write($0, at: began + Double($0) * 0.005, on: canvas, controller, onCapture: true)
+        }
+        giveUp(controller)
+        await InkSettle.settle()
+        return strokes
+    }
+
+    /// The pen writes stroke `n` of the slow trial, and PencilKit begins its own for the same touch at `date`, or now.
+    /// It is lifted and its flight is open. Returns the stroke as PencilKit commits it, if it does.
+    private static func write(_ n: Int, at date: Date?, on canvas: PKCanvasView, _ controller: PDFOverlayPageController,
+                              onCapture: Bool = false, samples drawn: [LiveInkSample]? = nil, atItsEnd: () throws -> Void = {},
+                              file: StaticString = #filePath, line: UInt = #line) throws -> PKStroke {
+        let samples = drawn ?? samples(n)
+        XCTAssertNotNil(controller.liveInkTarget(at: samples[0].location, on: canvas), "a pen stroke on the focused page",
+                        file: file, line: line)
+        let id = ObjectIdentifier(canvas)
+        let open = controller.inkFlights.flights
+        controller.liveInk.onStroke?(.began(Array(samples.prefix(1))))
+        controller.canvasViewDidBeginUsingTool(canvas)
+        controller.liveInk.onStroke?(.moved(Array(samples.dropFirst().dropLast()), predicted: []))
+        try atItsEnd()
+        controller.liveInk.onStroke?(.ended(Array(samples.suffix(1))))
+        controller.canvasViewDidEndUsingTool(canvas)
+        // The same flights, this one begun when the trial's was.
+        let flight = try XCTUnwrap(controller.inkFlights.flights.last, file: file, line: line)
+        let liveID = try XCTUnwrap(flight.liveID, file: file, line: line), began = date ?? flight.began
+        controller.inkFlights.remove(canvas: id)
+        for (date, live) in open.map({ ($0.began, $0.liveID) }) + [(began, liveID)] {
+            controller.inkFlights.began(canvas: id, at: date, liveID: live, onCapture: onCapture)
+            controller.inkFlights.ended(canvas: id, cancelled: false)
+        }
+        return pencilKitStroke(n, at: began, samples: samples)
+    }
+
+    /// How a stroke of the slow trial is held still at its end: not, or into the straight line or the curve it nearly is.
+    private enum Held {
+        case no, line, shape
+        /// The stroke's samples from `start`: a bow that wavers, or a line that does.
+        @MainActor func samples(from start: CGPoint) -> [LiveInkSample]? {
+            guard self != .no else { return nil }
+            return LivePenTests.samples((0...60).map { k in
+                let t = CGFloat(k) / 60
+                return CGPoint(x: start.x + 36 * t, y: start.y + sin(6 * .pi * t) - (self == .shape ? 12 * sin(.pi * t) : 0))
+            })
+        }
+    }
+
+    /// A stroke written with a touch of its own: as PencilKit commits it, and what it is to be on the page, within
+    /// `tolerance`.
+    private struct Written {
+        let committed: PKStroke
+        let outline: [CGPoint]
+        let tolerance: CGFloat
+    }
+
+    /// The pen writes stroke `n` of the slow trial as `write` does, 5 ms after the last, and the page's hold recogniser
+    /// sees its touch, which PencilKit's stroke is dated by.
+    private static func touch(_ n: Int, held: Held = .no, on canvas: PKCanvasView,
+                              _ controller: PDFOverlayPageController) throws -> Written {
+        let hold = try XCTUnwrap(PDFOverlayPageController.holdRecognizer(on: canvas))
+        let samples = held.samples(from: start(of: n)) ?? samples(n)
+        var outline = samples.map(\.location), stroke: PKStroke?
+        let ends = (outline[0], outline[outline.count - 1])
+        try touch(from: ends.0, to: ends.1, on: canvas) { _ in
+            stroke = try write(n, at: nil, on: canvas, controller, samples: samples) {
+                guard held != .no else { return }
+                hold.lineLikeAtHold = true
+                hold.heldAtEnd = true
+                hold.onHold?(hold)
+                // A held shape turns and scales with the Pencil until the lift.
+                outline = held == .line ? [ends.0, ends.1]
+                    : try XCTUnwrap(hold.heldShape, "held into a shape").shape(to: ends.1).outline()
+            }
+        }
+        return Written(committed: try XCTUnwrap(stroke), outline: outline, tolerance: held == .no ? 1.5 : 0.3)
+    }
+
+    /// A Pencil touch only the hold recogniser of `view` sees, from `start` to `end` in page points. Returns when it began.
+    @discardableResult
+    private static func touch(from start: CGPoint, to end: CGPoint, pause: TimeInterval = 0.005, _ own: HoldRecognizer? = nil,
+                              on view: UIView, atItsEnd: (Date) throws -> Void = { _ in }) throws -> Date {
+        let hold = try XCTUnwrap(own ?? (view as? PKCanvasView).flatMap(PDFOverlayPageController.holdRecognizer))
+        let space: UIView = (view as? PKCanvasView)?.pageSpace ?? view
+        let touch = PencilTouchStub(window: UIWindow(), view: view, at: space.convert(start, to: nil))
+        let event = PencilEventStub(touch)
+        let began = Date()
+        hold.touchesBegan([touch], with: event)
+        touch.point = space.convert(end, to: nil)
+        touch.stubPhase = .moved
+        hold.touchesMoved([touch], with: event)
+        try atItsEnd(began)
+        touch.stubPhase = .ended
+        hold.touchesEnded([touch], with: event)
+        Thread.sleep(forTimeInterval: pause)
+        return began
+    }
+
+    /// Exactly the strokes `written`, stroke 0 first, are on the page and saved, each once, and each as it is to be.
+    private static func assertDrawn(_ written: [Written], on canvas: PKCanvasView, _ session: DocumentSession,
+                                    _ label: String, file: StaticString = #filePath, line: UInt = #line) {
+        assertEachOnce(0..<written.count, on: canvas, session, label, file: file, line: line)
+        for stroke in canvas.drawing.strokes {
+            let n = nearestStart(to: stroke.path.first?.location ?? .zero)
+            guard n < written.count else { continue }
+            let outline = written[n].outline
+            let off = stroke.path.map { point in
+                zip(outline, outline.dropFirst())
+                    .map { ShapeRecognizer.distance(from: point.location, toSegment: $0, $1) }.min() ?? 0
+            }.max() ?? .infinity
+            XCTAssertLessThan(off, written[n].tolerance, "\(label): stroke \(n) is what was drawn, or held",
+                              file: file, line: line)
+        }
+    }
+
+    /// The stroke of the slow trial that begins nearest `point`.
+    private static func nearestStart(to point: CGPoint) -> Int {
+        (0..<80).min { hypot(start(of: $0).x - point.x, start(of: $0).y - point.y)
+            < hypot(start(of: $1).x - point.x, start(of: $1).y - point.y) } ?? -1
+    }
+
+    /// PencilKit commits nothing more for as long as the quiet checks wait: every flight still open is given up.
+    private static func giveUp(_ controller: PDFOverlayPageController) {
+        for _ in 0..<InkFlights.quietChecksBeforeGivingUp { controller.recoverDiscarded(controller.inkFlights.quietCheck()) }
+    }
+
+    /// The ink the strokes are to be in. Those PencilKit commits in one change keep its own ink, made visible once
+    /// something lands for them, and still clear beside a scribble's erase; it has only been seen to commit one at a time.
+    private enum ExpectedInk { case pens, visible, any }
+
+    /// Exactly the strokes `numbers` of the slow trial are on the page and saved, each once, in the `ink` expected.
+    private static func assertEachOnce(_ numbers: Range<Int>, on canvas: PKCanvasView, _ session: DocumentSession,
+                                       _ label: String, ink: ExpectedInk = .pens,
+                                       file: StaticString = #filePath, line: UInt = #line) {
+        for (place, strokes) in [("on the page", canvas.drawing.strokes), ("saved", session.drawing(on: 0).strokes)] {
+            let found = strokes.map { nearestStart(to: $0.path.first?.location ?? .zero) }
+            XCTAssertEqual(found.sorted(), Array(numbers), "\(label): each stroke \(place) once", file: file, line: line)
+            if ink != .any {
+                XCTAssertTrue(strokes.allSatisfy { alpha($0.ink.color) == 1 }, "\(label): visible, \(place)",
+                              file: file, line: line)
+            }
+            if ink == .pens {
+                XCTAssertTrue(strokes.allSatisfy { $0.ink.inkType == .fountainPen }, "\(label): in the pen's ink, \(place)",
+                              file: file, line: line)
+            }
+        }
     }
 
     /// An undo step as PencilKit makes one: `strokes` come off the canvas wherever they are, and redo puts the page
