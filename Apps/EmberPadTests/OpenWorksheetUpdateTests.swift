@@ -431,6 +431,32 @@ final class OpenWorksheetUpdateTests: XCTestCase {
         XCTAssertFalse(library.inkClearWaitsForWriting && library.inkClearIsLookedAtAgain && flip.studentSession === session)
     }
 
+    /// Class or a recording begins while the sync runs: before the backup, once the Mac has it, or while the last strokes
+    /// land. Each leaves the open worksheet with its ink, and writing goes on.
+    func testClassStartingAtAnyMomentOfTheSyncStopsTheClearing() async throws {
+        let ids = try await syncPair()
+        let flip = try await openEditor(ids.student)
+        let session = try XCTUnwrap(flip.studentSession)
+        try ageSavedInk()
+        publishHomework(after: 60)
+        for moment in 1...3 {
+            var asked = 0
+            library.holdsUpdates = {
+                asked += 1
+                return asked >= moment
+            }
+            await syncOnce()
+            XCTAssertEqual(asked, moment, "the clearing stopped the first time class was on")
+            try await assertUntouched(flip, session, ids)
+            XCTAssertEqual(sync.notice, SyncClient.oldInkNotice(1), "moment \(moment)")
+            XCTAssertEqual((flip.studentRenderer as? PDFOverlayPageController)?.pdfView.isUserInteractionEnabled, true)
+        }
+        library.holdsUpdates = { false }
+        await syncOnce()
+        XCTAssertNil(sync.notice)
+        try await assertSavedInk(ids.student, [0, 0, 0])
+    }
+
     /// Each page answers for itself. One with a stroke made since the evening keeps all its ink, one he only changed since
     /// then too, and the rest are cleared. With nothing old left, the open worksheet is not even opened afresh.
     func testAPagePreparedSinceTheEveningKeepsItsInk() async throws {
