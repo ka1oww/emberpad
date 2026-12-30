@@ -52,6 +52,45 @@ final class SharpInkTests: XCTestCase {
         XCTAssertNil(sharp.view.superview)
     }
 
+    /// What the window really shows at the furthest zoom: the sheet's print under and beside the sharp ink, white paper,
+    /// and the ink's own sharp edge, with none of the page's softer ink showing round it.
+    func testThePrintShowsUnderTheSharpInk() throws {
+        let sheet = UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 612, height: 792)).pdfData { context in
+            context.beginPage()
+            UIColor.black.setFill()
+            context.fill(CGRect(x: 290, y: 410, width: 30, height: 10))
+        }
+        let line = Self.line(from: CGPoint(x: 280, y: 380), to: CGPoint(x: 340, y: 430))
+        let page = try page([line], zoomedOn: CGPoint(x: 306, y: 400), pdf: XCTUnwrap(PDFDocument(data: sheet)))
+        HoldPage.turn(1)
+        XCTAssertNotNil(page.ink.sharpInk.shown)
+        let window = page.window, scale = window.screen.scale
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = scale
+        let picture = try XCTUnwrap(UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
+            XCTAssertTrue(window.drawHierarchy(in: window.bounds, afterScreenUpdates: false))
+        }.cgImage)
+        let width = picture.width, height = picture.height
+        var gray = [UInt8](repeating: 0, count: width * height)
+        gray.withUnsafeMutableBytes { raw in
+            CGContext(data: raw.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(),
+                      bitmapInfo: CGImageAlphaInfo.none.rawValue)?.draw(picture, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        func dark(_ point: CGPoint) -> UInt8 {
+            let there = page.ink.convert(point, to: window)
+            let x = Int(there.x * scale), y = Int(there.y * scale)
+            guard (0..<width).contains(x), (0..<height).contains(y) else { return 0 }
+            return 255 - gray[y * width + x]
+        }
+        XCTAssertGreaterThan(dark(CGPoint(x: 296, y: 415)), 200, "the print shows")
+        XCTAssertLessThan(dark(CGPoint(x: 296, y: 404)), 20, "the paper is white")
+        let middle = CGPoint(x: 298, y: 395)
+        XCTAssertGreaterThan(dark(middle), 200, "the ink shows")
+        let edge = Self.edge(across: middle, direction: CGVector(dx: -0.64, dy: 0.77), pixel: 1 / (page.controller.pdfView.scaleFactor * scale), alpha: dark)
+        print("EP254 on screen: print \(dark(CGPoint(x: 296, y: 415))), paper \(dark(CGPoint(x: 296, y: 404))), ink \(dark(middle)), its edge \(edge) pixels")
+        XCTAssertLessThanOrEqual(edge, 3, "only the sharp ink shows")
+    }
+
     /// Strokes written at the furthest zoom, landing in bursts: from each lift on, every stroke is on screen on every
     /// frame, the ink already there too, and in the end all of it is in the sharp ink and in PencilKit's own tiles.
     func testNoInkIsMissingOnAnyFrameWhileWritingAtTheFurthestZoom() throws {
@@ -414,7 +453,7 @@ final class SharpInkTests: XCTestCase {
 
     /// A worksheet whose first page holds `strokes`, at the furthest zoom with page point `point` in the middle, its
     /// sharp ink showing.
-    private func page(_ strokes: [PKStroke], zoomedOn point: CGPoint, a3: Bool = false) throws -> Page {
+    private func page(_ strokes: [PKStroke], zoomedOn point: CGPoint, a3: Bool = false, pdf: PDFDocument? = nil) throws -> Page {
         let suiteName = "EmberPadTests.EP254.\(UUID().uuidString)"
         suiteNames.append(suiteName)
         let tools = ToolState(defaults: UserDefaults(suiteName: suiteName)!)
@@ -422,9 +461,8 @@ final class SharpInkTests: XCTestCase {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("ep254-\(UUID().uuidString)", isDirectory: true)
         roots.append(root)
         var session = try StudentMirrorFixture.session(.student, pages: 2, root: root)
-        if a3 {
-            let pdf = try XCTUnwrap(PDFDocument(data: PaperTemplateRenderer.pdfData(for: .a3Squared)))
-            session = DocumentSession(record: session.record, pdf: pdf, originalURL: root.appendingPathComponent("a3.pdf"),
+        if let pdf = try pdf ?? (a3 ? XCTUnwrap(PDFDocument(data: PaperTemplateRenderer.pdfData(for: .a3Squared))) : nil) {
+            session = DocumentSession(record: session.record, pdf: pdf, originalURL: root.appendingPathComponent("sheet.pdf"),
                                       pages: PageManifest(pages: [.pdf(0)]), drawings: [:], store: try LibraryStore(root: root))
         }
         session.update(PKDrawing(strokes: strokes), page: 0)

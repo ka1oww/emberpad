@@ -1044,8 +1044,10 @@ final class PageInkView: UIView {
         }
     }
 
-    /// The sharp ink has come or gone: the landing's cover shows only where it is not, as it has that ink.
+    /// The sharp ink has come or gone: the page's own ink is hidden where it is, and the landing's cover shows only where
+    /// it is not, as it has that ink.
     func sharpInkDidChange() {
+        maskErasePatches()
         guard let watch = landingGuard, let cover = landingCover, !cover.isHidden else { return }
         mask(cover, to: watch.reach, butNot: sharpInk.shown?.part.rect)
     }
@@ -1186,6 +1188,7 @@ final class PageInkView: UIView {
         let page = tilesOutsideErasePatches(all)
         // EP254: nor for a tile under sharp ink drawn before the stroke landed.
         sharpInk.check { self.tilesShowLandedInk(page) }
+        if sharpInk.shown != nil, erasePatchHostsChanged { maskErasePatches() }
         let tiles = tilesOutsideStaleSharpInk(page)
         // EP113: no layer is hidden or masked while the page is still drawing a landing its drawing has changed
         // since (an undo just after writing). PencilKit then draws the drawings the landing passed through after the
@@ -2103,20 +2106,22 @@ final class PageInkView: UIView {
     /// Whether a view PencilKit draws the page in has come or gone since the holes were cut: it draws the page in a
     /// view of its own while a stroke is down (EP144).
     private var erasePatchHostsChanged: Bool {
-        guard erasePatches.values.contains(where: \.shown) else { return false }
+        guard sharpInk.shown != nil || erasePatches.values.contains(where: \.shown) else { return false }
         let hosts = erasePatchHosts()
         return hosts.count != erasePatchMasks.count || !hosts.allSatisfy { host in erasePatchMasks.contains { $0.view === host } }
     }
 
     /// The views PencilKit draws the page's ink in: not the patches, the live pen's or the set-aside layers, nor the
-    /// scroll indicators, as for a scribble's cut.
+    /// scroll indicators, as for a scribble's cut, nor the sharp ink (EP254).
     private func erasePatchHosts() -> [UIView] {
-        canvas.subviews.filter { view in !(view is PKCanvasView) && view.bounds.width >= 32 && view.bounds.height >= 32 }
+        canvas.subviews.filter { view in !(view is PKCanvasView) && view !== sharpInk.view && view.bounds.width >= 32 && view.bounds.height >= 32 }
     }
 
-    /// Hides the page in every shown patch's square: a mask on each view PencilKit draws the page in.
+    /// Hides the page in every shown patch's square: a mask on each view PencilKit draws the page in. EP254: and under the
+    /// sharp ink, which goes before a patch comes and comes back once they have gone, so the two never overlap.
     private func maskErasePatches() {
-        let holes = erasePatches.values.filter(\.shown).map { onPixels($0.cell) }
+        let patches = erasePatches.values.filter(\.shown).map { onPixels($0.cell) }
+        let holes = patches.isEmpty ? [sharpInk.shown?.part.rect].compactMap { $0 } : patches
         let hosts = holes.isEmpty ? [] : erasePatchHosts()
         CATransaction.begin()
         CATransaction.setDisableActions(true)

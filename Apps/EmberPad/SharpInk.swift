@@ -2,13 +2,14 @@ import PencilKit
 import UIKit
 
 /// EP254: past the zoom a whole page's ink is drawn for (`PageInkView.maximumInkScale`), one page's ink on screen, drawn
-/// again at the screen's own pixels and shown over PencilKit's softer tiles. PencilKit draws all of a page's ink,
+/// again at the screen's own pixels and shown in place of PencilKit's softer tiles. PencilKit draws all of a page's ink,
 /// off screen too, so its memory grows with the square of the zoom (an A3 page takes 280 MB at 4 and 1.5 GB at 10, the
 /// most a canvas zooms to). This picture is about a screen in size however far in the page is zoomed.
 ///
 /// It lies just above PencilKit's tiles and below everything else on the page (the Pencil's capture canvas, the live
-/// pen, lifted and set-aside ink), so writing shows on it at once. It is white where there is no ink, which hides the
-/// tiles; the page's ink multiplies into the paper, so white changes nothing.
+/// pen, lifted and set-aside ink), so writing shows on it at once. It is clear where there is no ink, so the print shows,
+/// and PencilKit's views are masked off under it (`PageInkView.sharpInkDidChange`). Not white to hide them: the page's
+/// ink is meant to multiply into the paper, but where Core Animation does not do that, white hides the print.
 ///
 /// It must never show ink the page has lost, nor hide ink the page has gained:
 /// - Once the page's drawing changes the picture is stale. If the page lost or changed a stroke in it, it goes. If the
@@ -45,7 +46,8 @@ final class SharpInk {
         self.page = page
         view.isUserInteractionEnabled = false
         view.accessibilityElementsHidden = true
-        view.backgroundColor = .white
+        view.backgroundColor = .clear
+        view.isOpaque = false
         view.layer.contentsGravity = .resize
     }
 
