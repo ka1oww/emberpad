@@ -267,6 +267,98 @@ final class SharpInkTests: XCTestCase {
         }
     }
 
+    /// A line scribbled out at the furthest zoom goes, from the sharp ink too, and the line beside it stays all along.
+    func testAScribbleErasesOverTheSharpInk() throws {
+        let taken = Self.line(from: CGPoint(x: 285, y: 390), to: CGPoint(x: 327, y: 390))
+        let kept = Self.line(from: CGPoint(x: 285, y: 435), to: CGPoint(x: 327, y: 435))
+        let page = try page([kept, taken], zoomedOn: CGPoint(x: 306, y: 400))
+        let sampler = FrameSampler(page)
+        sampler.watch(kept, "the line kept")
+        let corners = ScribbleFixtures.zigzag(from: 283, to: 329, top: 378, bottom: 402, peaks: 6)
+        var pencil = page.pencil()
+        pencil.down(at: corners[0])
+        for (from, to) in zip(corners, corners.dropFirst()) {
+            for step in 1...8 {
+                let t = CGFloat(step) / 8
+                pencil.move(to: CGPoint(x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t))
+            }
+        }
+        pencil.lift()
+        XCTAssertNil(page.ink.sharpInk.shown, "the scribble's cut in PencilKit's tiles shows")
+        wait(until: { page.canvas.drawing.strokes.count == 1 }, 3)
+        XCTAssertEqual(page.canvas.drawing.strokes.count, 1, "the line and the scribble are gone")
+        wait(until: { page.ink.sharpInk.shown != nil && !page.ink.sharpInk.isWaiting }, 5)
+        HoldPage.turn(0.2)
+        sampler.stop()
+        XCTAssertEqual(page.ink.sharpInk.shown?.looks.count, 1, "the ink is sharp again")
+        for point in Self.points(on: taken) { XCTAssertLessThan(Self.shownAlpha(page.ink, at: point), 0.1, "erased") }
+        XCTAssertEqual(sampler.missing, [], "\(sampler.frames) frames read")
+    }
+
+    /// A line moved with the lasso at the furthest zoom shows where it is put and not where it was, and the line beside it
+    /// stays all along.
+    func testTheLassoMovesInkOverTheSharpInk() throws {
+        let line = Self.line(from: CGPoint(x: 290, y: 385), to: CGPoint(x: 322, y: 385))
+        let kept = Self.line(from: CGPoint(x: 285, y: 445), to: CGPoint(x: 327, y: 445))
+        let page = try page([kept, line], zoomedOn: CGPoint(x: 306, y: 400))
+        page.controller.tools.select(.lasso)
+        HoldPage.turn(0.2)
+        let sampler = FrameSampler(page)
+        sampler.watch(kept, "the line kept")
+        let recognizer = try XCTUnwrap(InkSelectionController.lassoRecognizer(on: page.canvas))
+        func onWindow(_ degrees: Int) -> CGPoint {
+            let angle = CGFloat(degrees) * .pi / 180
+            return page.ink.convert(CGPoint(x: 306 + 24 * cos(angle), y: 385 + 12 * sin(angle)), to: nil)
+        }
+        let touch = PencilTouchStub(window: page.window, view: page.canvas, at: onWindow(0))
+        recognizer.touchesBegan([touch], with: PencilEventStub(touch))
+        for degrees in stride(from: 5, through: 360, by: 5) {
+            HoldPage.turn(0.004)
+            touch.point = onWindow(degrees)
+            touch.time = ProcessInfo.processInfo.systemUptime
+            touch.stubPhase = .moved
+            recognizer.touchesMoved([touch], with: PencilEventStub(touch))
+        }
+        touch.stubPhase = .ended
+        recognizer.touchesEnded([touch], with: PencilEventStub(touch))
+        HoldPage.turn(0.3)
+        XCTAssertEqual(page.controller.inkSelection.selection?.indices.count, 1, "the lasso selects the line")
+        let overlay = page.controller.inkSelection.overlay
+        func onOverlay(_ y: CGFloat) -> CGPoint { overlay.convert(CGPoint(x: 306, y: y), from: page.canvas.pageSpace) }
+        _ = overlay.beginDrag(at: onOverlay(385), to: onOverlay(385))
+        for step in 1...12 {
+            overlay.continueDrag(to: onOverlay(385 + 30 * CGFloat(step) / 12))
+            HoldPage.turn(1.0 / 60)
+        }
+        overlay.endDrag(at: onOverlay(415))
+        page.controller.tools.select(.pen)
+        wait(until: { page.canvas.drawing.strokes.count == 2 && page.ink.sharpInk.shown?.looks.count == 2 && !page.ink.sharpInk.isWaiting }, 5)
+        HoldPage.turn(0.3)
+        sampler.stop()
+        XCTAssertEqual(page.ink.sharpInk.shown?.looks.count, 2, "the ink is sharp again")
+        for point in Self.points(on: line) {
+            XCTAssertLessThan(Self.shownAlpha(page.ink, at: point), 0.1, "gone from where it was")
+            XCTAssertGreaterThan(Self.shownAlpha(page.ink, at: CGPoint(x: point.x, y: point.y + 30)), 0.5, "shown where it was put")
+        }
+        XCTAssertEqual(sampler.missing, [], "\(sampler.frames) frames read")
+    }
+
+    /// The laser at the furthest zoom points under the Pencil and leaves the sharp ink as it is.
+    func testTheLaserPointsOverTheSharpInk() throws {
+        let page = try page([Self.line(from: CGPoint(x: 285, y: 390), to: CGPoint(x: 327, y: 390))], zoomedOn: CGPoint(x: 306, y: 400))
+        page.controller.tools.select(.laser)
+        HoldPage.turn(0.3)
+        for point in [CGPoint(x: 300, y: 380), CGPoint(x: 320, y: 420)] {
+            page.controller.laserEvent(.moved(page.ink.convert(point, to: page.controller.pdfView)))
+            let dot = page.controller.laserDot
+            let there = page.ink.convert(point, to: page.controller.view)
+            XCTAssertFalse(dot.isHidden)
+            XCTAssertEqual(dot.position.x, there.x, accuracy: 1)
+            XCTAssertEqual(dot.position.y, there.y, accuracy: 1)
+            XCTAssertNotNil(page.ink.sharpInk.shown)
+        }
+    }
+
     /// On an A3 page full of ink at the furthest zoom, PencilKit's tiles take no more memory than at the most it took
     /// before EP254 (its cap), and the sharp ink about a screen more.
     func testSharpInkTakesAScreenOfMemoryOnAFullA3Page() throws {
