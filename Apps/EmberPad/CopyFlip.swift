@@ -60,10 +60,18 @@ protocol CopyFlipRenderer: WorksheetPageRenderer {
     func claimTools()
     /// EP245: no Pencil is down and every ink change has landed, so the worksheet may be updated under this copy.
     var isInkSettled: Bool { get }
+    /// EP249: whether each page on screen shows exactly the strokes that are saved for it, one by one: none missing,
+    /// and none saved twice.
+    var savesInkAsShown: Bool { get }
 }
 
 extension PDFOverlayPageController: CopyFlipRenderer {
     var isInkSettled: Bool { inkEditsMayLand && !hasPendingInk }
+    var savesInkAsShown: Bool {
+        canvases.allSatisfy { page, canvas in
+            inkStrokes(of: canvas).map(InkStrokeID.init) == session.drawing(on: page).strokes.map(InkStrokeID.init)
+        }
+    }
 
     func flipPosition() -> ReadingPosition? {
         ReadingPosition.capture(from: pdfView, pageID: { [session] in session.page(at: $0)?.id }, notesFit: notesFit)

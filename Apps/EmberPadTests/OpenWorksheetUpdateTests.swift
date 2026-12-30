@@ -8,7 +8,7 @@ import EmberSyncKit
 
 /// EP245: a sync brings new bytes for the worksheet that is open in the real editor. Its ink goes to the Mac, and then
 /// the new pages take its place on the canvas; if anything is in the way, the worksheet and its ink stay as they are
-/// and writing goes on. The Mac is the in-test `SyntheticMac`; every PDF and name is synthetic.
+/// and writing goes on. EP249: the same way, its old ink goes for the next lesson. The Mac is the in-test `SyntheticMac`; every PDF and name is synthetic.
 @MainActor
 final class OpenWorksheetUpdateTests: XCTestCase {
     private var root: URL!
@@ -312,6 +312,393 @@ final class OpenWorksheetUpdateTests: XCTestCase {
         try await assertMarks(openEditor(ids.student), [1: new], "after a relaunch")
     }
 
+    // MARK: - Old ink cleared for the next lesson (EP249)
+
+    /// The worksheet is left open after class. The next sync clears it where it is: the same worksheet on the same page,
+    /// with only the homework marked; the Teacher copy, the undo of the open page and the editor's own saves bring nothing
+    /// back; and what is written then stays, whatever the Mac says again.
+    func testTheOldInkOfTheOpenWorksheetGoesForTheNextLesson() async throws {
+        let ids = try await syncPair()
+        let flip = try await openEditor(ids.student)
+        try await show(page: 1)
+        let before = try XCTUnwrap(flip.studentSession)
+        // Strokes of last week on the open page, with their undo steps.
+        let old = try XCTUnwrap(flip.studentRenderer as? PDFOverlayPageController)
+        old.clearInk(onPage: 1)
+        await pause(0.6)
+        let undo = try XCTUnwrap(old.canvases[1]?.undoManager)
+        XCTAssertTrue(undo.canUndo)
+        undo.undo()
+        await pause(0.3)
+        XCTAssertTrue(before.hasAnyInk)
+        XCTAssertTrue(undo.canRedo)
+        try await library.flush()
+        try ageSavedInk()
+
+        publishHomework(after: 60)
+        await syncOnce()
+        XCTAssertNil(sync.notice)
+        let session = try XCTUnwrap(flip.studentSession)
+        XCTAssertFalse(session === before)
+        XCTAssertTrue(before.isRetired)
+        XCTAssertFalse(session.hasAnyInk)
+        XCTAssertTrue(library.liveSession(for: ids.student) === session)
+        XCTAssertEqual(session.homeworkMarks.keys.sorted(), [1])
+        XCTAssertEqual(flip.teacherSession?.hasAnyInk, true, "the Teacher copy keeps its ink")
+        let documents = try await store.documents()
+        XCTAssertEqual(Set(documents.map(\.id)), [ids.student, ids.teacher], "never a second copy")
+        XCTAssertEqual(documents.first { $0.id == ids.student }?.hasInk, false)
+        await pause(0.5)
+        XCTAssertEqual(chrome.currentPage, 1, "still on the page it was on")
+        let packages = try XCTUnwrap(mac.backups?.received).filter { $0.header.kind == .ink && $0.header.documentID == ids.student }
+        XCTAssertEqual(try packages.map { try InkPackage.decode($0.bytes).pages.map(\.page) }, [[1]], "all of it is on the Mac")
+
+        // Nothing brings it back: not undo or redo, not the pages that went, not their saves.
+        let renderer = try XCTUnwrap(flip.studentRenderer as? PDFOverlayPageController)
+        XCTAssertFalse(renderer === old)
+        XCTAssertFalse(undo.canUndo || undo.canRedo)
+        let next = try XCTUnwrap(renderer.canvases[1]?.undoManager)
+        XCTAssertFalse(next.canUndo || next.canRedo)
+        before.update(Self.ink(at: 10), page: 0)
+        try await before.flush()
+        try await assertSavedInk(ids.student, [0, 0, 0])
+
+        // Class: he writes, and the same instruction comes with every sync.
+        XCTAssertTrue(renderer.pdfView.isUserInteractionEnabled)
+        session.update(Self.ink(at: 200, made: Date()), page: 1)
+        for minute in 2...3 {
+            publishHomework(after: TimeInterval(minute) * 60)
+            await syncOnce()
+        }
+        XCTAssertTrue(flip.studentSession === session)
+        try await assertSavedInk(ids.student, [0, 1, 0])
+        await closeEditor()
+        try relaunch()
+        await syncOnce()
+        try await assertSavedInk(ids.student, [0, 1, 0])
+    }
+
+    /// Presenting, recording, the Pencil on the glass, ink of the last five minutes, a Mac that does not take the backup:
+    /// each leaves the open worksheet as it is, and the line under Mac sync says that it waits. Once nothing is in the way
+    /// the quiet check clears it, with nothing new on the Mac and the worksheet still open.
+    func testOldInkWaitsWhileTheWorksheetIsInUse() async throws {
+        let ids = try await syncPair()
+        let flip = try await openEditor(ids.student)
+        let session = try XCTUnwrap(flip.studentSession)
+        let renderer = try XCTUnwrap(flip.studentRenderer as? PDFOverlayPageController)
+        try ageSavedInk()
+        publishHomework(after: 60)
+        func waits(_ why: String, looksAgain: Bool = true, line: UInt = #line) async throws {
+            await syncOnce()
+            try await assertUntouched(flip, session, ids, line: line)
+            XCTAssertEqual(sync.notice, SyncClient.oldInkNotice(1), why, line: line)
+            XCTAssertEqual(session.homeworkMarks.keys.sorted(), [1], "\(why): the homework is marked all the same", line: line)
+            XCTAssertEqual(library.inkClearWaitsForWriting, looksAgain, why, line: line)
+            let check = await sync.checkForChanges()
+            XCTAssertEqual(check, .unchanged, why, line: line)
+            try await assertUntouched(flip, session, ids, line: line)
+        }
+
+        library.holdsUpdates = { true }
+        try await waits("presenting or recording")
+        XCTAssertFalse(library.inkClearIsLookedAtAgain, "not asked for while the class watches")
+        library.holdsUpdates = { false }
+
+        let touch = PencilTouchStub(window: try XCTUnwrap(hostWindow), view: renderer.pdfView, at: CGPoint(x: 200, y: 300))
+        renderer.pencilTouch = touch
+        try await waits("the Pencil is down")
+        touch.stubPhase = .ended
+        renderer.pencilTouch = nil
+
+        library.quietAfterInk = 300
+        try age(ids.teacher, by: 60)
+        try await waits("the other copy was written on a minute ago")
+        try ageSavedInk()
+
+        let backups = mac.backups
+        mac.backups = nil
+        try await waits("the Mac took no backup", looksAgain: false)
+        mac.backups = backups
+
+        library.holdsUpdates = { true }
+        try await waits("presenting again")
+        library.holdsUpdates = { false }
+        XCTAssertTrue(library.inkClearIsLookedAtAgain)
+        let check = await sync.checkForChanges()
+        XCTAssertEqual(check, .synced)
+        XCTAssertNil(sync.notice)
+        XCTAssertEqual(flip.studentSession?.hasAnyInk, false)
+        try await assertSavedInk(ids.student, [0, 0, 0])
+        XCTAssertFalse(library.inkClearWaitsForWriting && library.inkClearIsLookedAtAgain && flip.studentSession === session)
+    }
+
+    /// Class or a recording begins while the sync runs: before the backup, once the Mac has it, or while the last strokes
+    /// land. Each leaves the open worksheet with its ink, and writing goes on.
+    func testClassStartingAtAnyMomentOfTheSyncStopsTheClearing() async throws {
+        let ids = try await syncPair()
+        let flip = try await openEditor(ids.student)
+        let session = try XCTUnwrap(flip.studentSession)
+        try ageSavedInk()
+        publishHomework(after: 60)
+        for moment in 1...3 {
+            var asked = 0
+            library.holdsUpdates = {
+                asked += 1
+                return asked >= moment
+            }
+            await syncOnce()
+            XCTAssertEqual(asked, moment, "the clearing stopped the first time class was on")
+            try await assertUntouched(flip, session, ids)
+            XCTAssertEqual(sync.notice, SyncClient.oldInkNotice(1), "moment \(moment)")
+            XCTAssertEqual((flip.studentRenderer as? PDFOverlayPageController)?.pdfView.isUserInteractionEnabled, true)
+        }
+        library.holdsUpdates = { false }
+        await syncOnce()
+        XCTAssertNil(sync.notice)
+        try await assertSavedInk(ids.student, [0, 0, 0])
+    }
+
+    /// Each page answers for itself. One with a stroke made since the evening keeps all its ink, one he only changed since
+    /// then too, and the rest are cleared. With nothing old left, the open worksheet is not even opened afresh.
+    func testAPagePreparedSinceTheEveningKeepsItsInk() async throws {
+        let ids = try await syncPair()
+        let flip = try await openEditor(ids.student)
+        let session = try XCTUnwrap(flip.studentSession)
+        try write(PKDrawing(strokes: Self.ink(at: 80).strokes + Self.ink(at: 120, made: Date()).strokes), page: 0, in: flip)
+        try write(Self.ink(at: 80), page: 2, in: flip)
+        XCTAssertTrue(session.hasAnyInk)
+        try await library.flush()
+        try ageSavedInk()
+        publishHomework(after: 60, before: Date(timeIntervalSinceNow: -300))
+        await syncOnce()
+        try await assertSavedInk(ids.student, [2, 0, 0])
+        XCTAssertEqual(flip.studentSession?.drawing(on: 0).strokes.count, 2)
+
+        // The next lesson: the only ink left is younger than its evening.
+        let kept = try XCTUnwrap(flip.studentSession)
+        publishHomework(after: 120, id: "2027-01-16-1600-a", before: Date(timeIntervalSinceNow: -300))
+        await syncOnce()
+        XCTAssertTrue(flip.studentSession === kept)
+        XCTAssertFalse(kept.isRetired)
+        XCTAssertEqual((flip.studentRenderer as? PDFOverlayPageController)?.pdfView.isUserInteractionEnabled, true, "writing goes on")
+        XCTAssertNil(sync.notice)
+        try write(Self.ink(at: 30, made: Date()), page: 1, in: flip)
+        try await library.flush()
+        try await assertSavedInk(ids.student, [2, 1, 0])
+        let record = try await store.document(ids.student)
+        XCTAssertEqual(record.clearedLessons, ["2027-01-15-1600-a", "2027-01-16-1600-a"])
+    }
+
+    /// What the Mac holds is compared with the page stroke by stroke before anything goes: every stroke once, none twice.
+    /// Saved ink that is not what the page shows, here with a stroke in it twice and then with one missing, clears nothing.
+    func testTheBackedUpInkIsThePagesInkStrokeByStroke() async throws {
+        let ids = try await syncPair()
+        let flip = try await openEditor(ids.student)
+        let session = try XCTUnwrap(flip.studentSession)
+        let strokes = (0..<12).flatMap { Self.ink(at: 20 + CGFloat($0) * 9, made: Date(timeIntervalSince1970: 1_000 + Double($0))).strokes }
+        try write(PKDrawing(strokes: strokes), page: 0, in: flip)
+        let shown = session.drawing(on: 0).strokes
+        XCTAssertEqual(shown.count, 12)
+        publishHomework(after: 60)
+        for wrong in [shown + [shown[5]], Array(shown.dropLast())] {
+            session.update(PKDrawing(strokes: wrong), page: 0)
+            try await library.flush()
+            try ageSavedInk()
+            await syncOnce()
+            XCTAssertTrue(flip.studentSession === session)
+            XCTAssertEqual(sync.notice, SyncClient.oldInkNotice(1))
+            try await assertSavedInk(ids.student, [wrong.count, 1, 0])
+            XCTAssertEqual(flip.studentRenderer?.savesInkAsShown, false)
+        }
+        session.update(PKDrawing(strokes: shown), page: 0)
+        try await library.flush()
+        try ageSavedInk()
+        await syncOnce()
+        XCTAssertNil(sync.notice)
+        try await assertSavedInk(ids.student, [0, 0, 0])
+        let last = try XCTUnwrap(mac.backups?.received.last { $0.header.kind == .ink && $0.header.documentID == ids.student })
+        let page = try XCTUnwrap(try InkPackage.decode(last.bytes).pages.first { $0.page == 0 })
+        let backedUp = try PKDrawing(data: page.drawing).strokes
+        XCTAssertEqual(backedUp.count, shown.count)
+        for (mine, his) in zip(backedUp, shown) {
+            XCTAssertEqual(mine.path.creationDate.timeIntervalSince(his.path.creationDate), 0, accuracy: 0.001)
+            XCTAssertEqual(mine.path.map(\.location), his.path.map(\.location))
+        }
+        XCTAssertEqual(Set(backedUp.map(\.path.creationDate)).count, shown.count, "none twice")
+    }
+
+    /// Saved ink that is not what the page shows does not mend itself, so the quiet check does not try again each minute,
+    /// which would stop the pen each time. The next ordinary sync looks again, and the pen is not stopped for that either.
+    func testInkThatIsNotAsShownWaitsForTheNextSyncAndLeavesThePenAlone() async throws {
+        let ids = try await syncPair()
+        let flip = try await openEditor(ids.student)
+        let session = try XCTUnwrap(flip.studentSession)
+        try write(Self.ink(at: 20), page: 0, in: flip)
+        let shown = session.drawing(on: 0).strokes
+        XCTAssertEqual(shown.count, 1)
+        try await library.flush()
+        try ageSavedInk()
+        publishHomework(after: 60)
+        let pdfView = try XCTUnwrap(flip.studentRenderer as? PDFOverlayPageController).pdfView
+        var stops = 0
+        let watch = pdfView.observe(\.isUserInteractionEnabled, options: .new) { _, change in
+            if change.newValue == false { stops += 1 }
+        }
+        defer { watch.invalidate() }
+        func staysUntilTheNextSync(stopped: Int, _ when: String, line: UInt = #line) async throws {
+            await syncOnce()
+            for _ in 0..<3 {
+                let check = await sync.checkForChanges()
+                XCTAssertEqual(check, .unchanged, when, line: line)
+            }
+            XCTAssertEqual(stops, stopped, "how often the pen was stopped, \(when)", line: line)
+            XCTAssertFalse(library.inkClearIsLookedAtAgain, when, line: line)
+            XCTAssertEqual(sync.notice, SyncClient.oldInkNotice(1), when, line: line)
+            XCTAssertTrue(flip.studentSession === session, when, line: line)
+            XCTAssertTrue(pdfView.isUserInteractionEnabled, when, line: line)
+            let record = try await store.document(ids.student)
+            XCTAssertEqual(record.clearedLessons, [], when, line: line)
+        }
+
+        // It shows only once the last strokes have landed: the pen is stopped that one time.
+        var asked = 0
+        library.holdsUpdates = {
+            asked += 1
+            if asked == 3 { session.update(PKDrawing(strokes: shown + shown), page: 0) }
+            return false
+        }
+        try await staysUntilTheNextSync(stopped: 1, "found with the pen stopped")
+        library.holdsUpdates = { false }
+        try await library.flush()
+        try ageSavedInk()
+        stops = 0
+        try await staysUntilTheNextSync(stopped: 0, "found before")
+        try await assertSavedInk(ids.student, [2, 1, 0])
+
+        session.update(PKDrawing(strokes: shown), page: 0)
+        try await library.flush()
+        try ageSavedInk()
+        await syncOnce()
+        XCTAssertNil(sync.notice)
+        try await assertSavedInk(ids.student, [0, 0, 0])
+    }
+
+    /// The iPad was asleep all night with the worksheet open, and starts again in the morning.
+    func testAWorksheetReopenedAtLaunchIsClearedByTheLaunchSync() async throws {
+        let ids = try await syncPair()
+        _ = try await openEditor(ids.student)
+        try ageSavedInk()
+        publishHomework(after: 60)
+        hostWindow?.rootViewController = nil
+        await pause(0.4)
+        try relaunch()
+        sync.sync()
+        let flip = try await openEditor(ids.student)
+        await sync.waitUntilIdle()
+        if sync.notice != nil { await syncOnce() }
+        XCTAssertNil(sync.notice)
+        XCTAssertEqual(flip.studentSession?.hasAnyInk, false)
+        XCTAssertEqual(flip.studentSession?.isRetired, false)
+        XCTAssertEqual(flip.studentSession?.homeworkMarks.keys.sorted(), [1])
+        try await assertSavedInk(ids.student, [0, 0, 0])
+    }
+
+    /// Closed again before the sync, with its pages perhaps still in memory: opened again, it shows no old ink.
+    func testAClosedWorksheetIsClearedAndOpensWithoutItsOldInk() async throws {
+        let ids = try await syncPair()
+        let closed = try await library.open(ids.student)
+        try await library.close(ids.student)
+        try ageSavedInk()
+        publishHomework(after: 60)
+        await syncOnce()
+        XCTAssertTrue(closed.isRetired)
+        closed.update(Self.ink(at: 10), page: 0)
+        try await closed.flush()
+        let opened = try await library.open(ids.student)
+        XCTAssertFalse(opened === closed)
+        XCTAssertFalse(opened.hasAnyInk)
+        try await assertSavedInk(ids.student, [0, 0, 0])
+        try await library.close(ids.student)
+    }
+
+    /// The homework was taken back on the Mac, its lesson is over, or it is for tomorrow's evening: the ink stays. The
+    /// switch that hides the marks is only about the marks.
+    func testOnlyAnInstructionTheMacStillListsForNowClears() async throws {
+        let ids = try await syncPair()
+        try ageSavedInk()
+        let hour: TimeInterval = 3_600
+        library.holdsUpdates = { true }
+        publishHomework(after: 60)
+        await syncOnce()
+        library.holdsUpdates = { false }
+        mac.publish([("sheet", 3)], teachers: ["sheet"], generatedAt: generatedAt.addingTimeInterval(120))
+        await syncOnce()
+        XCTAssertNil(sync.notice)
+        try await assertSavedInk(ids.student, [0, 1, 0])
+        publishHomework(after: 180, start: Date(timeIntervalSinceNow: -3 * hour))
+        await syncOnce()
+        try await assertSavedInk(ids.student, [0, 1, 0])
+        publishHomework(after: 240, start: Date(timeIntervalSinceNow: 30 * hour), before: Date(timeIntervalSinceNow: hour))
+        await syncOnce()
+        XCTAssertNil(sync.notice)
+        try await assertSavedInk(ids.student, [0, 1, 0])
+
+        library.homeworkMarks.isHidden = true
+        defer { library.homeworkMarks.isHidden = false }
+        publishHomework(after: 300)
+        await syncOnce()
+        try await assertSavedInk(ids.student, [0, 0, 0])
+    }
+
+    /// PencilKit keeps the time of each stroke through a save, a turn of the page and an erase beside it.
+    func testAStrokesTimeSurvivesASaveAndATurn() throws {
+        let evening = Date(timeIntervalSince1970: 1_800_000_000)
+        let drawing = PKDrawing(strokes: Self.ink(at: 20).strokes + Self.ink(at: 60, made: evening).strokes)
+        for shown in [drawing, drawing.transformed(using: CGAffineTransform(rotationAngle: .pi / 2))] {
+            let newest = try XCTUnwrap(LibraryController.newestStroke(shown.dataRepresentation()))
+            XCTAssertEqual(newest.timeIntervalSince(evening), 0, accuracy: 0.01)
+        }
+        XCTAssertNil(try LibraryController.newestStroke(PKDrawing().dataRepresentation()))
+        XCTAssertThrowsError(try LibraryController.newestStroke(Data("no drawing".utf8)))
+    }
+
+    /// The same worksheet, with question 1 on its second page as homework for a lesson that starts in an hour unless
+    /// `start` says otherwise. Ink from before `before`, by default five minutes ago, may go.
+    private func publishHomework(after seconds: TimeInterval, id: String = "2027-01-15-1600-a", start: Date = Date(timeIntervalSinceNow: 3_600),
+                                 before: Date = Date(timeIntervalSinceNow: -300)) {
+        mac.publish([("sheet", 3)], teachers: ["sheet"], generatedAt: generatedAt.addingTimeInterval(seconds)) { entry in
+            guard entry.role == .student, let paper = entry.paperKey else { return nil }
+            return try! HomeworkInstruction(
+                id: id, paperKey: paper, sha256: entry.sha256, lessonStart: start, lessonEnd: start.addingTimeInterval(7_200),
+                clearInkBefore: min(before, start),
+                marks: [HomeworkMark(question: "1", page: 1, top: 100, label: HomeworkLabel(left: 40, top: 100, right: 52, bottom: 112))])
+        }
+    }
+
+    /// Puts `drawing` on page `page` of the open worksheet, through its canvas when it has one.
+    private func write(_ drawing: PKDrawing, page: Int, in flip: CopyFlip) throws {
+        let renderer = try XCTUnwrap(flip.studentRenderer as? PDFOverlayPageController)
+        if let canvas = renderer.canvases[page] { canvas.drawing = drawing } else { flip.studentSession?.update(drawing, page: page) }
+    }
+
+    /// Makes the saved ink of document `id` look `seconds` old.
+    private func age(_ id: UUID, by seconds: TimeInterval) throws {
+        let ink = root.appendingPathComponent("Library/\(id.uuidString)/ink")
+        for file in try FileManager.default.contentsOfDirectory(at: ink, includingPropertiesForKeys: nil) {
+            try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -seconds)], ofItemAtPath: file.path)
+        }
+    }
+
+    /// How many strokes each page has on disk.
+    private func assertSavedInk(_ id: UUID, _ strokes: [Int], line: UInt = #line) async throws {
+        var saved: [Int] = []
+        for page in strokes.indices {
+            let ink = try await store.drawing(documentID: id, page: page)
+            saved.append(try ink.map { try PKDrawing(data: $0).strokes.count } ?? 0)
+        }
+        XCTAssertEqual(saved, strokes, line: line)
+    }
+
     // MARK: - Helpers
 
     /// The worksheet's session, the page's own view and what the class gets all show `labels` marked, by page, and nothing else.
@@ -346,13 +733,13 @@ final class OpenWorksheetUpdateTests: XCTestCase {
         XCTAssertEqual(count, 2, line: line)
     }
 
-    private static func ink(at x: CGFloat) -> PKDrawing {
+    private static func ink(at x: CGFloat, made: Date = Date(timeIntervalSince1970: 0)) -> PKDrawing {
         let points = [CGPoint(x: x, y: 40), CGPoint(x: x + 60, y: 90)].enumerated().map { index, place in
             PKStrokePoint(location: place, timeOffset: Double(index) * 0.1, size: CGSize(width: 4, height: 4), opacity: 1,
                           force: 1, azimuth: 0, altitude: .pi / 2)
         }
         return PKDrawing(strokes: [PKStroke(ink: PKInk(.pen, color: .black),
-                                            path: PKStrokePath(controlPoints: points, creationDate: Date(timeIntervalSince1970: 0)))])
+                                            path: PKStrokePath(controlPoints: points, creationDate: made))])
     }
 
     private func openEditor(_ id: UUID) async throws -> CopyFlip {

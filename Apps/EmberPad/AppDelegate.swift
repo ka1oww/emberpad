@@ -35,7 +35,7 @@ final class AppEnvironment {
         // EP245: a worksheet is never updated under its ink while the class sees it or a lesson records.
         library.holdsUpdates = { presentation.isPresenting || presentation.present.isRecordingLesson }
         changeMonitor = LibraryChangeMonitor(check: { await sync.checkForChanges() },
-                                             isWorksheetOpen: { library.hasOpenWorksheet })
+                                             isWorksheetOpen: { library.hasOpenWorksheet && !library.inkClearIsLookedAtAgain })
         let monitor = changeMonitor
         // EP165: a paired Mac gets each imported PDF's copy straight away, not at the next foreground.
         library.onImported = { sync.syncSoon() }

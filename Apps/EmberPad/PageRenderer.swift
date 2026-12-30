@@ -828,18 +828,19 @@ extension EditorScreen {
                 editingPages = true
                 for copy in flip.renderers { await copy.landInkBeforeLeaving(timeout: NotebookLeave.inkWait) }
             },
+            savesInkAsShown: { (copy == .student ? flip.studentRenderer : flip.teacherRenderer)?.savesInkAsShown ?? false },
             resumeInk: {
                 editingPages = false
                 for copy in flip.renderers { copy.setPageInput(true) }
             },
-            show: { next in showUpdate(next, of: copy) })
+            show: { next, change in showUpdate(next, of: copy, after: change) })
         updateTokens[id] = editor.token
         library.editorOpened(id, editor)
     }
 
     /// EP245: the updated worksheet takes the place of the old one on the canvas, on the same page if it still has it.
     /// `next` is nil when it could not be opened: the old pages then stay, taking no ink.
-    private func showUpdate(_ next: DocumentSession?, of copy: ClassCopy) {
+    private func showUpdate(_ next: DocumentSession?, of copy: ClassCopy, after change: WorksheetChange) {
         defer { editingPages = false }
         guard let next else { return }
         // The update is shown on the worksheet itself, whichever copy the canvas was turned to.
@@ -857,8 +858,13 @@ extension EditorScreen {
             installTeacher(next)
             flip.studentRenderer?.setPageInput(true)
         }
-        tools.showToast(symbol: "arrow.triangle.2.circlepath", 
-                        text: hadInk ? "Worksheet updated. Its ink is saved on your Mac." : "Worksheet updated.")
+        switch change {
+        case .update:
+            tools.showToast(symbol: "arrow.triangle.2.circlepath",
+                            text: hadInk ? "Worksheet updated. Its ink is saved on your Mac." : "Worksheet updated.")
+        case .inkCleared:
+            tools.showToast(symbol: "checkmark.circle", text: "Old ink cleared for the next lesson. It is saved on your Mac.")
+        }
         Task { await matchCopies() }
     }
 

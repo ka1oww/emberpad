@@ -378,6 +378,16 @@ On the iPad (EP248) each question's label gets a baby pink box behind it, on the
 - **Hide homework marks**, in the worksheet's More menu, hides them everywhere at once.
 - New marks reach a worksheet that is open at the next sync, which does not run by itself while a worksheet is open: use Sync now, or leave the app and come back.
 
+**The old ink goes the night before (EP249).** From `clearInkBefore` until `lessonEnd`, the first sync also takes the last class's ink off that worksheet, so that it opens clean with only the homework marked. It stays the same worksheet, in the same place, with its added pages, bookmarks and Teacher copy.
+
+- The ink goes only after the Mac has confirmed it holds that very ink (the EP245 path): the whole worksheet is backed up as a version of its own, and the version with the ink is also set aside on the iPad for 30 days. In an open worksheet the saved ink must also be what its pages show, stroke by stroke. If the Mac does not take it, a stroke comes after the backup, or a stroke is saved twice or missing, nothing is cleared.
+- Each page answers for itself. A page that was saved, or has a stroke made, at or after `clearInkBefore` keeps all its ink. The others are cleared.
+- Each instruction clears a worksheet once. Its id is noted in the worksheet's `doc.json` (`clearedLessons`) in the same step, so ink written in class is safe however often the Mac lists it.
+- Only an instruction in the list of the last sync clears. One the Mac refused or no longer lists clears nothing.
+- An open worksheet is cleared too, and shows its pages afresh with nothing to undo. It waits while the class sees the student view, a lesson records, the Pencil is down, or either copy was written on in the last five minutes. The quiet check then looks again once a minute, also with the worksheet open, and the line under Mac sync says that the ink is still there. Saved ink that is not what the page shows does not pass by itself, so it waits for the next sync instead, and the pen is not stopped for it.
+- An editor opened before the clearing cannot save its ink back (`inkClearing`).
+- **Hide homework marks** hides the marks only. It does not stop the clearing.
+
 ### Present on Mac (EP93)
 
 Present on Mac shows the student view on the Mac over the pairing's direct wireless link, for a Mac driving a projector over HDMI, with no Wi-Fi network and no cable. It sends what the student view shows, not video: the page's paper once, then ink, page turns, scroll and zoom, the stroke being written and the laser, and the Mac draws them. It reuses the pairing, the TLS-PSK channel and the sync server; there is no new pairing step.

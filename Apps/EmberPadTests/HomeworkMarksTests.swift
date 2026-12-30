@@ -75,6 +75,16 @@ final class HomeworkMarksTests: XCTestCase {
         for page in [0, 2, 3] { try await assertClean(shown, page: page, "page \(page + 1)") }
     }
 
+    /// A question that goes over a page is marked where its label is printed, and nowhere on the page it goes on to.
+    func testAQuestionThatRunsOntoASecondPageShowsNoMarkThere() async throws {
+        let sheet = try await worksheet([Page(), Page()])
+        let first = try mark(sheet, page: 0)
+        let session = try await open(sheet, homework: [first, try HomeworkMark(question: first.question, page: 1, top: 40)])
+        let shown = try show(session)
+        try await assertMarked(shown, page: 0, "where the question starts")
+        try await assertClean(shown, page: 1, "where it goes on")
+    }
+
     /// Labels printed close together. A mark takes less room rather than touch the next label, marked or not.
     func testLabelsCloseTogetherInOneLine() async throws {
         for gap in [1.5, 2, 3, 4, 8] as [CGFloat] {

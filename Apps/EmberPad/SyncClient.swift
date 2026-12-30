@@ -216,7 +216,10 @@ final class SyncClient: ObservableObject {
         case .digest(let value): digest = value
         }
         let filed = try? await library.store.appliedDelivery()?.manifestSHA256
-        guard filed != digest, settledDigest != digest else { return .unchanged }
+        if filed == digest || settledDigest == digest {
+            // EP249: old ink that had to wait for the writing, the class or the recording may go now.
+            guard await library.inkClearMayRunNow() else { return .unchanged }
+        }
         guard !Task.isCancelled, runID == id else { return .skipped }
         // The Mac changed: this check becomes a sync, which Sync now no longer replaces.
         taskIsCheck = false
@@ -309,6 +312,8 @@ final class SyncClient: ObservableObject {
             if await confirmedInk?.cleared.isEmpty == false { _ = await file(download, run: id) }
             try Task.checkCancellation()
             if let backup, let report = download.backup { await record(report, skipped: backup.skipped) }
+            let left = await library.inkClearsLeft()
+            if runID == id, notice == nil, left > 0 { notice = Self.oldInkNotice(left) }
             if !download.isComplete { return .incomplete }
             return filedRun == id ? .synced : .unfiled
         } catch is CancellationError {
@@ -365,6 +370,12 @@ final class SyncClient: ObservableObject {
     nonisolated static func waitingNotice(_ count: Int) -> String {
         "\(count) updated worksheet(s) wait until their ink is backed up on the Mac and you have not written on them for "
             + "five minutes, nor are presenting or recording. Nothing was changed; the next sync tries again."
+    }
+
+    /// Why `count` homework worksheets still have their old ink (EP249).
+    nonisolated static func oldInkNotice(_ count: Int) -> String {
+        "\(count) homework worksheet(s) keep their old ink for now. It goes once it is backed up on the Mac and you have not "
+            + "written on them for five minutes, nor are presenting or recording. The next sync tries again."
     }
 
     /// Saves open worksheets' latest strokes, so the backup reads the ink as it is now.

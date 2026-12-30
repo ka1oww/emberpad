@@ -35,6 +35,14 @@ public struct HomeworkInstruction: Equatable, Codable, Sendable {
         self.marks = marks
     }
 
+    /// EP249: whether old ink may be taken off `record` for this lesson at `now`: the Student copy the Mac delivered with
+    /// exactly this paper and these bytes, from `clearInkBefore` until the lesson ends, and only once.
+    public func mayClearInk(of record: DocumentRecord, at now: Date) -> Bool {
+        record.role == .student && record.status == .current && !record.isOutsideDeliveries && !record.isLooseImport
+            && record.paperKey == paperKey && record.source.sha256 == sha256 && record.hasInk
+            && clearInkBefore <= now && now < lessonEnd && !record.clearedLessons.contains(id)
+    }
+
     enum CodingKeys: String, CodingKey { case id, paperKey, sha256, lessonStart, lessonEnd, clearInkBefore, marks }
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
