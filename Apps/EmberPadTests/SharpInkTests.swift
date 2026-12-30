@@ -110,7 +110,10 @@ final class SharpInkTests: XCTestCase {
             HoldPage.turn([0.02, 0.05, 1.1, 0.05, 0.9, 0.7, 0.02, 1.3, 0.05][n])
         }
         page.held.settle()
-        wait(until: { !page.ink.sharpInk.isWaiting }, 4)
+        // For the picture with every stroke, not just for the old one to go. The run loop is turned as above: taking one
+        // event at a time, with the sampler reading every frame, kept a slow machine from ever getting to the picture.
+        let deadline = CACurrentMediaTime() + 4
+        while page.ink.sharpInk.shown?.looks.count != 10 || page.ink.sharpInk.isWaiting, CACurrentMediaTime() < deadline { HoldPage.turn(0.02) }
         HoldPage.turn(0.3)
         sampler.stop()
         XCTAssertGreaterThan(sampler.frames, 60)
