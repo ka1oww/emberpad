@@ -40,16 +40,17 @@ jobs:
           python3 -I scripts/check_ink_shaders.py
 
   # The iPad tests (the EmberPadTests unit target and the EmberPadUITests real-touch target) are split into
-  # five parallel shards, balanced by the per-class runtimes in CI at about twelve to fourteen minutes of tests
-  # each, so that with the build (7 to 11 minutes) and the Simulator's boot each stays well inside the job's
-  # 30 minutes. Shards 1, 2, 4 and 5 list their classes explicitly; shard 3 skips exactly those classes, so it
-  # runs everything else in both targets, including any test class added later. Every test therefore runs
+  # six parallel shards, balanced by the per-class runtimes in CI at about fourteen to fifteen minutes of tests
+  # each on a slow GitHub Mac. The build, the Simulator's boot and the clean-up add 9 to 13 minutes there, and the
+  # job is cut at 30. Shards 1, 2, 4, 5 and 6 list their classes explicitly; shard 3 skips exactly those classes,
+  # so it runs everything else in both targets, including any test class added later. Every test therefore runs
   # in exactly one shard, except DeviceDrawingStressTests, DevicePresentLatencyTests and DeviceSaveLagTests, which
   # run only from scripts/device-stress-test.sh, scripts/device-present-latency.sh and scripts/device-save-lag.sh.
   # scripts/check_test_shards.py holds the lists to that, and runs in the unsigned-builds job.
-  # Because new classes land in shard 3, it grows: when it nears 15 minutes of tests, move classes from it
-  # into a named shard. In December 2026 it had reached about 25 minutes and was cancelled at the job's
-  # limit on every run while still passing tests, until shard 5 took its real-touch classes.
+  # Because new classes land in shard 3, it is kept shorter than the others (about eleven minutes), and it grows:
+  # when it nears 15 minutes of tests, move classes from it into a named shard. In December 2026 it twice grew
+  # until it was cancelled at the job's limit while still passing tests: at about 25 minutes, until shard 5 took
+  # its real-touch classes, and at 18 to 19 on slow Macs, until shard 6 took its longest.
   ipad-tests:
     name: ipad-tests (shard ${{ matrix.shard }})
     runs-on: macos-26
@@ -69,11 +70,9 @@ jobs:
               -only-testing:EmberPadTests/ToolbarDockScreenshotTests
               -only-testing:EmberPadTests/ScribbleOutlineSteadyTests
               -only-testing:EmberPadTests/TeacherCopyFlipTests
-              -only-testing:EmberPadTests/SidebarSelectedRowTests
               -only-testing:EmberPadUITests/SidebarKeyboardFocusUITests
               -only-testing:EmberPadTests/InkStaysDrawnTests
               -only-testing:EmberPadUITests/ClearAllInkUITests
-              -only-testing:EmberPadUITests/ClearPageUITests
               -only-testing:EmberPadTests/PresentLessonTests
               -only-testing:EmberPadTests/RotatedPageInkTests
               -only-testing:EmberPadTests/ImportFoldersTests
@@ -88,13 +87,11 @@ jobs:
               -only-testing:EmberPadTests/ScribblePreviewTests
               -only-testing:EmberPadTests/DocumentTransitionTests
               -only-testing:EmberPadTests/LibraryFolderTransitionTests
-              -only-testing:EmberPadTests/LassoSelectsTheSameInkTests
               -only-testing:EmberPadTests/HoldToShapeTests
               -only-testing:EmberPadUITests/ToolbarFingerDragUITests
               -only-testing:EmberPadUITests/ToolbarFreeDragUITests
               -only-testing:EmberPadTests/MemoryStaysBoundedTests
               -only-testing:EmberPadTests/InkEngineFinishedInkTests
-              -only-testing:EmberPadTests/InkEngineSurfaceTests
               -only-testing:EmberPadTests/InkSavesWhileWritingTests
           - shard: 3
             selection: >-
@@ -154,6 +151,10 @@ jobs:
               -skip-testing:EmberPadUITests/RecordingPagesUITests
               -skip-testing:EmberPadUITests/StatusBarTapUITests
               -skip-testing:EmberPadUITests/TeacherSwapUITests
+              -skip-testing:EmberPadTests/HomeworkMarksTests
+              -skip-testing:EmberPadTests/ScribbleRoundInkTests
+              -skip-testing:EmberPadUITests/NotebookTabBarStaysUITests
+              -skip-testing:EmberPadTests/WholeStrokeEraseTests
           - shard: 4
             selection: >-
               -only-testing:EmberPadUITests/ReadingPositionUITests
@@ -177,6 +178,16 @@ jobs:
               -only-testing:EmberPadUITests/RecordingPagesUITests
               -only-testing:EmberPadUITests/StatusBarTapUITests
               -only-testing:EmberPadUITests/TeacherSwapUITests
+          - shard: 6
+            selection: >-
+              -only-testing:EmberPadTests/HomeworkMarksTests
+              -only-testing:EmberPadTests/ScribbleRoundInkTests
+              -only-testing:EmberPadUITests/NotebookTabBarStaysUITests
+              -only-testing:EmberPadTests/WholeStrokeEraseTests
+              -only-testing:EmberPadUITests/ClearPageUITests
+              -only-testing:EmberPadTests/SidebarSelectedRowTests
+              -only-testing:EmberPadTests/InkEngineSurfaceTests
+              -only-testing:EmberPadTests/LassoSelectsTheSameInkTests
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
