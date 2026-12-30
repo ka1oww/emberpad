@@ -1,4 +1,3 @@
-import EmberSyncKit
 import IOSurface
 import PencilKit
 import UIKit
@@ -20,24 +19,15 @@ final class PageInkView: UIView {
     /// Core Animation's multiply compositing filter, also used by the student display's ink layers.
     static let multiplyFilter = "multiplyBlendMode"
 
-    /// The largest zoom the ink of an A3 page, or a larger one, is drawn for. Above it the ink is magnified again, and
-    /// so softer. PencilKit's tiles grow with the square of the zoom, so this bounds the ink's memory per page.
+    /// The largest zoom the ink is drawn for. Above it the ink is magnified again, slightly soft. PencilKit's tiles
+    /// grow with the square of the zoom, so this bounds the ink's memory per page at 16 times the unzoomed page while
+    /// covering 3x fit-width in portrait (about 3.8x).
     static let maximumInkScale: CGFloat = 4
-    /// EP254: a smaller page's ink is drawn for a larger zoom, up to the size an A3 page's is drawn at (about 5.7 on
-    /// A4), so no page's ink takes more memory than an A3 page's; and never past this.
-    static let maximumSmallPageInkScale: CGFloat = 8
-
-    /// The largest zoom the ink of a page of `pageSize` points is drawn for.
-    static func maximumInkScale(pageSize: CGSize) -> CGFloat {
-        let area = pageSize.width * pageSize.height
-        guard area.isFinite, area > 0 else { return maximumInkScale }
-        let a3 = PaperTemplate.a3Squared.pageSize
-        let scale = maximumInkScale * (a3.width * a3.height / area).squareRoot()
-        return min(max(scale, maximumInkScale), maximumSmallPageInkScale)
-    }
 
     let canvas: PKCanvasView
-    /// The zoom the ink is drawn for: the PDF scale, between 1 and `maximumInkScale(pageSize:)`.
+    /// EP254: the ink on screen drawn sharp past `maximumInkScale`.
+    private(set) lazy var sharpInk = SharpInk(page: self)
+    /// The zoom the ink is drawn for: the PDF scale, between 1 and `maximumInkScale`.
     private(set) var inkScale: CGFloat = 1
 
     init(pageSize: CGSize) {
@@ -52,16 +42,17 @@ final class PageInkView: UIView {
     required init?(coder: NSCoder) { nil }
 
     /// The ink zoom for a PDF scale. Below 1 the ink is drawn at 1, as before EP-49; it is never blurry there.
-    static func inkScale(forPDFScale scale: CGFloat, pageSize: CGSize) -> CGFloat {
+    static func inkScale(forPDFScale scale: CGFloat) -> CGFloat {
         guard scale.isFinite, scale > 0 else { return 1 }
-        return min(max(scale, 1), maximumInkScale(pageSize: pageSize))
+        return min(max(scale, 1), maximumInkScale)
     }
 
     /// Draws the ink for a PDF scale of `pdfScale`. The worksheet calls this when a zoom ends, not on every pinch
     /// frame, so the ink is briefly soft during a pinch and then sharp, as in most note apps.
     func setPDFScale(_ pdfScale: CGFloat) {
-        let scale = Self.inkScale(forPDFScale: pdfScale, pageSize: bounds.size)
+        let scale = Self.inkScale(forPDFScale: pdfScale)
         guard scale != inkScale else { return }
+        sharpInk.drop()
         inkScale = scale
         setNeedsLayout()
         layoutIfNeeded()
@@ -509,6 +500,7 @@ final class PageInkView: UIView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         guard window != nil else {
+            sharpInk.show(nil, visible: .null)
             dropErasePatches()
             spareErasePatchViews = []
             return
@@ -980,6 +972,72 @@ final class PageInkView: UIView {
         for index in scribbleCuts.indices where scribbleCuts[index].landed != nil { scribbleCuts[index].landed?.since = CACurrentMediaTime() }
         for lift in lifts where lift.dropped != nil { lift.dropped?.since = CACurrentMediaTime() }
         for patch in erasePatches.values where patch.landed != nil { patch.landed?.since = CACurrentMediaTime() }
+        sharpInk.pageDrawingDidChange()
+        if sharpInk.isWaiting, handoverWatch == nil { handoverWatch = HandoverWatch(self) }
+    }
+
+    // MARK: Ink sharper than PencilKit draws it (EP254)
+
+    /// Whether the page's drawing may be read for its sharp ink now: the Pencil is up. Set by the page's controller.
+    var mayReadPageInk: (() -> Bool)?
+    /// Whether an eraser is changing the page's ink as it goes, or ink is set aside for it. Set by the page's controller.
+    var inkIsBeingErased: (() -> Bool)?
+
+    /// The zoom or the scroll has settled at a PDF scale of `pdfScale` with `visible` (page points) on screen.
+    func showSharpInk(visible: CGRect, pdfScale: CGFloat) {
+        let screen = max(window?.screen.scale ?? traitCollection.displayScale, 1)
+        let part = window == nil ? nil : SharpInkWindow.part(visible: visible, pageSize: bounds.size, pdfScale: pdfScale,
+                                                             inkScale: inkScale, screenScale: screen)
+        sharpInk.show(part, visible: visible)
+    }
+
+    /// The Pencil's eraser is about to change the page's ink as PencilKit draws it.
+    func hideSharpInk() { sharpInk.drop() }
+
+    var mayReadSharpInk: Bool { mayShowSharpInk && mayReadPageInk?() ?? true }
+
+    /// Whether nothing on the page hides ink of PencilKit's tiles that the sharp ink would still show.
+    var mayShowSharpInk: Bool { scribbleCuts.isEmpty && erasePatches.isEmpty && inkIsBeingErased?() != true }
+
+    /// Puts the sharp ink above the views PencilKit draws the page in, and below every other layer of ink.
+    func place(sharpInk view: UIView) {
+        if let lowest = canvas.subviews.first(where: { $0 is PKCanvasView }) {
+            canvas.insertSubview(view, belowSubview: lowest)
+        } else {
+            canvas.addSubview(view)
+        }
+    }
+
+    /// The sharp ink has come or gone: the landing's cover shows only where it is not, as it has that ink.
+    func sharpInkDidChange() {
+        guard let watch = landingGuard, let cover = landingCover, !cover.isHidden else { return }
+        mask(cover, to: watch.reach, butNot: sharpInk.shown?.part.rect)
+    }
+
+    /// Sharp ink is ready: it is shown now, or on the frame the page's tiles are ready for it.
+    func checkSharpInk() {
+        if handoverWatch == nil { handoverWatch = HandoverWatch(self) }
+        checkHandovers()
+    }
+
+    /// Whether PencilKit's tiles show all the ink that has landed on the page, so that every layer still showing some of
+    /// it leaves as the sharp ink comes, and the sharp ink can go at any time.
+    private func tilesShowLandedInk(_ tiles: [Tile]) -> Bool {
+        guard !(changedWhileDrawingLanding && isDrawingLanding) else { return false }
+        for id in Set(handovers.keys).union(maskedOff.keys) {
+            guard let layer = livePenLayers.first(where: { $0.id == id }), !layer.view.isHidden else { continue }
+            guard showsInk(of: layer, tiles: tiles, unreadable: Self.cannotBeRead) else { return false }
+        }
+        guard setAsideLeaving.allSatisfy({ showsInk(at: $0.points, tiles: tiles, unreadable: Self.cannotBeRead) }) else { return false }
+        return lifts.allSatisfy { lift in
+            lift.dropped == nil || showsInk(at: lift.checkPoints.map { $0.applying(lift.moved) }, tiles: tiles, unreadable: Self.cannotBeRead)
+        }
+    }
+
+    /// The tiles whose ink is on screen: not those under sharp ink the page's drawing has changed since.
+    private func tilesOutsideStaleSharpInk(_ tiles: [Tile]) -> [Tile] {
+        guard let hidden = sharpInk.staleRect else { return tiles }
+        return tiles.filter { !Self.overlaps($0.frame, hidden) }
     }
 
     /// The page's tiles now, before a change to its drawing.
@@ -1020,7 +1078,7 @@ final class PageInkView: UIView {
         // EP113: a layer still drawing the stroke stays while a tile is busy, as at the handover. One already hidden
         // was hidden once its tiles showed the ink, so a tile redrawn since the drawing changed counts for it, as before.
         let showing = !layer.view.isHidden
-        return showsInk(of: layer, tiles: tileLayers()) { tile in
+        return showsInk(of: layer, tiles: tilesOutsideStaleSharpInk(tileLayers())) { tile in
             (!showing || Self.cannotBeRead(tile)) && before?[ObjectIdentifier(tile.layer)].map { $0 != tile.seed } ?? false
         }
     }
@@ -1089,7 +1147,10 @@ final class PageInkView: UIView {
         handoverChecks += 1
         checkErasePatches(all)
         // EP216: a tile hidden under an erase's patch shows nothing, so no live stroke leaves for what it holds.
-        let tiles = tilesOutsideErasePatches(all)
+        let page = tilesOutsideErasePatches(all)
+        // EP254: nor for a tile under sharp ink drawn before the stroke landed.
+        sharpInk.check { self.tilesShowLandedInk(page) }
+        let tiles = tilesOutsideStaleSharpInk(page)
         // EP113: no layer is hidden or masked while the page is still drawing a landing its drawing has changed
         // since (an undo just after writing). PencilKit then draws the drawings the landing passed through after the
         // landed one, and a tile redrawn without strokes still on the page came to the screen a frame before the
@@ -1121,13 +1182,13 @@ final class PageInkView: UIView {
         }
         checkMasks(tiles)
         checkHandedOver(all)
-        checkLandingGuard(tiles)
+        checkLandingGuard(page)
         checkSetAsideLeaving(tiles)
         checkLeaving(all)
         if CACurrentMediaTime() - handoverStarted > Self.handoverPatience { handovers = [:] }
         checkScribbleCuts()
-        checkDroppedLifts(all)
-        if handovers.isEmpty, handedOver.isEmpty, maskedOff.isEmpty, landingGuard == nil, setAsideLeaving.isEmpty,
+        checkDroppedLifts(tilesOutsideStaleSharpInk(all))
+        if !sharpInk.isWaiting, handovers.isEmpty, handedOver.isEmpty, maskedOff.isEmpty, landingGuard == nil, setAsideLeaving.isEmpty,
            leaving.isEmpty, !scribbleCutLanded, !liftDropping, erasePatches.isEmpty {
             handoverWatch?.stop()
             handoverWatch = nil
@@ -1340,7 +1401,7 @@ final class PageInkView: UIView {
                 cover.isHidden = true
             } else {
                 // The cover draws every stroke watched; it shows only where those lost are.
-                mask(cover, to: reach)
+                mask(cover, to: reach, butNot: sharpInk.shown?.part.rect)
                 cover.isHidden = false
             }
         }
@@ -1416,8 +1477,9 @@ final class PageInkView: UIView {
     /// the erase, about half a second after the lift. Their layers are hidden with the cut, and shown again with it.
     func hideScribbledInk(_ strokes: [PKStroke], scribble: UInt64?, liveStrokes: [UInt64] = []) {
         guard !strokes.isEmpty else { return showScribbledInk(scribble: scribble) }
-        // EP216: the cut masks the page's tiles, which an erase's patches hide in places.
+        // EP216: the cut masks the page's tiles, which an erase's patches hide in places. EP254: and sharp ink all over.
         dropErasePatches()
+        sharpInk.drop()
         let hidden = Set(liveStrokes).subtracting([scribble].compactMap { $0 })
         let before = scribbleCuts.filter { $0.scribble == scribble }.reduce(Set<UInt64>()) { $0.union($1.liveStrokes) }
         scribbleCuts.removeAll { $0.scribble == scribble }
@@ -1663,12 +1725,19 @@ final class PageInkView: UIView {
         CATransaction.commit()
     }
 
-    /// Lets `view` show only within `rects`, in page points.
-    private func mask(_ view: UIView, to rects: [CGRect]) {
+    /// Lets `view` show only within `rects`, in page points, and nowhere in `hole`.
+    private func mask(_ view: UIView, to rects: [CGRect], butNot hole: CGRect? = nil) {
         let bounds = view.layer.bounds
-        let path = CGMutablePath()
-        for rect in rects {
+        func add(_ rect: CGRect, to path: CGMutablePath) {
             path.addRect(layer.convert(rect, to: view.layer).offsetBy(dx: -bounds.minX, dy: -bounds.minY))
+        }
+        let within = CGMutablePath()
+        for rect in rects { add(rect, to: within) }
+        var path: CGPath = within
+        if let hole {
+            let outside = CGMutablePath()
+            add(hole, to: outside)
+            path = within.subtracting(outside)
         }
         let mask = view.layer.mask as? CAShapeLayer ?? CAShapeLayer()
         CATransaction.begin()
@@ -1824,6 +1893,7 @@ final class PageInkView: UIView {
         guard !removed.isEmpty else { return true }
         // A scribble's cut is masking the page's tiles.
         guard window != nil, !hidesScribbledInk else { return false }
+        sharpInk.drop()
         let grid = erasePatchGrid ?? Self.pencilKitTileSize(inkScale: inkScale)
         erasePatchGrid = grid
         var keys = Set<ErasePatchKey>()

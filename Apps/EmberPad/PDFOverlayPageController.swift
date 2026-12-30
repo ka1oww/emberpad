@@ -103,6 +103,9 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     private var inkScaleWork: DispatchWorkItem?
     /// A zoom's ink redraw is waiting for PencilKit to commit the stroke it holds (EP115).
     private var inkScaleWaitsForPencil = false
+    /// EP254: when the page will have been still long enough for its ink to be drawn sharp, and whether that is awaited.
+    private var sharpInkDue: CFTimeInterval = 0
+    private var sharpInkScheduled = false
     /// True while EmberPad itself swaps a canvas drawing, so the change is not read as new ink.
     var isReplacingStroke = false
     /// EP94: the strokes PencilKit has begun and not yet committed, the Pencil touch now on the glass, and the ink
@@ -490,6 +493,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         observeScrolling()
         restoreFocusLayout()
         viewportThrottle.signal() // Rotation and split-view resizes move the visible rect too.
+        scheduleSharpInk()
     }
 
     var allowsFocusMode: Bool {
@@ -534,7 +538,10 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         // EP157: a tap on the status bar (iPadOS scroll-to-top) never sends the worksheet back to page 1 mid-lesson.
         scrollView.scrollsToTop = false
         scrollObservation = scrollView.observe(\.contentOffset, options: []) { [weak self] _, _ in
-            MainActor.assumeIsolated { self?.viewportThrottle.signal() }
+            MainActor.assumeIsolated {
+                self?.viewportThrottle.signal()
+                self?.scheduleSharpInk()
+            }
         }
     }
 
@@ -615,6 +622,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         cancelInkLandingWaits()
         publishing = false
         inkScaleWork?.cancel()
+        inkScaleWork = nil
         finishHighlighterErase()
         viewportThrottle.cancel()
         liveStroke = nil
@@ -688,6 +696,12 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         pageView.pageStrokeIsDown = { [weak self, weak canvas] in
             canvas.map { self?.strokesDown.contains(ObjectIdentifier($0)) ?? false } ?? false
         }
+        pageView.mayReadPageInk = { [weak self] in self?.pencilIsDown == false }
+        pageView.inkIsBeingErased = { [weak self, weak canvas] in
+            guard let self, let canvas else { return false }
+            return self.eraserStrokeSpace.map { $0 === canvas.pageSpace } ?? false || self.highlighterErase?.canvas === canvas
+                || self.wholeStrokeErase?.canvas === canvas || self.unlandedErase?.canvas === canvas
+        }
         // EP217: the pen, the highlighter and the Shape tool write on the page's capture canvas.
         pageView.captureWillTakeInput = { [weak self, weak canvas] capture in
             guard let self, let canvas else { return }
@@ -706,6 +720,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         let overlay = PageOverlayView(inkView: pageView)
         overlay.homeworkMarks = session.homeworkMarks[index] ?? []
         pageViews[index] = overlay
+        scheduleSharpInk()
         pdfView.visibleCanvases = Array(canvases.values)
         updateCanvasInput()
         return overlay
@@ -1585,6 +1600,8 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         guard let page = pageLocation(of: location)?.page, let canvas = canvases[page],
               showEraserCircle(at: location, on: canvas.pageSpace) else { return nil }
         eraserStrokeSpace = canvas.pageSpace
+        // EP254: PencilKit's partial eraser rubs its own tiles out as it goes.
+        if tools.settings.eraserMode == .partial { (canvas.superview as? PageInkView)?.hideSharpInk() }
         prepareHighlighterErase(on: canvas)
         beginWholeStrokeErase(on: canvas, page: page)
         return pdfView
@@ -1791,6 +1808,38 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         }
         inkScaleWaitsForPencil = false
         for pageView in pageViews.values { pageView.inkView.setPDFScale(pdfView.scaleFactor) }
+        updateSharpInk()
+    }
+
+    // MARK: Sharp ink (EP254)
+
+    /// The page moved on screen, or a page came on: the ink on screen is drawn sharp once it has been still for
+    /// `inkScaleDelay`, where the zoom is past what the page's own ink is drawn for.
+    private func scheduleSharpInk() {
+        sharpInkDue = CACurrentMediaTime() + Self.inkScaleDelay
+        guard !sharpInkScheduled, pdfView.scaleFactor > PageInkView.maximumInkScale else { return }
+        sharpInkScheduled = true
+        waitForSharpInk()
+    }
+
+    private func waitForSharpInk() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, sharpInkDue - CACurrentMediaTime())) { [weak self] in
+            guard let self else { return }
+            // Moved again since.
+            guard CACurrentMediaTime() >= self.sharpInkDue else { return self.waitForSharpInk() }
+            self.sharpInkScheduled = false
+            self.updateSharpInk()
+        }
+    }
+
+    /// Asks each page for the sharp ink of what it has on screen, or none. While the zoom itself is changing, the ink's
+    /// own zoom settles first (`updateInkScale`).
+    private func updateSharpInk() {
+        guard inkScaleWork == nil else { return }
+        for overlay in pageViews.values {
+            let page = overlay.inkView
+            page.showSharpInk(visible: page.convert(pdfView.bounds, from: pdfView), pdfScale: pdfView.scaleFactor)
+        }
     }
 
     private func showLaserDot(at point: CGPoint) {

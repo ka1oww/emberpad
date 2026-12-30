@@ -95,7 +95,8 @@ final class WorksheetZoomTests: XCTestCase {
     /// Every kind of sheet zooms in to the same multiple of its fit, upright, on its side and in a split view, never
     /// less than PDFKit let it; and a sheet left at the limit is at the limit after the iPad turns, not past it.
     func testEverySheetZoomsInEquallyFarHoweverTheIPadIsHeld() throws {
-        let standard = PDFView().maxScaleFactor
+        // PDFKit's own limit for a worksheet, before EP254.
+        let standard: CGFloat = 5
         let a4 = CGSize(width: 595, height: 842), a3 = CGSize(width: 842, height: 1191)
         let a4Landscape = CGSize(width: 842, height: 595)
         let two: [PageEntry] = [.pdf(0), .pdf(1)]
@@ -172,7 +173,7 @@ final class WorksheetZoomTests: XCTestCase {
             let line = try writeLine(page: index, in: worksheet)
             let page = try XCTUnwrap(worksheet.session.pdf.page(at: index))
             XCTAssertEqual(view.scaleFactor, view.maxScaleFactor, accuracy: 0.001, "still at the limit")
-            XCTAssertEqual(line.canvas.zoomScale, PageInkView.maximumInkScale(pageSize: page.displayedSize), accuracy: 0.001,
+            XCTAssertEqual(line.canvas.zoomScale, PageInkView.maximumInkScale, accuracy: 0.001,
                            "page \(index): the ink is drawn at its cap")
             // Where the line shows, worked out from the page as PDFKit lays it out, never from the ink's own view.
             let paper = view.convert(shown(index, in: worksheet.controller), to: worksheet.window)
@@ -420,11 +421,12 @@ final class WorksheetZoomTests: XCTestCase {
     /// Shows a worksheet of `entries` (over the pages of `data`, or two A4 notes pages) in a window of `size`, as the
     /// editor does.
     private func host(_ entries: [PageEntry], size: CGSize = portrait, record: DocumentRecord? = nil,
-                      positions: ReadingPositions? = nil, data: Data = notesPDF(), role: DocumentRole = .student,
+                      positions: ReadingPositions? = nil, data: Data? = nil, role: DocumentRole = .student,
                       drawings: [Int: PKDrawing] = [:]) throws -> Hosted {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("worksheet-zoom-\(UUID().uuidString)", isDirectory: true)
         roots.append(root)
         let store = try LibraryStore(root: root)
+        let data = data ?? Self.notesPDF()
         let pdf = try XCTUnwrap(PDFDocument(data: data))
         let pageCount = pdf.pageCount
         let manifest = PageManifest(pages: entries)

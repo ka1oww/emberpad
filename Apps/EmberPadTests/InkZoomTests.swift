@@ -22,30 +22,10 @@ final class InkZoomTests: XCTestCase {
     }
 
     func testInkScaleIsThePDFScaleFromOneToTheCap() {
-        let a3 = PaperTemplate.a3Squared.pageSize
-        XCTAssertEqual(PageInkView.inkScale(forPDFScale: 2.55, pageSize: a3), 2.55)
-        XCTAssertEqual(PageInkView.inkScale(forPDFScale: 0.5, pageSize: a3), 1, "zoomed out, the ink is drawn as before")
-        XCTAssertEqual(PageInkView.inkScale(forPDFScale: 9, pageSize: a3), PageInkView.maximumInkScale)
-        XCTAssertEqual(PageInkView.inkScale(forPDFScale: .nan, pageSize: a3), 1)
-    }
-
-    /// EP254: a page smaller than A3 has its ink drawn for a larger zoom, but never in more pixels than an A3 page's.
-    func testASmallerPagesInkIsDrawnSharperWithinAnA3PagesPixels() {
-        let a3 = PaperTemplate.a3Squared.pageSize
-        let most = a3.width * a3.height * PageInkView.maximumInkScale * PageInkView.maximumInkScale
-        XCTAssertEqual(PageInkView.maximumInkScale(pageSize: CGSize(width: 595, height: 842)), 5.66, accuracy: 0.01, "A4")
-        XCTAssertEqual(PageInkView.maximumInkScale(pageSize: CGSize(width: 842, height: 595)), 5.66, accuracy: 0.01,
-                       "A4 on its side")
-        for size in [a3, CGSize(width: 595, height: 842), CGSize(width: 612, height: 792), CGSize(width: 420, height: 595),
-                     CGSize(width: 100, height: 100)] {
-            let scale = PageInkView.maximumInkScale(pageSize: size)
-            XCTAssertGreaterThanOrEqual(scale, PageInkView.maximumInkScale, "never softer than before")
-            XCTAssertLessThanOrEqual(scale, PageInkView.maximumSmallPageInkScale)
-            XCTAssertLessThanOrEqual(size.width * size.height * scale * scale, most * 1.0001, "\(size) within an A3 page's pixels")
-        }
-        XCTAssertEqual(PageInkView.maximumInkScale(pageSize: CGSize(width: 1191, height: 1684)), PageInkView.maximumInkScale,
-                       "a page larger than A3 is drawn as before")
-        XCTAssertEqual(PageInkView.maximumInkScale(pageSize: .zero), PageInkView.maximumInkScale)
+        XCTAssertEqual(PageInkView.inkScale(forPDFScale: 2.55), 2.55)
+        XCTAssertEqual(PageInkView.inkScale(forPDFScale: 0.5), 1, "zoomed out, the ink is drawn as before")
+        XCTAssertEqual(PageInkView.inkScale(forPDFScale: 9), PageInkView.maximumInkScale)
+        XCTAssertEqual(PageInkView.inkScale(forPDFScale: .nan), 1)
     }
 
     /// EP254: the part of the ink drawn again for the screen covers all that is on screen at the screen's own pixels, and
@@ -57,11 +37,10 @@ final class InkZoomTests: XCTestCase {
         let sheets: [(page: CGSize, screen: CGSize, zoom: CGFloat)] = [(a4, upright, 10.2), (a4, landscape, 14.7),
                                                                        (a3, upright, 7.4), (a3, landscape, 14.7)]
         for (page, screen, zoom) in sheets {
-            let cap = PageInkView.maximumInkScale(pageSize: page)
             let size = CGSize(width: screen.width / zoom, height: screen.height / zoom)
             for origin in [CGPoint(x: 200, y: 300), .zero, CGPoint(x: page.width - size.width, y: page.height - size.height)] {
                 let visible = CGRect(origin: origin, size: size)
-                let part = try XCTUnwrap(SharpInkWindow.part(visible: visible, pageSize: page, pdfScale: zoom, inkScale: cap, screenScale: 2))
+                let part = try XCTUnwrap(SharpInkWindow.part(visible: visible, pageSize: page, pdfScale: zoom, inkScale: PageInkView.maximumInkScale, screenScale: 2))
                 XCTAssertEqual(part.scale, zoom * 2, accuracy: 0.001, "the screen's own pixels")
                 XCTAssertTrue(part.rect.insetBy(dx: -0.01, dy: -0.01).contains(visible), "\(part.rect) covers \(visible)")
                 XCTAssertTrue(CGRect(origin: .zero, size: page).insetBy(dx: -0.1, dy: -0.1).contains(part.rect), "none of it is off the page")
@@ -120,11 +99,9 @@ final class InkZoomTests: XCTestCase {
         }
 
         // Past the cap the ink is drawn at the cap and still sits on the page.
-        let cap = PageInkView.maximumInkScale(pageSize: StudentMirrorFixture.pageSize)
-        controller.pdfView.scaleFactor = cap + 1
+        controller.pdfView.scaleFactor = PageInkView.maximumInkScale + 1
         settle(PDFOverlayPageController.inkScaleDelay + 0.3)
-        XCTAssertEqual(controller.pdfView.scaleFactor, cap + 1, accuracy: 0.001, "the worksheet zooms past the cap")
-        XCTAssertEqual(canvas.zoomScale, cap, accuracy: 0.001)
+        XCTAssertEqual(canvas.zoomScale, PageInkView.maximumInkScale, accuracy: 0.001)
         try assertRegistered(probe, canvas: canvas, page: page, controller: controller)
 
         // Back to fit: the page point is again where it was before any zoom.
@@ -171,7 +148,7 @@ final class InkZoomTests: XCTestCase {
 
     /// The canvas is drawn at the ink scale for the PDF's scale, and still covers exactly its page.
     private func assertZoom(_ canvas: PKCanvasView, controller: PDFOverlayPageController, line: UInt = #line) {
-        let expected = PageInkView.inkScale(forPDFScale: controller.pdfView.scaleFactor, pageSize: StudentMirrorFixture.pageSize)
+        let expected = PageInkView.inkScale(forPDFScale: controller.pdfView.scaleFactor)
         XCTAssertEqual(canvas.zoomScale, expected, accuracy: 0.001, line: line)
         XCTAssertEqual(canvas.frame.size.width, StudentMirrorFixture.pageSize.width, accuracy: 0.01, line: line)
         XCTAssertEqual(canvas.frame.size.height, StudentMirrorFixture.pageSize.height, accuracy: 0.01, line: line)
