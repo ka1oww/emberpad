@@ -78,6 +78,10 @@ final class SharpInkTests: XCTestCase {
         XCTAssertEqual(sampler.missing, [], "\(sampler.frames) frames read")
         XCTAssertEqual(page.canvas.drawing.strokes.count, 10)
         XCTAssertEqual(page.ink.sharpInk.shown?.looks.count, 10, "the sharp ink has every stroke")
+        for view in page.ink.livePenViews {
+            XCTAssertGreaterThan(view.zoomScale, 2 * PageInkView.maximumInkScale, "ink is sharp while it is written")
+            XCTAssertLessThan(view.bounds.height * page.window.screen.scale, 3_200, "a layer the size of the page is slow to show a stroke")
+        }
         for stroke in page.canvas.drawing.strokes {
             for point in Self.points(on: stroke) {
                 XCTAssertGreaterThan(Self.pictureAlpha(page.ink, at: point), 24)
@@ -149,7 +153,9 @@ final class SharpInkTests: XCTestCase {
         HoldPage.turn(0.2)
         var pencil = page.pencil()
         pencil.down(at: CGPoint(x: 288, y: 400))
-        pencil.wobble(to: CGPoint(x: 322, y: 400), steps: 30)
+        // Straight, as it lands: PencilKit at times draws this upright Pencil's highlight only 3 points tall, and the
+        // points of a wobble then lie beside the level line it lands as.
+        pencil.glide(to: CGPoint(x: 322, y: 400), steps: 30)
         pencil.lift()
         wait(until: { page.controller.inkDrawing(of: page.canvas).strokes.count == 2 }, 3)
         let sampler = FrameSampler(page)
