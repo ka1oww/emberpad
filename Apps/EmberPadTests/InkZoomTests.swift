@@ -48,6 +48,53 @@ final class InkZoomTests: XCTestCase {
         XCTAssertEqual(PageInkView.maximumInkScale(pageSize: .zero), PageInkView.maximumInkScale)
     }
 
+    /// EP254: the part of the ink drawn again for the screen covers all that is on screen at the screen's own pixels, and
+    /// is about a screen in size however far in the page is zoomed and however large it is.
+    func testTheSharpPartOfTheInkCoversTheScreenInAScreensPixels() throws {
+        let a3 = PaperTemplate.a3Squared.pageSize
+        let a4 = CGSize(width: 595, height: 842)
+        let upright = CGSize(width: 820, height: 1180), landscape = CGSize(width: 1180, height: 820)
+        let sheets: [(page: CGSize, screen: CGSize, zoom: CGFloat)] = [(a4, upright, 10.2), (a4, landscape, 14.7),
+                                                                       (a3, upright, 7.4), (a3, landscape, 14.7)]
+        for (page, screen, zoom) in sheets {
+            let cap = PageInkView.maximumInkScale(pageSize: page)
+            let size = CGSize(width: screen.width / zoom, height: screen.height / zoom)
+            for origin in [CGPoint(x: 200, y: 300), .zero, CGPoint(x: page.width - size.width, y: page.height - size.height)] {
+                let visible = CGRect(origin: origin, size: size)
+                let part = try XCTUnwrap(SharpInkWindow.part(visible: visible, pageSize: page, pdfScale: zoom, inkScale: cap, screenScale: 2))
+                XCTAssertEqual(part.scale, zoom * 2, accuracy: 0.001, "the screen's own pixels")
+                XCTAssertTrue(part.rect.insetBy(dx: -0.01, dy: -0.01).contains(visible), "\(part.rect) covers \(visible)")
+                XCTAssertTrue(CGRect(origin: .zero, size: page).insetBy(dx: -0.1, dy: -0.1).contains(part.rect), "none of it is off the page")
+                XCTAssertLessThanOrEqual(part.pixels, 6_200_000, "a screen and its margin")
+                XCTAssertFalse(SharpInkWindow.needsDrawing(part, shown: part, visible: visible, pageSize: page))
+            }
+        }
+    }
+
+    /// EP254: no such part while the page's own ink is as sharp as the screen, and it is drawn again only once the zoom
+    /// has changed or what is on screen has left it.
+    func testTheSharpPartOfTheInkIsDrawnOnlyWhenItIsNeeded() throws {
+        let page = CGSize(width: 595, height: 842)
+        let visible = CGRect(x: 200, y: 300, width: 80, height: 116)
+        func part(_ visible: CGRect, zoom: CGFloat = 10.2, screen: CGFloat = 2) -> SharpInkWindow.Part? {
+            SharpInkWindow.part(visible: visible, pageSize: page, pdfScale: zoom, inkScale: 4, screenScale: screen)
+        }
+        XCTAssertNil(part(visible, zoom: 4), "the page's own ink is drawn for this zoom")
+        XCTAssertNil(part(visible, zoom: .nan))
+        XCTAssertNil(part(CGRect(x: 0, y: 900, width: 80, height: 116)), "the page is off screen")
+        let shown = try XCTUnwrap(part(visible))
+        XCTAssertTrue(SharpInkWindow.needsDrawing(shown, shown: nil, visible: visible, pageSize: page))
+        let near = visible.offsetBy(dx: 6, dy: -9), far = visible.offsetBy(dx: 0, dy: 40)
+        XCTAssertFalse(SharpInkWindow.needsDrawing(try XCTUnwrap(part(near)), shown: shown, visible: near, pageSize: page),
+                       "a small scroll stays inside the margin")
+        XCTAssertTrue(SharpInkWindow.needsDrawing(try XCTUnwrap(part(far)), shown: shown, visible: far, pageSize: page))
+        XCTAssertTrue(SharpInkWindow.needsDrawing(try XCTUnwrap(part(visible, zoom: 8)), shown: shown, visible: visible, pageSize: page))
+        // Far more pixels than any iPad has: still covers the screen, within the bound.
+        let huge = try XCTUnwrap(part(visible, screen: 6))
+        XCTAssertLessThanOrEqual(huge.pixels, SharpInkWindow.mostPixels * 1.0001)
+        XCTAssertTrue(huge.rect.insetBy(dx: -0.01, dy: -0.01).contains(visible))
+    }
+
     func testCanvasZoomTracksThePDFScaleAndInkStaysOnThePage() throws {
         let (controller, session) = try host(pages: 2)
         let canvas = try XCTUnwrap(controller.canvases[0])
