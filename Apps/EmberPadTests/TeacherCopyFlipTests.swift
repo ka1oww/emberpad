@@ -196,6 +196,36 @@ final class TeacherCopyFlipTests: XCTestCase {
         try await close(library, ids)
     }
 
+    /// EP254: turned over at the furthest zoom, the Teacher copy is at its own furthest zoom, on the same question, and so
+    /// is the worksheet when it is turned back.
+    func testTheFlipAtTheFurthestZoomLandsAtTheFurthestZoom() async throws {
+        let (library, ids) = try await makePairedLibrary()
+        let (flip, chrome, _, _) = try await openEditor(library, ids.student)
+        let student = try XCTUnwrap(flip.studentRenderer as? PDFOverlayPageController)
+        let teacher = try XCTUnwrap(flip.teacherRenderer as? PDFOverlayPageController)
+        try await show(page: 1, chrome)
+        student.pdfView.scaleFactor = student.pdfView.maxScaleFactor
+        await pause(0.4)
+        try await show(page: 1, chrome)
+        await waitFor { teacher.flipPlace?.page == 2 }
+        let zoom = try XCTUnwrap(student.flipPlace?.zoom)
+        XCTAssertGreaterThanOrEqual(zoom, Double(WorksheetZoom.furthestZoom) - 0.01)
+
+        flip.flip()
+        await pause(0.3)
+        XCTAssertEqual(flip.shown, .teacher)
+        XCTAssertEqual(teacher.flipPlace?.page, 2, "the answer to question 2")
+        XCTAssertEqual(teacher.flipPlace?.zoom ?? 0, zoom, accuracy: 0.02, "as far in as the worksheet")
+        XCTAssertEqual(teacher.pdfView.scaleFactor, teacher.pdfView.maxScaleFactor, accuracy: 0.02)
+
+        flip.flip()
+        await pause(0.3)
+        XCTAssertEqual(flip.shown, .student)
+        XCTAssertEqual(student.flipPlace?.page, 1)
+        XCTAssertEqual(student.flipPlace?.zoom ?? 0, zoom, accuracy: 0.02)
+        try await close(library, ids)
+    }
+
     /// The flip is a short crossfade: on every display frame at least one copy is drawn whole, and neither the gap
     /// between display frames nor the main thread's longest run of work exceeds the stress test's bound
     /// (`StressBounds.longestFrameGap`), either way.

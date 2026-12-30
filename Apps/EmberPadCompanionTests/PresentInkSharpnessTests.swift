@@ -47,6 +47,11 @@ final class PresentInkSharpnessTests: XCTestCase {
         try checkSharpness(k: 6.5)
     }
 
+    /// EP254: 9.3 pixels per point, an A4 page at the iPad's furthest zoom, upright, filling the height of a 1080p picture.
+    func testCommittedInkStaysAsSharpAsTheLiveStrokeAtTheIPadsFurthestZoom() throws {
+        try checkSharpness(k: 9.3)
+    }
+
     /// A bitmap of committed ink is drawn at twice the page's shown scale (rounded up to a power of two), even past the
     /// paper's cap, but never beyond `maxRasterSide` on its longest side or `maxInkPixels` in area; when that cap binds
     /// it falls back towards the paper's scale, never below it.

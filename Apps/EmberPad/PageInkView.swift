@@ -1,3 +1,4 @@
+import EmberSyncKit
 import IOSurface
 import PencilKit
 import UIKit
@@ -19,13 +20,24 @@ final class PageInkView: UIView {
     /// Core Animation's multiply compositing filter, also used by the student display's ink layers.
     static let multiplyFilter = "multiplyBlendMode"
 
-    /// The largest zoom the ink is drawn for. Above it the ink is magnified again, slightly soft. PencilKit's tiles
-    /// grow with the square of the zoom, so this bounds the ink's memory per page at 16 times the unzoomed page while
-    /// covering 3x fit-width in portrait (about 3.8x).
+    /// The largest zoom the ink of an A3 page, or a larger one, is drawn for. Above it the ink is magnified again, and
+    /// so softer. PencilKit's tiles grow with the square of the zoom, so this bounds the ink's memory per page.
     static let maximumInkScale: CGFloat = 4
+    /// EP254: a smaller page's ink is drawn for a larger zoom, up to the size an A3 page's is drawn at (about 5.7 on
+    /// A4), so no page's ink takes more memory than an A3 page's; and never past this.
+    static let maximumSmallPageInkScale: CGFloat = 8
+
+    /// The largest zoom the ink of a page of `pageSize` points is drawn for.
+    static func maximumInkScale(pageSize: CGSize) -> CGFloat {
+        let area = pageSize.width * pageSize.height
+        guard area.isFinite, area > 0 else { return maximumInkScale }
+        let a3 = PaperTemplate.a3Squared.pageSize
+        let scale = maximumInkScale * (a3.width * a3.height / area).squareRoot()
+        return min(max(scale, maximumInkScale), maximumSmallPageInkScale)
+    }
 
     let canvas: PKCanvasView
-    /// The zoom the ink is drawn for: the PDF scale, between 1 and `maximumInkScale`.
+    /// The zoom the ink is drawn for: the PDF scale, between 1 and `maximumInkScale(pageSize:)`.
     private(set) var inkScale: CGFloat = 1
 
     init(pageSize: CGSize) {
@@ -40,15 +52,15 @@ final class PageInkView: UIView {
     required init?(coder: NSCoder) { nil }
 
     /// The ink zoom for a PDF scale. Below 1 the ink is drawn at 1, as before EP-49; it is never blurry there.
-    static func inkScale(forPDFScale scale: CGFloat) -> CGFloat {
+    static func inkScale(forPDFScale scale: CGFloat, pageSize: CGSize) -> CGFloat {
         guard scale.isFinite, scale > 0 else { return 1 }
-        return min(max(scale, 1), maximumInkScale)
+        return min(max(scale, 1), maximumInkScale(pageSize: pageSize))
     }
 
     /// Draws the ink for a PDF scale of `pdfScale`. The worksheet calls this when a zoom ends, not on every pinch
     /// frame, so the ink is briefly soft during a pinch and then sharp, as in most note apps.
     func setPDFScale(_ pdfScale: CGFloat) {
-        let scale = Self.inkScale(forPDFScale: pdfScale)
+        let scale = Self.inkScale(forPDFScale: pdfScale, pageSize: bounds.size)
         guard scale != inkScale else { return }
         inkScale = scale
         setNeedsLayout()

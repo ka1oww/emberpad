@@ -217,6 +217,8 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     /// layout. Internal for tests.
     private(set) var notesFit: CGFloat?
     private var notesFitSize: CGSize = .zero
+    /// EP254: PDFKit's own limit on zooming in, read before the worksheet's is first set (see `setFurthestZoom`).
+    private var standardFurthestScale: CGFloat?
 
     /// EP177: false while this copy lies under the one the canvas shows (`setActive`). Internal for tests.
     private(set) var isActive = true
@@ -272,7 +274,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         pdfView.displayMode = .singlePageContinuous
         pdfView.displayDirection = .vertical
         // EP154: the worksheet fits its notes, not its widest page, as GoodNotes does (`fitNotes`), so PDFKit's own
-        // fit stays off. Its pinch range is left as it is: it zooms out past a whole A3 page.
+        // fit stays off. How far it zooms out is left as it is: past a whole A3 page. How far in is set with the fit.
         pdfView.autoScales = false
         pdfView.displayBox = .cropBox
         pdfView.pageBreakMargins = UIEdgeInsets(top: 8, left: 24, bottom: 8, right: 24)
@@ -545,9 +547,21 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         let fitted = notesFit.map { WorksheetZoom.isFitted(pdfView.scaleFactor, fit: $0) } ?? true
         notesFitSize = size
         notesFit = fit
+        setFurthestZoom(fit: fit)
         guard fitted else { return }
         zoomKeepingTop(to: fit)
         centreHorizontally()
+    }
+
+    /// EP254: sets how far the worksheet zooms in, with each new notes fit, so before a remembered zoom is restored or a
+    /// copy flip lands (both are held to it). A worksheet zoomed past the new limit, as one at the limit in landscape is
+    /// once the iPad is upright, comes back to it here rather than at the next pinch.
+    private func setFurthestZoom(fit: CGFloat) {
+        let standard = standardFurthestScale ?? pdfView.maxScaleFactor
+        standardFurthestScale = standard
+        let furthest = WorksheetZoom.furthestScale(fit: fit, standard: standard)
+        if pdfView.scaleFactor > furthest { zoomKeepingTop(to: furthest) }
+        pdfView.maxScaleFactor = furthest
     }
 
     /// Zooms to `scale`. PDFKit zooms about the view's centre; the point at the top of the view stays there instead.

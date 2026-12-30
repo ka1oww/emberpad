@@ -30,6 +30,8 @@ final class WorksheetZoomTests: XCTestCase {
 
     private static let portrait = CGSize(width: 820, height: 1180)
     private static let landscape = CGSize(width: 1180, height: 820)
+    /// The narrow side of a split view.
+    private static let split = CGSize(width: 400, height: 1180)
     private static let a5 = PaperTemplate(kind: .ruled, size: .a5)
     private static let a3Landscape = PaperTemplate(kind: .squared, size: .a3, orientation: .landscape)
 
@@ -81,6 +83,153 @@ final class WorksheetZoomTests: XCTestCase {
         PencilStroke.turn(0.3)
         rotate(worksheet.window, to: Self.portrait)
         XCTAssertEqual(controller.pdfView.scaleFactor, fitted * 1.5, accuracy: 0.001, "a zoom the teacher chose stays when the iPad turns")
+    }
+
+    // MARK: How far it zooms in (EP254)
+
+    func testTheFurthestScaleIsAMultipleOfTheFitAndNeverLessThanPDFKits() {
+        XCTAssertEqual(WorksheetZoom.furthestScale(fit: 1.25, standard: 5), 1.25 * WorksheetZoom.furthestZoom)
+        XCTAssertEqual(WorksheetZoom.furthestScale(fit: 0.1, standard: 5), 5, "a sheet shown very small keeps PDFKit's limit")
+    }
+
+    /// Every kind of sheet zooms in to the same multiple of its fit, upright, on its side and in a split view, never
+    /// less than PDFKit let it; and a sheet left at the limit is at the limit after the iPad turns, not past it.
+    func testEverySheetZoomsInEquallyFarHoweverTheIPadIsHeld() throws {
+        let standard = PDFView().maxScaleFactor
+        let a4 = CGSize(width: 595, height: 842), a3 = CGSize(width: 842, height: 1191)
+        let a4Landscape = CGSize(width: 842, height: 595)
+        let two: [PageEntry] = [.pdf(0), .pdf(1)]
+        let sheets: [(name: String, entries: [PageEntry], data: Data, role: DocumentRole)] = [
+            ("A4 notes", two, Self.notesPDF(), .student),
+            ("A4 notes and added A3 paper", two + [.template(.a3Squared)], Self.notesPDF(), .student),
+            ("A4 landscape", two, Self.notesPDF([a4Landscape, a4Landscape]), .student),
+            ("A3", two, Self.notesPDF([a3, a3]), .student),
+            ("A4 and A3 in one PDF", two, Self.notesPDF([a4, a3]), .student),
+            ("blank A3 squared", [.pdf(0)], PaperTemplateRenderer.pdfData(for: .a3Squared), .student),
+            ("Teacher copy", two, Self.notesPDF(), .teacher),
+        ]
+        for sheet in sheets {
+            let worksheet = try host(sheet.entries, data: sheet.data, role: sheet.role)
+            let view = worksheet.controller.pdfView
+            for size in [Self.portrait, Self.landscape, Self.split, Self.portrait, Self.split] {
+                let was = view.scaleFactor
+                if view.bounds.size != size { rotate(worksheet.window, to: size) }
+                let label = "\(sheet.name), \(Int(size.width)) x \(Int(size.height))"
+                let fit = try XCTUnwrap(worksheet.controller.notesFit)
+                let furthest = max(fit * WorksheetZoom.furthestZoom, standard)
+                XCTAssertEqual(view.maxScaleFactor, furthest, accuracy: 0.001, "\(label): the limit follows the fit")
+                XCTAssertGreaterThanOrEqual(view.maxScaleFactor, standard, "\(label): never less than before")
+                XCTAssertLessThanOrEqual(view.scaleFactor, furthest + 0.001, "\(label): not left past the limit")
+                if was > furthest { XCTAssertEqual(view.scaleFactor, furthest, accuracy: 0.001, "\(label): still at the limit") }
+                view.scaleFactor = furthest
+                PencilStroke.turn(0.3)
+                XCTAssertEqual(view.scaleFactor, furthest, accuracy: 0.001, "\(label): it zooms to the limit")
+            }
+            worksheet.window.isHidden = true
+        }
+    }
+
+    func testAWorksheetLeftAtTheFurthestZoomReopensThere() throws {
+        let store = ReadingPositions(defaults: try defaults())
+        let entries: [PageEntry] = [.pdf(0), .pdf(1)]
+        let first = try host(entries, positions: store)
+        let view = first.controller.pdfView
+        view.scaleFactor = view.maxScaleFactor
+        PencilStroke.turn(0.3)
+        view.go(to: PDFDestination(page: try XCTUnwrap(first.session.pdf.page(at: 1)), at: CGPoint(x: 200, y: 500)))
+        PencilStroke.turn(0.3)
+        first.controller.saveReadingPosition()
+        let left = try XCTUnwrap(store.position(for: first.session.record.id))
+        XCTAssertEqual(left.page, 1)
+        XCTAssertEqual(left.zoom, Double(WorksheetZoom.furthestZoom), accuracy: 0.001)
+        first.window.isHidden = true
+
+        // As it was, then with an A3 page added (an edit reopens the worksheet), then with the iPad on its side.
+        for (label, pages, size) in [("as it was", entries, Self.portrait),
+                                     ("with an A3 page added", entries + [.template(.a3Squared)], Self.portrait),
+                                     ("on its side", entries, Self.landscape)] {
+            store.save(left, for: first.session.record.id)
+            let again = try host(pages, size: size, record: first.session.record, positions: store)
+            let fit = try XCTUnwrap(again.controller.notesFit)
+            XCTAssertEqual(again.controller.pdfView.scaleFactor / fit, WorksheetZoom.furthestZoom, accuracy: 0.001,
+                           "\(label): back at the furthest zoom")
+            let place = try XCTUnwrap(ReadingPosition.capture(from: again.controller.pdfView, notesFit: fit))
+            XCTAssertEqual(place.page, left.page, "\(label): on the page it was left on")
+            XCTAssertEqual(place.y, left.y, accuracy: 2, "\(label): at the height it was left at")
+            if size == Self.portrait { XCTAssertEqual(place.x, left.x, accuracy: 2, "\(label): at the side it was left at") }
+            again.window.isHidden = true
+        }
+    }
+
+    /// The Pencil's line is on the page under where it was drawn, on an A4 and an A3 page at the furthest zoom, where
+    /// the ink is drawn at its cap and magnified the rest of the way.
+    func testAStrokeAtTheFurthestZoomLandsWhereThePencilWas() throws {
+        let worksheet = try host([.pdf(0), .pdf(1), .template(.a3Squared)])
+        let view = worksheet.controller.pdfView
+        view.scaleFactor = view.maxScaleFactor
+        PencilStroke.turn(0.3)
+        for index in [0, 2] {
+            let line = try writeLine(page: index, in: worksheet)
+            let page = try XCTUnwrap(worksheet.session.pdf.page(at: index))
+            XCTAssertEqual(view.scaleFactor, view.maxScaleFactor, accuracy: 0.001, "still at the limit")
+            XCTAssertEqual(line.canvas.zoomScale, PageInkView.maximumInkScale(pageSize: page.displayedSize), accuracy: 0.001,
+                           "page \(index): the ink is drawn at its cap")
+            // Where the line shows, worked out from the page as PDFKit lays it out, never from the ink's own view.
+            let paper = view.convert(shown(index, in: worksheet.controller), to: worksheet.window)
+            let ink = line.stroke.renderBounds
+            let scale = paper.width / page.displayedSize.width
+            XCTAssertEqual(paper.minY + ink.midY * scale, line.start.y, accuracy: 3, "page \(index): level with the Pencil")
+            XCTAssertEqual(paper.minX + ink.midX * scale, (line.start.x + line.end.x) / 2, accuracy: 8,
+                           "page \(index): along the Pencil's path")
+        }
+    }
+
+    /// What Present sends the Mac at the furthest zoom is exactly what the iPad shows.
+    func testTheClassViewFollowsToTheFurthestZoom() throws {
+        let worksheet = try host([.pdf(0), .pdf(1)])
+        let view = worksheet.controller.pdfView
+        view.scaleFactor = view.maxScaleFactor
+        PencilStroke.turn(0.3)
+        view.go(to: PDFDestination(page: try XCTUnwrap(worksheet.session.pdf.page(at: 1)), at: CGPoint(x: 200, y: 500)))
+        PencilStroke.turn(0.5)
+        let snapshot = try XCTUnwrap(worksheet.controller.student.snapshot)
+        XCTAssertEqual(snapshot.slices.map(\.pageIndex), [1], "only the page on screen")
+        let visible = try XCTUnwrap(snapshot.visibleRect)
+        let paper = shown(1, in: worksheet.controller)
+        XCTAssertEqual(visible.width, view.bounds.width / view.scaleFactor, accuracy: 0.05)
+        XCTAssertEqual(visible.height, view.bounds.height / view.scaleFactor, accuracy: 0.05)
+        XCTAssertEqual(visible.minX, -paper.minX / view.scaleFactor, accuracy: 0.05)
+        XCTAssertEqual(visible.minY, -paper.minY / view.scaleFactor, accuracy: 0.05)
+    }
+
+    /// Zooming a page full of ink to the limit, again and again, stays within what a whole lesson may add (EP160).
+    func testAPageFullOfInkAtTheFurthestZoomKeepsMemoryBounded() throws {
+        let paper: [(name: String, size: CGSize, data: Data)] = [
+            ("A3", PaperTemplate.a3Squared.pageSize, PaperTemplateRenderer.pdfData(for: .a3Squared)),
+            ("A4", PaperTemplate.a4Squared.pageSize, PaperTemplateRenderer.pdfData(for: .a4Squared)),
+        ]
+        for (name, size, data) in paper {
+            let worksheet = try host([.pdf(0)], data: data, drawings: [0: Self.fullOfInk(size)])
+            let view = worksheet.controller.pdfView
+            let fit = try XCTUnwrap(worksheet.controller.notesFit)
+            let start = MemoryStaysBoundedTests.footprintMB()
+            var peaks: [Double] = []
+            for _ in 0..<4 {
+                view.scaleFactor = view.maxScaleFactor
+                var peak = 0.0
+                for corner in [CGPoint(x: 0, y: size.height), CGPoint(x: size.width / 2, y: size.height / 2), CGPoint(x: size.width * 0.8, y: 200)] {
+                    view.go(to: PDFDestination(page: try XCTUnwrap(worksheet.session.pdf.page(at: 0)), at: corner))
+                    for _ in 0..<10 { PencilStroke.turn(0.05); peak = max(peak, MemoryStaysBoundedTests.footprintMB()) }
+                }
+                peaks.append(peak)
+                view.scaleFactor = fit
+                PencilStroke.turn(0.5)
+            }
+            print("EP254 \(name) full of ink: start \(Int(start)) MB, peaks \(peaks.map { Int($0) }) MB")
+            XCTAssertLessThan((peaks.max() ?? 0) - start, MemoryStaysBoundedTests.budgetMB, "\(name): the furthest zoom's memory")
+            XCTAssertLessThan(peaks[3] - peaks[1], MemoryStaysBoundedTests.lastThirdGrowthMB, "\(name): zooming again adds nothing")
+            worksheet.window.isHidden = true
+        }
     }
 
     // MARK: Ink
@@ -185,6 +334,18 @@ final class WorksheetZoomTests: XCTestCase {
 
     /// A straight Pencil line across page `index`, where it shows: the width PencilKit drew it, in screen points.
     private func onScreenLineWidth(page index: Int, in hosted: Hosted) throws -> CGFloat {
+        let line = try writeLine(page: index, in: hosted)
+        let pageSpace = line.canvas.pageSpace
+        let sizes = line.stroke.path.map(\.size.width).sorted()
+        // PenFeel.pencilKitSize inverted: the line's width in page points.
+        let width = 2 * (sizes[sizes.count / 2] - 2)
+        return width * pageSpace.convert(pageSpace.bounds, to: hosted.window).width / pageSpace.bounds.width
+    }
+
+    /// Writes a straight Pencil line, 150 points long on screen, across page `index`, where it shows. `start` and `end`
+    /// are where the Pencil was, in the window.
+    private func writeLine(page index: Int, in hosted: Hosted) throws
+        -> (canvas: PKCanvasView, stroke: PKStroke, start: CGPoint, end: CGPoint) {
         let controller = hosted.controller, window = hosted.window
         controller.goToPage(index)
         PencilStroke.turn(0.6)
@@ -194,19 +355,27 @@ final class WorksheetZoomTests: XCTestCase {
         let pageSpace = canvas.pageSpace
         let onScreen = pageSpace.convert(pageSpace.bounds, to: window)
         let visible = onScreen.intersection(window.bounds.insetBy(dx: 40, dy: 150))
-        let start = CGPoint(x: visible.minX + 20, y: visible.midY)
+        let start = CGPoint(x: visible.minX + 20, y: visible.midY), end = CGPoint(x: start.x + 150, y: start.y)
         let recognizers: [UIGestureRecognizer] = [canvas.pencilCanvas.drawingGestureRecognizer, controller.liveInk]
             + (PDFOverlayPageController.holdRecognizer(on: canvas).map { [$0] } ?? [])
         var stroke = PencilStroke(window: window, view: canvas, recognizers: recognizers, asksDelegates: true)
         stroke.down(at: start)
-        stroke.move(to: CGPoint(x: start.x + 150, y: start.y), steps: 100)
+        stroke.move(to: end, steps: 100)
         stroke.lift()
         settle(controller)
         let drawn = try XCTUnwrap(canvas.drawing.strokes.last, "the line was drawn on page \(index)")
-        let sizes = drawn.path.map(\.size.width).sorted()
-        // PenFeel.pencilKitSize inverted: the line's width in page points.
-        let width = 2 * (sizes[sizes.count / 2] - 2)
-        return width * onScreen.width / pageSpace.bounds.width
+        return (canvas, drawn, start, end)
+    }
+
+    /// Handwriting-like lines from edge to edge of a page of `size` points, 24 points apart.
+    private static func fullOfInk(_ size: CGSize) -> PKDrawing {
+        PKDrawing(strokes: stride(from: CGFloat(30), to: size.height - 20, by: 24).map { y in
+            let points = stride(from: CGFloat(20), through: size.width - 20, by: 6).enumerated().map { step, x in
+                PKStrokePoint(location: CGPoint(x: x, y: y + 7 * sin(x / 5)), timeOffset: Double(step) * 0.008,
+                              size: CGSize(width: 3, height: 3), opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2)
+            }
+            return PKStroke(ink: PKInk(.fountainPen, color: .black), path: PKStrokePath(controlPoints: points, creationDate: Date()))
+        })
     }
 
     private func settle(_ controller: PDFOverlayPageController) {
@@ -235,25 +404,29 @@ final class WorksheetZoomTests: XCTestCase {
         return nil
     }
 
-    /// Two synthetic A4 notes pages, ruled.
-    private static func notesPDF() -> Data {
+    /// Synthetic notes pages, ruled: two A4 pages, or one of each of `sizes`.
+    private static func notesPDF(_ sizes: [CGSize] = Array(repeating: CGSize(width: 595, height: 842), count: 2)) -> Data {
         UIGraphicsPDFRenderer(bounds: CGRect(x: 0, y: 0, width: 595, height: 842)).pdfData { context in
-            for _ in 0..<2 {
-                context.beginPage()
+            for size in sizes {
+                context.beginPage(withBounds: CGRect(origin: .zero, size: size), pageInfo: [:])
                 UIColor(white: 0.85, alpha: 1).setFill()
-                for rule in 0..<24 { UIRectFill(CGRect(x: 48, y: 90 + CGFloat(rule) * 30, width: 499, height: 0.75)) }
+                for y in stride(from: 90, to: size.height - 60, by: 30) {
+                    UIRectFill(CGRect(x: 48, y: y, width: size.width - 96, height: 0.75))
+                }
             }
         }
     }
 
-    /// Shows a worksheet of `entries` (over the two A4 notes pages) in a window of `size`, as the editor does.
+    /// Shows a worksheet of `entries` (over the pages of `data`, or two A4 notes pages) in a window of `size`, as the
+    /// editor does.
     private func host(_ entries: [PageEntry], size: CGSize = portrait, record: DocumentRecord? = nil,
-                      positions: ReadingPositions? = nil) throws -> Hosted {
+                      positions: ReadingPositions? = nil, data: Data = notesPDF(), role: DocumentRole = .student,
+                      drawings: [Int: PKDrawing] = [:]) throws -> Hosted {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("worksheet-zoom-\(UUID().uuidString)", isDirectory: true)
         roots.append(root)
         let store = try LibraryStore(root: root)
-        let data = Self.notesPDF()
         let pdf = try XCTUnwrap(PDFDocument(data: data))
+        let pageCount = pdf.pageCount
         let manifest = PageManifest(pages: entries)
         try WorksheetPages.apply(manifest, to: pdf)
         let made: DocumentRecord
@@ -261,14 +434,14 @@ final class WorksheetZoomTests: XCTestCase {
             made = record
         } else {
             let publication = try Publication(subject: "Synthetic Subject", paperKey: PaperKey(rawValue: "synthetic-worksheet-zoom"),
-                                              role: .student, title: "Synthetic worksheet zoom")
+                                              role: role, title: "Synthetic worksheet zoom")
             let entry = try ManifestEntry(source: SourcePath(classFolder: "Synthetic Subject", relativePath: "worksheet-zoom.pdf"),
                                           sha256: .digest(data), size: Int64(data.count), modifiedAt: Date(timeIntervalSince1970: 0),
                                           publication: publication)
-            made = DocumentRecord(source: entry, pageCount: 2, importedAt: Date(timeIntervalSince1970: 0))
+            made = DocumentRecord(source: entry, pageCount: pageCount, importedAt: Date(timeIntervalSince1970: 0))
         }
         let session = DocumentSession(record: made, pdf: pdf, originalURL: root.appendingPathComponent("worksheet-zoom.pdf"),
-                                      pages: manifest, drawings: [:], store: store)
+                                      pages: manifest, drawings: drawings, store: store)
         let tools = ToolState(defaults: try defaults())
         tools.select(.pen)
         let controller = PDFOverlayPageController(session: session, student: StudentDisplayModel(), tools: tools)

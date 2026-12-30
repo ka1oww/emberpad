@@ -39,6 +39,20 @@ final class PresentZoomTests: XCTestCase {
         XCTAssertFalse(canvas.isRefreshing)
     }
 
+    /// EP254: the iPad's furthest zoom, 16 times this paper's size on the canvas: the paper's middle, where red meets
+    /// blue, is where the visible rect puts it.
+    func testTheFurthestZoomShowsExactlyWhatTheIPadShows() throws {
+        let (canvas, scene) = start()
+        var changed = scene
+        _ = changed.apply(update(2, rect: CGRect(x: 190, y: 190, width: 25, height: 25)), arrival: 1.0 / 30)
+        canvas.render(changed, status: .connected, at: 1.0 / 30)
+        for tick in 5...60 { canvas.refresh(at: Double(tick) / 120) }
+        XCTAssertFalse(canvas.isRefreshing)
+        // 10 of the 25 points shown are red: 160 of the canvas's 400 pixels.
+        assertColor(try pixel(canvas, x: 150), red: 255, blue: 0)
+        assertColor(try pixel(canvas, x: 170), red: 0, blue: 255)
+    }
+
     func testASmallMoveAndZoomStayContinuousWithoutADissolve() throws {
         for rect in [CGRect(x: 10, y: 0, width: 400, height: 400), CGRect(x: 20, y: 0, width: 390, height: 390)] {
             let (canvas, scene) = start()
