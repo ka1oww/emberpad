@@ -69,11 +69,27 @@ struct ReadingPosition: Codable, Equatable {
         // A point beyond the page (the gap above it) still lands on the page's top.
         let bounds = page.bounds(for: view.displayBox)
         let point = CGPoint(x: min(max(x, bounds.minX), bounds.maxX), y: min(max(y, bounds.minY), bounds.maxY))
-        view.go(to: PDFDestination(page: page, at: point))
+        view.jump(to: CGRect(origin: point, size: .zero), on: page) {
+            view.go(to: PDFDestination(page: page, at: point))
+        }
     }
 
     /// Zoom closer to the fitted scale than this is the fitted scale.
     static let zoomTolerance = 0.01
+}
+
+extension PDFView {
+    /// Makes `jump`, one of PDFKit's own `go(to:)` calls, and puts right what PDFKit gets wrong (EP255): in a view
+    /// within 20 points of the screen's height, as in Focus mode, it scrolls up to 20 points too far, and hides the
+    /// top of `area`, the part of `page` jumped to. One correction, in the same turn as the jump, so nothing is seen
+    /// to move twice. A jump that lands right, or that stops short at the end of the sheet, is left as it is.
+    func jump(to area: CGRect, on page: PDFPage, by jump: () -> Void) {
+        jump()
+        layoutIfNeeded()
+        let hidden = bounds.minY - convert(area, from: page).minY
+        guard hidden > 0.5, let scrollView = PDFOverlayPageController.firstScrollView(in: self) else { return }
+        scrollView.contentOffset.y = max(-scrollView.adjustedContentInset.top, scrollView.contentOffset.y - hidden)
+    }
 }
 
 /// EP121: the one per-document store of reading positions, keyed by the document's library id. A notebook's position

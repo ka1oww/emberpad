@@ -47,6 +47,95 @@ final class PageNavigationTests: XCTestCase {
         XCTAssertEqual(controller.session.pdf.index(for: try XCTUnwrap(controller.pdfView.currentPage)), 1)
     }
 
+    /// EP255: PDFKit's own jump stops up to 20 points too far down in a view as tall as the screen, as in Focus mode.
+    /// There, a jump to a page, a search match or a remembered place puts it at the view's top, where it stays when
+    /// the jump is made again and again. From below, PDFKit stops a status bar's height short, at any view height, and
+    /// that is kept. No jump moves after the turn it was made in, and in a shorter view each is PDFKit's own, to the
+    /// pixel.
+    func testAJumpLandsRightInAViewAsTallAsTheScreen() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("ep255-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let session = try StudentMirrorFixture.session(.student, pages: 5, root: root)
+        let tools = ToolState(defaults: UserDefaults(suiteName: "EmberPadTests.PageNavigation.\(UUID().uuidString)")!)
+        let controller = PDFOverlayPageController(session: session, student: StudentDisplayModel(), tools: tools)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.session.role == .windowApplication })
+        let window = UIWindow(windowScene: scene)
+        self.window = window
+        window.rootViewController = controller
+        window.isHidden = false
+        let view = controller.pdfView, screen = scene.screen.bounds
+        let first = try XCTUnwrap(session.pdf.page(at: 0)), page = try XCTUnwrap(session.pdf.page(at: 2))
+        let last = try XCTUnwrap(session.pdf.page(at: 4))
+        let match = try XCTUnwrap(session.pdf.findString("Q8.").first), found = match.bounds(for: page)
+        let place = CGPoint(x: 120, y: 500)
+        let remembered = ReadingPosition(page: 2, x: place.x, y: place.y, zoom: 1.6)
+        func drop() -> CGFloat { view.bounds.height * PDFOverlayPageController.revealDrop }
+        // What each jump goes to, how far down the view it belongs, the app's jump and PDFKit's own.
+        let jumps: [(name: String, area: CGRect, down: () -> CGFloat, app: () -> Void, pdfKit: () -> Void)] = [
+            ("a page", page.bounds(for: view.displayBox), { 0 }, { controller.goToPage(2) }, { view.go(to: page) }),
+            ("a remembered place", CGRect(origin: place, size: .zero), { 0 }, { remembered.restore(into: view) },
+             { view.go(to: PDFDestination(page: page, at: place)) }),
+            ("a search match", found, drop, { controller.reveal(match) }, {
+                var target = found
+                target.size.height += drop() / view.scaleFactor
+                view.go(to: target, on: page)
+            }),
+        ]
+
+        var normal: [String: [CGFloat]] = [:]
+        for height in [screen.height - 180, screen.height] {
+            window.frame = CGRect(x: 0, y: 0, width: screen.width, height: height)
+            window.layoutIfNeeded()
+            try await Task.sleep(for: .milliseconds(200))
+            view.scaleFactor = view.scaleFactorForSizeToFit * 1.6
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertEqual(view.bounds.height, height)
+            let scrollView = try XCTUnwrap(PDFOverlayPageController.firstScrollView(in: view))
+
+            /// From the first page, made again three times, from the last page and made again: where each jump put
+            /// `area`, down from where it belongs.
+            func landings(_ jump: () -> Void, _ area: CGRect, _ down: CGFloat, _ what: String) async throws -> [CGFloat] {
+                var landed: [CGFloat] = []
+                for start in [first, nil, nil, nil, last, nil] {
+                    if let start { view.go(to: start) }
+                    try await Task.sleep(for: .milliseconds(50))
+                    jump()
+                    let made = scrollView.contentOffset.y
+                    landed.append(view.convert(area, from: page).minY - down)
+                    try await Task.sleep(for: .milliseconds(50))
+                    XCTAssertEqual(scrollView.contentOffset.y, made, accuracy: 0.01, "\(what) moved after its jump")
+                }
+                return landed
+            }
+            for jump in jumps {
+                let landed = try await landings(jump.app, jump.area, jump.down(), jump.name)
+                if height < screen.height {
+                    normal[jump.name] = landed
+                    let own = try await landings(jump.pdfKit, jump.area, jump.down(), jump.name)
+                    for (ours, pdfKit) in zip(landed, own) { XCTAssertEqual(ours, pdfKit, accuracy: 0.01, "\(jump.name): \(landed), PDFKit \(own)") }
+                } else {
+                    let fromBelow = 4, shorter = try XCTUnwrap(normal[jump.name])
+                    for (n, y) in landed.enumerated() {
+                        XCTAssertEqual(y, n == fromBelow ? shorter[n] : 0, accuracy: 1, "\(jump.name): \(landed), shorter view \(shorter)")
+                    }
+                }
+            }
+
+            // The last lines of the sheet cannot reach the view's top: the jump stops at the sheet's end, and stays.
+            view.go(to: PDFDestination(page: last, at: CGPoint(x: 0, y: 40)))
+            try await Task.sleep(for: .milliseconds(50))
+            let bottom = scrollView.contentOffset.y
+            XCTAssertGreaterThan(view.convert(CGPoint(x: 0, y: 40), from: last).y, 100)
+            for _ in 1...3 {
+                ReadingPosition(page: 4, x: 0, y: 40, zoom: 1.6).restore(into: view)
+                XCTAssertEqual(scrollView.contentOffset.y, bottom, accuracy: 0.01, "at the sheet's end")
+                try await Task.sleep(for: .milliseconds(50))
+                XCTAssertEqual(scrollView.contentOffset.y, bottom, accuracy: 0.01, "still at the sheet's end")
+            }
+        }
+    }
+
     // MARK: Page pill
 
     func testPillFadesAfterScrollingButStaysWhilePinned() async throws {
