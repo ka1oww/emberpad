@@ -261,7 +261,8 @@ final class EraserPreviewTests: XCTestCase {
         tools.select(.eraser)
         let fit = controller.pdfView.scaleFactor
         let x: CGFloat = 306
-        for (index, zoom) in [(0, 1.0), (1, 1.0), (2, 1.0), (2, 2.0), (1, 0.6), (2, 4.0)] as [(Int, CGFloat)] {
+        for (index, zoom) in [(0, 1.0), (1, 1.0), (2, 1.0), (2, 2.0), (1, 0.6), (2, 4.0),
+                              (0, WorksheetZoom.furthestZoom), (2, WorksheetZoom.furthestZoom)] as [(Int, CGFloat)] {
             tools.selectEraserSize(index)
             let (canvas, window) = try zoomTo(fit * zoom, controller)
             let lines = PKDrawing(strokes: stride(from: 100, through: 220, by: 40).map {
