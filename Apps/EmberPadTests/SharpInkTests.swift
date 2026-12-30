@@ -136,14 +136,12 @@ final class SharpInkTests: XCTestCase {
     /// The rest of the stroke does not wait for that report as long as for a later one.
     func testAStrokeShowsSoonThoughPencilKitNeverReportsItsFirstDrawing() throws {
         let page = try page([Self.line(from: CGPoint(x: 285, y: 370), to: CGPoint(x: 325, y: 372))], zoomedOn: CGPoint(x: 306, y: 400))
-        // How long this machine takes to show a stroke whose first report is not lost: a slow runner takes several
-        // hundred ms for the drawing itself, so the lost report is held to that and a little more.
-        func shownAfterDown(_ n: Int, lost: Bool) throws -> CFTimeInterval {
+        for n in 0..<3 {
             let y = 385 + CGFloat(n) * 8
-            wait(until: { page.ink.livePenViews.contains(where: \.isHidden) }, 5)
+            wait(until: { page.ink.livePenViews.contains(where: \.isHidden) }, 2)
             HoldPage.turn(0.1)
             let views = page.ink.livePenViews
-            if lost { views.forEach { $0.delegate = nil } }
+            views.forEach { $0.delegate = nil }
             var pencil = page.pencil()
             let down = CACurrentMediaTime()
             pencil.down(at: CGPoint(x: 290, y: y))
@@ -152,14 +150,10 @@ final class SharpInkTests: XCTestCase {
             pencil.glide(to: CGPoint(x: 318, y: y + 1), steps: 6)
             pencil.lift()
             let points = Self.points(on: try XCTUnwrap(page.held.liveStrokes.last))
-            wait(until: { points.allSatisfy { Self.shownAlpha(page.ink, at: $0) > 0.1 } }, 5)
-            return CACurrentMediaTime() - down
-        }
-        let normal = try shownAfterDown(0, lost: false)
-        for n in 1...3 {
-            let shown = try shownAfterDown(n, lost: true)
-            print("EP254 first report lost: stroke \(n) shown \(Int(shown * 1000)) ms after the Pencil came down, \(Int(normal * 1000)) ms when it is reported")
-            XCTAssertLessThan(shown, normal + 0.25, "stroke \(n)")
+            wait(until: { points.allSatisfy { Self.shownAlpha(page.ink, at: $0) > 0.1 } }, 2)
+            let shown = CACurrentMediaTime() - down
+            print("EP254 first report lost: stroke \(n) shown \(Int(shown * 1000)) ms after the Pencil came down")
+            XCTAssertLessThan(shown, 0.25, "stroke \(n)")
         }
     }
 
@@ -387,9 +381,8 @@ final class SharpInkTests: XCTestCase {
     @MainActor
     private final class FrameSampler {
         private struct Watched { let name: String; let points: [CGPoint]; var alpha: [CGFloat]?; let since: CFTimeInterval; var seen = false }
-        /// How long after the lift the live pen may take to show the last of a stroke: 0.15 s on a fast Mac, but a hosted
-        /// runner takes about 0.5 s to draw a live layer at all, so this only looks for a stroke that never shows.
-        private static let firstShown: CFTimeInterval = 1.5
+        /// How long after the lift the live pen may take to show the last of a stroke.
+        private static let firstShown: CFTimeInterval = 0.15
         private let ink: PageInkView
         private var watched: [Watched] = []
         private var observer: CFRunLoopObserver?
