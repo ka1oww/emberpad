@@ -186,6 +186,52 @@ final class SharpInkTests: XCTestCase {
         XCTAssertEqual(page.ink.sharpInk.shown?.looks.count, 3, "and it comes back once it can be drawn")
     }
 
+    /// PencilKit can take longer to draw its tiles than the old picture waits for the next one. The picture then stays until
+    /// the tiles under it show its ink, or that ink is off the screen.
+    func testTheOldPictureStaysUntilTheTilesUnderItShowItsInk() throws {
+        let there = Self.line(from: CGPoint(x: 285, y: 370), to: CGPoint(x: 325, y: 372))
+        let page = try page([there], zoomedOn: CGPoint(x: 306, y: 400))
+        let sampler = FrameSampler(page)
+        sampler.watch(there, "there before")
+        SharpInk.drawings.suspend()
+        defer { SharpInk.drawings.resume() }
+        var pencil = page.pencil()
+        pencil.down(at: CGPoint(x: 290, y: 385))
+        pencil.wobble(to: CGPoint(x: 318, y: 386), steps: 14)
+        pencil.lift()
+        page.held.settle()
+        wait(until: { page.ink.sharpInk.staleSince != nil }, 1)
+        let since = try XCTUnwrap(page.ink.sharpInk.staleSince)
+        HoldPage.turn(0.7)
+        // The tiles as they are before PencilKit has drawn them: empty.
+        let tiles = Self.tiles(of: page.ink)
+        XCTAssertFalse(tiles.isEmpty)
+        let drawn = tiles.map(\.contents)
+        tiles.forEach { $0.contents = nil }
+        XCTAssertLessThan(CACurrentMediaTime() - since, SharpInk.patience, "the picture is still waiting for the next one")
+        HoldPage.turn(SharpInk.patience + 0.5)
+        XCTAssertTrue(Self.points(on: there).allSatisfy { InkStaysDrawnTests.inkAlpha(of: page.ink, at: $0) == 0 }, "the tiles are still empty")
+        XCTAssertEqual(page.ink.sharpInk.shown?.looks.count, 1, "so the old picture stays")
+        for (tile, contents) in zip(tiles, drawn) { tile.contents = contents }
+        wait(until: { page.ink.sharpInk.shown == nil }, 0.5)
+        HoldPage.turn(0.2)
+        sampler.stop()
+        XCTAssertNil(page.ink.sharpInk.shown, "and goes once they show its ink")
+        XCTAssertEqual(sampler.missing, [], "\(sampler.frames) frames read")
+    }
+
+    /// The layers of the page's own tiles.
+    private static func tiles(of ink: PageInkView) -> [CALayer] {
+        func walk(_ layer: CALayer) -> [CALayer] {
+            (layer.sublayers ?? []).flatMap { sublayer -> [CALayer] in
+                if let view = sublayer.delegate as? PKCanvasView, view !== ink.canvas { return [] }
+                let isTile = sublayer.contents.map { $0 as AnyObject is IOSurface } ?? false
+                return (isTile ? [sublayer] : []) + walk(sublayer)
+            }
+        }
+        return walk(ink.canvas.layer)
+    }
+
     /// Ink taken off the page is not left in the picture: an undo, a stroke recoloured, moved or cleared.
     func testInkTakenOffThePageLeavesTheSharpInk() throws {
         let kept = Self.line(from: CGPoint(x: 285, y: 370), to: CGPoint(x: 325, y: 372))

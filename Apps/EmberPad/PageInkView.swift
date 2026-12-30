@@ -1187,7 +1187,8 @@ final class PageInkView: UIView {
         // EP216: a tile hidden under an erase's patch shows nothing, so no live stroke leaves for what it holds.
         let page = tilesOutsideErasePatches(all)
         // EP254: nor for a tile under sharp ink drawn before the stroke landed.
-        sharpInk.check { self.tilesShowLandedInk(page) }
+        sharpInk.check(tilesShowInk: { $0.isEmpty || self.showsInk(at: $0, tiles: page, unreadable: Self.cannotBeRead) },
+                       tilesShowLandedInk: { self.tilesShowLandedInk(page) })
         if sharpInk.shown != nil, erasePatchHostsChanged { maskErasePatches() }
         let tiles = tilesOutsideStaleSharpInk(page)
         // EP113: no layer is hidden or masked while the page is still drawing a landing its drawing has changed

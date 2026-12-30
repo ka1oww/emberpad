@@ -14,14 +14,15 @@ import UIKit
 /// It must never show ink the page has lost, nor hide ink the page has gained:
 /// - Once the page's drawing changes the picture is stale. If the page lost or changed a stroke in it, it goes. If the
 ///   page only gained ink, as a landing does, it stays until the next one is drawn, and meanwhile no layer showing
-///   landed ink leaves for a tile it hides (`PageInkView.checkHandovers`). It goes after `patience` all the same.
+///   landed ink leaves for a tile it hides (`PageInkView.checkHandovers`). After `patience` it goes without the next one,
+///   as soon as the tiles under it show its ink: PencilKit can take longer than that to draw them, and the ink would be
+///   off the screen until it had.
 /// - It gives way to whatever hides part of PencilKit's tiles, which it would cover: a scribble's cut, an erase's
 ///   patches, set-aside ink and the partial eraser, which changes the tiles as it goes.
 /// - A new one is shown only once the tiles under it have the landed ink too, so it can always go at once.
 @MainActor
 final class SharpInk {
-    /// How long a stale picture stays while the next one is drawn. Less than `PageInkView.handoverPatience`, after which
-    /// a landed stroke's layer leaves whatever the page shows.
+    /// How long a stale picture waits for the next one before it goes without it, once the tiles under it show its ink.
     static let patience: TimeInterval = 1.5
     /// How soon a picture that could not be drawn yet (the Pencil is down) is tried again.
     static let retryDelay: TimeInterval = 0.1
@@ -35,6 +36,8 @@ final class SharpInk {
     private(set) var shown: (part: SharpInkWindow.Part, looks: Set<Look>)?
     /// When the page's drawing first changed after the picture shown was made.
     private(set) var staleSince: CFTimeInterval?
+    /// Where the picture shown has ink, in page points.
+    private var inkPoints: [CGPoint] = []
     private var ready: Picture?
     private var isDrawing = false
     private var refreshScheduled = false
@@ -94,13 +97,15 @@ final class SharpInk {
         if wanted != nil { refreshSoon(after: Self.retryDelay) }
     }
 
-    /// Before the page's handovers are checked: shows the picture waiting, once `tilesShowLandedInk`.
-    func check(tilesShowLandedInk: () -> Bool) {
-        if let since = staleSince, CACurrentMediaTime() - since > Self.patience { drop() }
+    /// Before the page's handovers are checked: shows the picture waiting, once `tilesShowLandedInk`. `tilesShowInk` is
+    /// whether the tiles show ink at each of some page points.
+    func check(tilesShowInk: ([CGPoint]) -> Bool, tilesShowLandedInk: () -> Bool) {
+        if let since = staleSince, CACurrentMediaTime() - since > Self.patience, tilesShowInk(inkPoints) { drop() }
         guard let picture = ready, picture.changes == page.pageDrawingChanges, page.mayShowSharpInk, tilesShowLandedInk() else { return }
         ready = nil
         staleSince = nil
         shown = (picture.part, picture.looks)
+        inkPoints = picture.inkPoints
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let scale = page.inkScale
@@ -141,7 +146,8 @@ final class SharpInk {
             }
             let near = strokes.filter { Self.reach(of: $0).intersects(part.rect) }
             let image = near.isEmpty ? nil : Self.draw(near, part: part)
-            let picture = Picture(part: part, looks: Self.looks(of: near, in: part.rect), image: image, changes: changes)
+            let picture = Picture(part: part, looks: Self.looks(of: near, in: part.rect), inkPoints: Self.inkPoints(of: near, in: part.rect),
+                                  image: image, changes: changes)
             let time = CACurrentMediaTime() - started
             DispatchQueue.main.async { [weak self] in self?.didDraw(picture, in: time) }
         }
@@ -163,6 +169,7 @@ final class SharpInk {
     private struct Picture: @unchecked Sendable {
         let part: SharpInkWindow.Part
         let looks: Set<Look>
+        let inkPoints: [CGPoint]
         let image: CGImage?
         /// `PageInkView.pageDrawingChanges` when the drawing it shows was read.
         let changes: Int
@@ -197,6 +204,21 @@ final class SharpInk {
     private nonisolated static func looks(of strokes: [PKStroke], in rect: CGRect) -> Set<Look> {
         Set(strokes.filter { reach(of: $0).intersects(rect) }.map(Look.init))
     }
+
+    /// Points along `strokes` in `rect`, in page points: along what an eraser left of each, leaving out its ends, where the
+    /// pen's tips thin out to nothing.
+    private nonisolated static func inkPoints(of strokes: [PKStroke], in rect: CGRect) -> [CGPoint] {
+        strokes.flatMap { stroke in
+            let path = stroke.path
+            let ranges = stroke.mask == nil ? [0...CGFloat(max(path.count - 1, 0))] : stroke.maskedPathRanges
+            return ranges.flatMap { range -> [CGPoint] in
+                guard !path.isEmpty else { return [] }
+                let points = path.interpolatedPoints(in: range, by: .distance(inkPointSpacing)).map { $0.location.applying(stroke.transform) }
+                return points.count > 4 ? Array(points.dropFirst(2).dropLast(2)) : points.isEmpty ? [] : [points[points.count / 2]]
+            }
+        }.filter(rect.contains)
+    }
+    private nonisolated static let inkPointSpacing: CGFloat = 4
 
     nonisolated static func draw(_ strokes: [PKStroke], part: SharpInkWindow.Part) -> CGImage? {
         autoreleasepool {
