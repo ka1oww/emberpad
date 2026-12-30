@@ -29,9 +29,10 @@ final class PageInkView: UIView {
     private(set) lazy var sharpInk = SharpInk(page: self)
     /// The zoom the ink is drawn for: the PDF scale, between 1 and `maximumInkScale`.
     private(set) var inkScale: CGFloat = 1
-    /// The zoom each live pen layer is drawn for (EP254): the PDF scale too, but as far as a canvas zooms, so that ink is
-    /// as sharp while it is written as once it has landed. A layer holds one stroke, so it draws few tiles.
-    private(set) var liveInkScale: CGFloat = 1
+    /// EP254: what the live pen's next strokes are drawn in past `maximumInkScale`, nil below it: the part of the page the
+    /// sharp ink is drawn for, at the PDF scale as far as a canvas zooms, so that ink is as sharp while it is written as
+    /// once it has landed. Not the whole page at that zoom: a new stroke then took over 0.15 s to come to the screen.
+    private(set) var livePenPart: SharpInkWindow.Part?
     static let maximumLiveInkScale: CGFloat = 10
 
     init(pageSize: CGSize) {
@@ -55,15 +56,7 @@ final class PageInkView: UIView {
     /// frame, so the ink is briefly soft during a pinch and then sharp, as in most note apps.
     func setPDFScale(_ pdfScale: CGFloat) {
         let scale = Self.inkScale(forPDFScale: pdfScale)
-        let live = max(scale, min(pdfScale.isFinite ? pdfScale : 1, Self.maximumLiveInkScale))
-        guard scale != inkScale else {
-            if live != liveInkScale {
-                liveInkScale = live
-                fitSetAsideInk()
-            }
-            return
-        }
-        liveInkScale = live
+        guard scale != inkScale else { return }
         sharpInk.drop()
         inkScale = scale
         setNeedsLayout()
@@ -344,7 +337,8 @@ final class PageInkView: UIView {
     /// never by a shared layer being redrawn without it (until that redraw finished, the page and the layer both drew
     /// it, twice as bold).
     private final class LivePenLayer {
-        let view: PKCanvasView
+        let canvas: LivePenCanvasView
+        var view: PKCanvasView { canvas }
         /// The live stroke shown, by `LivePenStrokes` id; nil for a spare layer.
         var id: UInt64?
         /// The revision of the stroke last given to the layer, and its shape.
@@ -369,7 +363,7 @@ final class PageInkView: UIView {
         /// Where the page is checked for `latest`'s ink (EP113), worked out once per drawing.
         var checkPoints: [CGPoint]?
 
-        init(view: PKCanvasView) { self.view = view }
+        init(canvas: LivePenCanvasView) { self.canvas = canvas }
     }
 
     /// How long a live layer waits for PencilKit to report a render before it is given its next drawing anyway.
@@ -485,9 +479,10 @@ final class PageInkView: UIView {
             layer = spare
             canvas.bringSubviewToFront(layer.view)
         } else {
-            layer = LivePenLayer(view: makeLivePenView(LivePenCanvasView.self))
+            layer = LivePenLayer(canvas: makeLivePenView(LivePenCanvasView.self))
             livePenLayers.append(layer)
         }
+        place(layer, in: livePenPart)
         layer.id = id
         layer.revision = -1
         layer.drawnRevision = nil
@@ -504,7 +499,7 @@ final class PageInkView: UIView {
     /// 3 to 8 ms of the pen-down itself. Made, hidden, while the Pencil is up.
     func prepareSpareLivePenLayer() {
         guard window != nil, !livePenLayers.contains(where: { $0.id == nil && $0.rendering == nil }) else { return }
-        let layer = LivePenLayer(view: makeLivePenView(LivePenCanvasView.self))
+        let layer = LivePenLayer(canvas: makeLivePenView(LivePenCanvasView.self))
         livePenLayers.append(layer)
         layer.view.isHidden = true
     }
@@ -610,6 +605,8 @@ final class PageInkView: UIView {
                 DispatchQueue.main.async {
                     if let self, let layer, layer.making == generation, let drawing = made.drawing {
                         layer.making = nil
+                        // EP254: ink outside the part its layer draws would not show.
+                        if let part = layer.canvas.part, !part.rect.contains(layer.latestBounds) { self.place(layer, in: nil) }
                         self.give(drawing, to: layer, generation: generation)
                     }
                     // PencilKit keeps its own copy. Let go of this one where it was made: the last release gives its
@@ -658,8 +655,9 @@ final class PageInkView: UIView {
         }
     }
 
-    private func makeLivePenView(_ kind: PKCanvasView.Type = PKCanvasView.self) -> PKCanvasView {
+    private func makeLivePenView<Canvas: PKCanvasView>(_ kind: Canvas.Type = PKCanvasView.self) -> Canvas {
         let view = kind.init(frame: canvas.bounds)
+        (view as? LivePenCanvasView)?.part = livePenPart
         view.overrideUserInterfaceStyle = .light
         view.backgroundColor = .clear
         view.isOpaque = false
@@ -1001,6 +999,23 @@ final class PageInkView: UIView {
         let part = window == nil ? nil : SharpInkWindow.part(visible: visible, pageSize: bounds.size, pdfScale: pdfScale,
                                                              inkScale: inkScale, screenScale: screen)
         sharpInk.show(part, visible: visible)
+        livePenPart = sharpInk.wanted.map { SharpInkWindow.Part(rect: $0.rect, scale: min(pdfScale, Self.maximumLiveInkScale)) }
+        // The spare layers now, while the Pencil is up. One with a stroke keeps its place in the page until the stroke
+        // leaves it, or until the zoom changes: then it draws as the page does.
+        for layer in livePenLayers where layer.canvas.part != livePenPart {
+            if layer.id == nil {
+                place(layer, in: livePenPart)
+            } else if layer.canvas.part?.scale != livePenPart?.scale {
+                place(layer, in: nil)
+            }
+        }
+    }
+
+    /// Makes `layer` draw `part` of the page, or all of it as the page's own ink is drawn.
+    private func place(_ layer: LivePenLayer, in part: SharpInkWindow.Part?) {
+        guard layer.canvas.part != part else { return }
+        layer.canvas.part = part
+        fitSetAsideInk()
     }
 
     /// The Pencil's eraser is about to change the page's ink as PencilKit draws it.
@@ -2317,7 +2332,11 @@ final class PageInkView: UIView {
         guard page.width > 0, page.height > 0 else { return }
         let center = CGPoint(x: page.width * inkScale / 2, y: page.height * inkScale / 2)
         for layer in canvas.subviews.compactMap({ $0 as? PKCanvasView }) where !lifts.contains(where: { $0.view === layer }) {
-            Self.fit(layer, pageSize: page, inkScale: layer is LivePenCanvasView ? liveInkScale : inkScale, parentScale: inkScale, center: center)
+            if let live = layer as? LivePenCanvasView, let part = live.part {
+                Self.fit(live, part: part.rect, inkScale: part.scale, parentScale: inkScale)
+            } else {
+                Self.fit(layer, pageSize: page, inkScale: inkScale, parentScale: inkScale, center: center)
+            }
         }
     }
 
@@ -2325,9 +2344,19 @@ final class PageInkView: UIView {
     /// `parentScale` times page points, while PencilKit draws at `inkScale`. Leaves a canvas already in place alone,
     /// so layout passes that change nothing never make PencilKit redraw.
     private static func fit(_ canvas: PKCanvasView, pageSize: CGSize, inkScale s: CGFloat, parentScale: CGFloat, center: CGPoint) {
-        let size = CGSize(width: pageSize.width * s, height: pageSize.height * s)
+        fit(canvas, size: CGSize(width: pageSize.width * s, height: pageSize.height * s), offset: .zero, inkScale: s,
+            parentScale: parentScale, center: center)
+    }
+
+    /// EP254: as above, over just `part` of the page (page points).
+    private static func fit(_ canvas: PKCanvasView, part: CGRect, inkScale s: CGFloat, parentScale: CGFloat) {
+        fit(canvas, size: CGSize(width: part.width * s, height: part.height * s), offset: CGPoint(x: part.minX * s, y: part.minY * s),
+            inkScale: s, parentScale: parentScale, center: CGPoint(x: part.midX * parentScale, y: part.midY * parentScale))
+    }
+
+    private static func fit(_ canvas: PKCanvasView, size: CGSize, offset: CGPoint, inkScale s: CGFloat, parentScale: CGFloat, center: CGPoint) {
         let transform = CGAffineTransform(scaleX: parentScale / s, y: parentScale / s)
-        let placed = canvas.zoomScale == s && canvas.bounds.size == size && canvas.contentOffset == .zero
+        let placed = canvas.zoomScale == s && canvas.bounds.size == size && canvas.contentOffset == offset
             && canvas.transform == transform && canvas.center == center
         guard !placed else { return }
         canvas.transform = .identity
@@ -2335,13 +2364,13 @@ final class PageInkView: UIView {
         // two fingers still zoom the PDF.
         canvas.minimumZoomScale = min(s, canvas.zoomScale)
         canvas.maximumZoomScale = max(s, canvas.zoomScale)
-        canvas.bounds = CGRect(origin: .zero, size: size)
+        canvas.bounds = CGRect(origin: offset, size: size)
         canvas.center = center
         canvas.transform = transform
         canvas.zoomScale = s
         canvas.minimumZoomScale = s
         canvas.maximumZoomScale = s
-        canvas.contentOffset = .zero
+        canvas.contentOffset = offset
     }
 }
 
@@ -2408,9 +2437,12 @@ extension PageInkView: PKCanvasViewDelegate {
     }
 }
 
-/// A live pen layer's canvas, which draws one stroke: it draws it for the zoom on screen past the page's own cap (EP254,
-/// `PageInkView.liveInkScale`).
-final class LivePenCanvasView: PKCanvasView {}
+/// A live pen layer's canvas, which draws one stroke: past the page's own cap, for the zoom on screen (EP254).
+final class LivePenCanvasView: PKCanvasView {
+    /// The part of the page it covers, and the zoom it draws at (points of the canvas a page point). Nil: all of the page,
+    /// as the page's own ink is drawn. `PageInkView.livePenPart`.
+    var part: SharpInkWindow.Part?
+}
 
 /// A page's capture canvas (EP217, `PageInkView.capture`). PencilKit registers each stroke it commits as an undo step
 /// with the undo manager it finds up the responder chain, which for a page canvas is the page's history. A capture
