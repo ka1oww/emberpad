@@ -1556,14 +1556,14 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
             // Pencil has been up for a while with nothing in flight, long enough for any redraw to be over, and the
             // page has redrawn the stroke's tiles since its drawing last changed. EP113: PencilKit put off redrawing
             // the page for nine seconds after a highlighter stroke it never committed, and a pen line that had landed
-            // just before it vanished for four, from this fallback until that redraw.
+            // just before it vanished for four, from this fallback until that redraw. EP254: and has stopped redrawing.
             let quiet = !self.pencilIsDown && self.inkFlights.isEmpty
                 && self.inkTiming.lastLift.map { CACurrentMediaTime() - $0 >= LivePenStrokes.timeout } ?? true
             self.livePen.expire(now: now, keepingLifted: !self.inkFlights.isEmpty) { stroke in
                 let pageView = self.canvases[stroke.page]?.superview as? PageInkView
                 if pageView?.hasDrawn(liveStroke: stroke.id) ?? true { return true }
                 return quiet && stroke.committedAt.map { now - $0 >= LivePenStrokes.undrawnTimeout } ?? true
-                    && pageView?.hasRedrawnSinceChange(liveStroke: stroke.id) ?? true
+                    && pageView?.hasSettledWithout(liveStroke: stroke.id) ?? true
             }
             pages.forEach { self.showLivePen(page: $0) }
             self.scheduleLivePenExpiry()

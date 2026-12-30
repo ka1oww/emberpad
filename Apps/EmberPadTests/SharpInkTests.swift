@@ -189,6 +189,28 @@ final class SharpInkTests: XCTestCase {
         XCTAssertEqual(page.ink.sharpInk.shown?.looks.count, 3, "and it comes back once it can be drawn")
     }
 
+    /// While a picture from before a stroke landed hides the tiles, the stroke's own layer is all that shows it: the page
+    /// having redrawn those tiles is no reason for the layer to leave.
+    func testALandedStrokesLayerStaysWhileTheOldPictureHidesTheTiles() throws {
+        let page = try page([Self.line(from: CGPoint(x: 285, y: 370), to: CGPoint(x: 325, y: 372))], zoomedOn: CGPoint(x: 306, y: 400))
+        SharpInk.drawings.suspend()
+        defer { SharpInk.drawings.resume() }
+        var pencil = page.pencil()
+        pencil.down(at: CGPoint(x: 290, y: 385))
+        pencil.wobble(to: CGPoint(x: 318, y: 386), steps: 14)
+        pencil.lift()
+        page.held.settle()
+        let id = try XCTUnwrap(page.controller.livePen.strokes.last { $0.committedAt != nil }?.id)
+        XCTAssertNotNil(page.ink.sharpInk.staleRect, "the old picture is still up")
+        var looks = 0
+        while page.ink.sharpInk.staleRect != nil, page.ink.livePenLayer(id: id) != nil, looks < 500 {
+            looks += 1
+            XCTAssertFalse(page.ink.hasSettledWithout(liveStroke: id))
+            HoldPage.turn(0.02)
+        }
+        XCTAssertGreaterThan(looks, 10)
+    }
+
     /// PencilKit can take longer to draw its tiles than the old picture waits for the next one. The picture then stays until
     /// the tiles under it show its ink, or that ink is off the screen.
     func testTheOldPictureStaysUntilTheTilesUnderItShowItsInk() throws {

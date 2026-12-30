@@ -1135,6 +1135,21 @@ final class PageInkView: UIView {
         }
     }
 
+    /// Whether the page has redrawn every tile under live stroke `id` since its drawing last changed, and is done: no tile
+    /// has been redrawn for `settledPatience`. EP254: at the furthest zoom a slow machine redrew the tiles first without a
+    /// stroke that had landed, and its layer left before they were redrawn with it. Nor while sharp ink from before the
+    /// stroke landed hides those tiles: whatever they show, it is not on screen.
+    func hasSettledWithout(liveStroke id: UInt64) -> Bool {
+        let stamps = tileLayers().map(\.seed), now = CACurrentMediaTime()
+        if stamps != settled.stamps { settled = (stamps, now) }
+        guard now - settled.since >= Self.settledPatience, hasRedrawnSinceChange(liveStroke: id) else { return false }
+        guard let hidden = sharpInk.staleRect, let layer = livePenLayers.first(where: { $0.id == id }) else { return true }
+        return !checkPoints(of: layer).contains { hidden.contains($0) }
+    }
+    /// The tiles' stamps when `hasSettledWithout` last found them changed, and when that was.
+    private var settled: (stamps: [UInt64], since: CFTimeInterval) = ([], 0)
+    static let settledPatience: TimeInterval = 1
+
     /// Whether the page is still drawing ink that has just landed on it (EP113): PencilKit has not reported the page
     /// drawn since the landing, or its tiles have not all been redrawn since its drawing last changed. PencilKit draws
     /// every drawing a landing passes through, and not always in turn, so a change made now could be drawn before one
