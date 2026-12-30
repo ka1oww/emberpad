@@ -29,6 +29,10 @@ final class PageInkView: UIView {
     private(set) lazy var sharpInk = SharpInk(page: self)
     /// The zoom the ink is drawn for: the PDF scale, between 1 and `maximumInkScale`.
     private(set) var inkScale: CGFloat = 1
+    /// The zoom each live pen layer is drawn for (EP254): the PDF scale too, but as far as a canvas zooms, so that ink is
+    /// as sharp while it is written as once it has landed. A layer holds one stroke, so it draws few tiles.
+    private(set) var liveInkScale: CGFloat = 1
+    static let maximumLiveInkScale: CGFloat = 10
 
     init(pageSize: CGSize) {
         canvas = PKCanvasView(frame: CGRect(origin: .zero, size: pageSize))
@@ -51,7 +55,15 @@ final class PageInkView: UIView {
     /// frame, so the ink is briefly soft during a pinch and then sharp, as in most note apps.
     func setPDFScale(_ pdfScale: CGFloat) {
         let scale = Self.inkScale(forPDFScale: pdfScale)
-        guard scale != inkScale else { return }
+        let live = max(scale, min(pdfScale.isFinite ? pdfScale : 1, Self.maximumLiveInkScale))
+        guard scale != inkScale else {
+            if live != liveInkScale {
+                liveInkScale = live
+                fitSetAsideInk()
+            }
+            return
+        }
+        liveInkScale = live
         sharpInk.drop()
         inkScale = scale
         setNeedsLayout()
@@ -473,7 +485,7 @@ final class PageInkView: UIView {
             layer = spare
             canvas.bringSubviewToFront(layer.view)
         } else {
-            layer = LivePenLayer(view: makeLivePenView())
+            layer = LivePenLayer(view: makeLivePenView(LivePenCanvasView.self))
             livePenLayers.append(layer)
         }
         layer.id = id
@@ -492,7 +504,7 @@ final class PageInkView: UIView {
     /// 3 to 8 ms of the pen-down itself. Made, hidden, while the Pencil is up.
     func prepareSpareLivePenLayer() {
         guard window != nil, !livePenLayers.contains(where: { $0.id == nil && $0.rendering == nil }) else { return }
-        let layer = LivePenLayer(view: makeLivePenView())
+        let layer = LivePenLayer(view: makeLivePenView(LivePenCanvasView.self))
         livePenLayers.append(layer)
         layer.view.isHidden = true
     }
@@ -646,8 +658,8 @@ final class PageInkView: UIView {
         }
     }
 
-    private func makeLivePenView() -> PKCanvasView {
-        let view = PKCanvasView(frame: canvas.bounds)
+    private func makeLivePenView(_ kind: PKCanvasView.Type = PKCanvasView.self) -> PKCanvasView {
+        let view = kind.init(frame: canvas.bounds)
         view.overrideUserInterfaceStyle = .light
         view.backgroundColor = .clear
         view.isOpaque = false
@@ -2305,7 +2317,7 @@ final class PageInkView: UIView {
         guard page.width > 0, page.height > 0 else { return }
         let center = CGPoint(x: page.width * inkScale / 2, y: page.height * inkScale / 2)
         for layer in canvas.subviews.compactMap({ $0 as? PKCanvasView }) where !lifts.contains(where: { $0.view === layer }) {
-            Self.fit(layer, pageSize: page, inkScale: inkScale, parentScale: inkScale, center: center)
+            Self.fit(layer, pageSize: page, inkScale: layer is LivePenCanvasView ? liveInkScale : inkScale, parentScale: inkScale, center: center)
         }
     }
 
@@ -2395,6 +2407,10 @@ extension PageInkView: PKCanvasViewDelegate {
         livePenLayerDidRender(layer)
     }
 }
+
+/// A live pen layer's canvas, which draws one stroke: it draws it for the zoom on screen past the page's own cap (EP254,
+/// `PageInkView.liveInkScale`).
+final class LivePenCanvasView: PKCanvasView {}
 
 /// A page's capture canvas (EP217, `PageInkView.capture`). PencilKit registers each stroke it commits as an undo step
 /// with the undo manager it finds up the responder chain, which for a page canvas is the page's history. A capture
