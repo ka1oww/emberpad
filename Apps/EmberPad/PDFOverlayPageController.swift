@@ -580,7 +580,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
         scrollView.contentOffset.x = spare / 2 - inset.left
     }
 
-    private static func firstScrollView(in view: UIView) -> UIScrollView? {
+    static func firstScrollView(in view: UIView) -> UIScrollView? {
         for subview in view.subviews {
             if let scrollView = subview as? UIScrollView { return scrollView }
             if let nested = firstScrollView(in: subview) { return nested }
@@ -1286,14 +1286,18 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     /// Scrolls the match to about 40% down the view, below the Search popover hanging from the header, rather than to
     /// the very top where the popover would cover it.
     func reveal(_ match: PDFSelection) {
-        guard let page = match.pages.first, page.rotation == 0, pdfView.scaleFactor > 0 else {
+        guard let page = match.pages.first else {
             pdfView.go(to: match)
+            return
+        }
+        guard page.rotation == 0, pdfView.scaleFactor > 0 else {
+            pdfView.jump(to: match.bounds(for: page), on: page) { pdfView.go(to: match) }
             return
         }
         var target = match.bounds(for: page)
         // Page space runs upwards, so a taller rect reaches above the match and the scroll stops that far above it.
         target.size.height += pdfView.bounds.height * Self.revealDrop / pdfView.scaleFactor
-        pdfView.go(to: target, on: page)
+        pdfView.jump(to: target, on: page) { pdfView.go(to: target, on: page) }
     }
 
     /// How far down the view a revealed search match lands, as a fraction of its height.
@@ -1331,7 +1335,7 @@ final class PDFOverlayPageController: UIViewController, WorksheetPageRenderer, @
     /// Shows page `index` from its top, or from `leadIn` points of the view above it (EP153).
     func goToPage(_ index: Int, leadIn: CGFloat) {
         guard let page = session.pdf.page(at: index) else { return }
-        pdfView.go(to: page)
+        pdfView.jump(to: page.bounds(for: pdfView.displayBox), on: page) { pdfView.go(to: page) }
         // EP154: fitted, a page jumped to shows centred, as it opened, however far an A3 page was scrolled sideways.
         if isAtNotesFit { centreHorizontally() }
         guard leadIn > 0, let scrollView = Self.firstScrollView(in: pdfView) else { return }
