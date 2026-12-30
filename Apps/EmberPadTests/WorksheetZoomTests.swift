@@ -171,16 +171,16 @@ final class WorksheetZoomTests: XCTestCase {
         PencilStroke.turn(0.3)
         for index in [0, 2] {
             let line = try writeLine(page: index, in: worksheet)
-            let page = try XCTUnwrap(worksheet.session.pdf.page(at: index))
             XCTAssertEqual(view.scaleFactor, view.maxScaleFactor, accuracy: 0.001, "still at the limit")
             XCTAssertEqual(line.canvas.zoomScale, PageInkView.maximumInkScale, accuracy: 0.001,
                            "page \(index): the ink is drawn at its cap")
-            // Where the line shows, worked out from the page as PDFKit lays it out, never from the ink's own view.
-            let paper = view.convert(shown(index, in: worksheet.controller), to: worksheet.window)
-            let ink = line.stroke.renderBounds
-            let scale = paper.width / page.displayedSize.width
-            XCTAssertEqual(paper.minY + ink.midY * scale, line.start.y, accuracy: 3, "page \(index): level with the Pencil")
-            XCTAssertEqual(paper.minX + ink.midX * scale, (line.start.x + line.end.x) / 2, accuracy: 8,
+            // Read off the screen: PencilKit's `renderBounds` is rounded out to whole page points, so at this zoom
+            // its middle is up to 5 points of screen off the line it holds.
+            let ink = try XCTUnwrap(Self.darkBox(in: worksheet.window, around: CGRect(x: line.start.x - 20, y: line.start.y - 40,
+                                                                                      width: line.end.x - line.start.x + 40, height: 80)),
+                                    "page \(index): the line shows")
+            XCTAssertEqual(ink.midY, line.start.y, accuracy: 3, "page \(index): level with the Pencil")
+            XCTAssertEqual(ink.midX, (line.start.x + line.end.x) / 2, accuracy: 8,
                            "page \(index): along the Pencil's path")
         }
     }
@@ -366,6 +366,28 @@ final class WorksheetZoomTests: XCTestCase {
         settle(controller)
         let drawn = try XCTUnwrap(canvas.drawing.strokes.last, "the line was drawn on page \(index)")
         return (canvas, drawn, start, end)
+    }
+
+    /// The box round the near-black pixels `window` shows within `area`, in its points: ink, not the paper's grey rules.
+    private static func darkBox(in window: UIWindow, around area: CGRect) -> CGRect? {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 2
+        let picture = UIGraphicsImageRenderer(bounds: window.bounds, format: format).image { _ in
+            window.drawHierarchy(in: window.bounds, afterScreenUpdates: false)
+        }
+        let width = Int(area.width * 2), height = Int(area.height * 2)
+        var pixels = [UInt8](repeating: 255, count: width * height)
+        pixels.withUnsafeMutableBytes { bytes in
+            guard let image = picture.cgImage?.cropping(to: CGRect(x: Int(area.minX * 2), y: Int(area.minY * 2), width: width, height: height)),
+                  let context = CGContext(data: bytes.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                                          space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return }
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        let dark = pixels.indices.filter { pixels[$0] < 100 }
+        let xs = dark.map { $0 % width }, ys = dark.map { $0 / width }
+        guard let left = xs.min(), let right = xs.max(), let top = ys.min(), let bottom = ys.max() else { return nil }
+        return CGRect(x: area.minX + CGFloat(left) / 2, y: area.minY + CGFloat(top) / 2,
+                      width: CGFloat(right - left + 1) / 2, height: CGFloat(bottom - top + 1) / 2)
     }
 
     /// Handwriting-like lines from edge to edge of a page of `size` points, 24 points apart.
