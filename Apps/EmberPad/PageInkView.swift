@@ -346,7 +346,7 @@ final class PageInkView: UIView {
         var shape: LivePenShape?
         var latest: PKStroke? { shape?.stroke }
         /// The drawing PencilKit is drawing now, by revision, until it reports it has drawn it.
-        var rendering: (revision: Int, since: CFTimeInterval, generation: Int)?
+        var rendering: (revision: Int, since: CFTimeInterval, generation: Int, patience: TimeInterval)?
         /// The generation of the drawing being made off the main thread for this layer (EP124), until it is given.
         var making: Int?
         /// The newest shape, waiting for that render to finish (EP103): PencilKit is given at most one drawing at a
@@ -368,6 +368,9 @@ final class PageInkView: UIView {
 
     /// How long a live layer waits for PencilKit to report a render before it is given its next drawing anyway.
     static let livePenRenderPatience: TimeInterval = 0.3
+    /// The same for a stroke's first drawing, a dot that takes PencilKit no time, once there is more of the stroke to
+    /// draw. Now and then PencilKit never reports it, and the stroke then showed only the dot for 0.3 s (EP254).
+    static let livePenFirstRenderPatience: TimeInterval = 0.1
     /// The least time between two drawings given to one live layer (EP114): the live stroke is reshaped up to 60 times
     /// a second, not on every Pencil move (120 a second). Each drawing stays in PencilKit's replica record until the
     /// app is next launched, and the main thread waits while PencilKit saves that record, so one drawing per move
@@ -582,7 +585,7 @@ final class PageInkView: UIView {
         layer.shape = shape
         layer.checkPoints = nil
         let time = CACurrentMediaTime()
-        if !now, let rendering = layer.rendering, time - rendering.since < Self.livePenRenderPatience {
+        if !now, let rendering = layer.rendering, time - rendering.since < rendering.patience {
             layer.waiting = (shape, revision)
             return
         }
@@ -592,10 +595,11 @@ final class PageInkView: UIView {
             return
         }
         layer.waiting = nil
+        let isFirst = layer.id != nil && layer.lastGiven == -.infinity
         layer.lastGiven = time
         livePenGeneration += 1
         let generation = livePenGeneration
-        layer.rendering = (revision, time, generation)
+        layer.rendering = (revision, time, generation, isFirst ? Self.livePenFirstRenderPatience : Self.livePenRenderPatience)
         if let shape {
             // EP124: made off the main thread, given on it, unless a newer drawing or a clear has replaced it meanwhile.
             // EP140: shaped there too.
@@ -626,6 +630,11 @@ final class PageInkView: UIView {
         // Should PencilKit never report this render, the next drawing goes ahead after a while all the same.
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.livePenRenderPatience) { [weak self, weak layer] in
             guard let self, let layer, layer.rendering?.generation == generation else { return }
+            self.livePenLayerDidRender(layer)
+        }
+        guard let patience = layer.rendering?.patience, patience < Self.livePenRenderPatience else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + patience) { [weak self, weak layer] in
+            guard let self, let layer, layer.rendering?.generation == generation, layer.waiting != nil else { return }
             self.livePenLayerDidRender(layer)
         }
     }

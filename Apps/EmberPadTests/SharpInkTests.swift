@@ -93,6 +93,31 @@ final class SharpInkTests: XCTestCase {
         XCTAssertTrue(page.ink.livePenStrokes.isEmpty, "and each is ready for another stroke")
     }
 
+    /// Now and then PencilKit never reports that it has drawn a stroke's first drawing, a dot where the Pencil came down.
+    /// The rest of the stroke does not wait for that report as long as for a later one.
+    func testAStrokeShowsSoonThoughPencilKitNeverReportsItsFirstDrawing() throws {
+        let page = try page([Self.line(from: CGPoint(x: 285, y: 370), to: CGPoint(x: 325, y: 372))], zoomedOn: CGPoint(x: 306, y: 400))
+        for n in 0..<3 {
+            let y = 385 + CGFloat(n) * 8
+            wait(until: { page.ink.livePenViews.contains(where: \.isHidden) }, 2)
+            HoldPage.turn(0.1)
+            let views = page.ink.livePenViews
+            views.forEach { $0.delegate = nil }
+            var pencil = page.pencil()
+            let down = CACurrentMediaTime()
+            pencil.down(at: CGPoint(x: 290, y: y))
+            HoldPage.turn(0.05)
+            views.forEach { $0.delegate = page.ink }
+            pencil.glide(to: CGPoint(x: 318, y: y + 1), steps: 6)
+            pencil.lift()
+            let points = Self.points(on: try XCTUnwrap(page.held.liveStrokes.last))
+            wait(until: { points.allSatisfy { Self.shownAlpha(page.ink, at: $0) > 0.1 } }, 2)
+            let shown = CACurrentMediaTime() - down
+            print("EP254 first report lost: stroke \(n) shown \(Int(shown * 1000)) ms after the Pencil came down")
+            XCTAssertLessThan(shown, 0.25, "stroke \(n)")
+        }
+    }
+
     /// Should the sharp ink never be drawn, the ink that has landed shows all the same: the old picture gives way.
     func testInkShowsThoughTheSharpInkIsNeverDrawn() throws {
         let there = Self.line(from: CGPoint(x: 285, y: 370), to: CGPoint(x: 325, y: 372))
