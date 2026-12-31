@@ -1193,11 +1193,9 @@ final class PresentCanvasView: NSView {
             layers.ink.frame = frame
             let bucket = PresentGeometry.rasterBucket(pageSize: pageSize, displayedPoints: frame.width, screenScale: screenScale)
             let scale = PresentGeometry.rasterScale(pageSize: pageSize, bucket: bucket)
-            if let ref, let asset = scene.asset(for: ref.asset) {
-                layers.paper.contents = paperImages.image(for: asset, pageSize: pageSize, scale: scale)
-            } else {
-                layers.paper.contents = nil
-            }
+            let asset = ref.flatMap { scene.asset(for: $0.asset) }
+            layers.paper.contents = asset.flatMap { paperImages.image(for: $0, pageSize: pageSize, scale: scale) }
+            layers.sharpPaper.update(asset, pageSize: pageSize, frame: frame, viewport: local, paperScale: scale, screenScale: screenScale)
             layers.update(ink: scene.ink[item.pageIndex], pageSize: pageSize, scale: scale, bucket: bucket, frame: frame)
         }
         dropPages(keeping: Set(placed.keys))
@@ -1314,6 +1312,8 @@ private final class PresentRefreshTarget: NSObject {
 final class PresentPageLayers {
     let paper = CALayer()
     let ink = CALayer()
+    /// EP254: the paper on screen, sharp, over `paper` and below the ink.
+    let sharpPaper = PresentSharpPaper()
     private var generation: UInt64?
     private var scale: CGFloat = 0
     private var bucket: CGFloat = 0
@@ -1350,6 +1350,7 @@ final class PresentPageLayers {
             layer.magnificationFilter = .linear
             layer.minificationFilter = .trilinear
         }
+        paper.addSublayer(sharpPaper.layer)
     }
 
     deinit {
@@ -1568,6 +1569,101 @@ final class PresentInkBudget {
     }
 }
 
+/// EP254: the part of a page's paper on screen, drawn again at the screen's own pixels once the page is at rest, where the
+/// bitmap of the whole page (`PresentGeometry.maxRasterSide`) is coarser than the screen: at the iPad's furthest zoom
+/// that one is enlarged up to five times. The same print over the same print, below all ink, so what is not drawn yet
+/// is only soft. Its size does not grow with the zoom.
+final class PresentSharpPaper {
+    /// How long the page must have been still.
+    static let restDelay: TimeInterval = 0.15
+    private static let drawings = DispatchQueue(label: "EmberPad.Companion.sharpPaper", qos: .userInitiated)
+
+    /// What is drawn: a part of the page in page points, at `scale` pixels a point.
+    struct Part: Equatable {
+        var asset: String
+        var rect: CGRect
+        var scale: CGFloat
+    }
+
+    let layer = CALayer()
+    private(set) var shown: Part?
+    /// What was on screen at the last layout, where the picture shown does not do for it.
+    private var wanted: Part?
+    /// Bumped each time `wanted` changes, so a picture of what was on screen before is dropped.
+    private var generation = 0
+    /// Viewport points a page point, as last laid out.
+    private var zoom: CGFloat = 1
+
+    init() {
+        layer.contentsGravity = .resize
+        layer.magnificationFilter = .linear
+        layer.minificationFilter = .linear
+        layer.isHidden = true
+    }
+
+    /// Lays the picture out on a page at `frame` in a viewport of `viewport` (both in its points), and asks for the next
+    /// one if some of the page on screen is not in it at the screen's pixels. A page sent as a picture cannot be sharper.
+    func update(_ asset: PresentAsset?, pageSize: CGSize, frame: CGRect, viewport: CGRect, paperScale: CGFloat, screenScale: CGFloat) {
+        guard let asset, asset.kind == .pdf, pageSize.width > 0, pageSize.height > 0, frame.width > 0,
+              frame.width / pageSize.width * screenScale > paperScale * 1.001 else { return clear() }
+        if let shown, shown.asset != asset.hash { clear() }
+        zoom = frame.width / pageSize.width
+        layOut()
+        let page = CGRect(origin: .zero, size: pageSize)
+        let seen = PresentGeometry.map(viewport.intersection(frame), from: frame, to: page).intersection(page)
+        guard !viewport.intersection(frame).isEmpty, !seen.isEmpty else { return want(nil, of: asset, pageSize: pageSize) }
+        let scale = zoom * screenScale
+        // Half a pixel, for rounding.
+        if let shown, abs(shown.scale - scale) <= scale * 0.001, shown.rect.insetBy(dx: -0.5 / scale, dy: -0.5 / scale).contains(seen) {
+            return want(nil, of: asset, pageSize: pageSize)
+        }
+        want(Part(asset: asset.hash, rect: seen, scale: scale), of: asset, pageSize: pageSize)
+    }
+
+    private func layOut() {
+        guard let rect = shown?.rect else { return }
+        layer.frame = CGRect(x: rect.minX * zoom, y: rect.minY * zoom, width: rect.width * zoom, height: rect.height * zoom)
+    }
+
+    private func clear() {
+        want(nil)
+        guard shown != nil else { return }
+        shown = nil
+        layer.contents = nil
+        layer.isHidden = true
+    }
+
+    private func want(_ part: Part?, of asset: PresentAsset? = nil, pageSize: CGSize = .zero) {
+        guard part != wanted else { return }
+        wanted = part
+        generation += 1
+        guard let part, let asset else { return }
+        let generation = generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.restDelay) { [weak self] in
+            // Moved since: the picture of where it is now is on its way.
+            guard let self, self.generation == generation else { return }
+            let sharp = PresentGeometry.sharpPart(seen: part.rect, pageSize: pageSize, scale: part.scale)
+            Self.drawings.async { [weak self] in
+                let image = PresentPaperImages.rasterise(asset, pageSize: pageSize, scale: sharp.scale, part: sharp.rect)
+                DispatchQueue.main.async { self?.show(image, Part(asset: part.asset, rect: sharp.rect, scale: part.scale), generation: generation) }
+            }
+        }
+    }
+
+    private func show(_ image: CGImage?, _ part: Part, generation: Int) {
+        // Not drawn: the paper of the whole page stays, and is asked for again once the page moves.
+        guard self.generation == generation, let image else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.contents = image
+        shown = part
+        wanted = nil
+        layOut()
+        layer.isHidden = false
+        CATransaction.commit()
+    }
+}
+
 /// Page bitmaps by paper and scale, a few kept.
 struct PresentPaperImages {
     private var cache: [String: CGImage] = [:]
@@ -1584,8 +1680,9 @@ struct PresentPaperImages {
         return image
     }
 
-    /// A white, opaque bitmap of the page at `scale` pixels per point (a JPEG is used as it came).
-    static func rasterise(_ asset: PresentAsset, pageSize: CGSize, scale: CGFloat) -> CGImage? {
+    /// A white, opaque bitmap of the page, or of `part` of it (page points, top left origin), at `scale` pixels per point
+    /// (a JPEG is used as it came).
+    static func rasterise(_ asset: PresentAsset, pageSize: CGSize, scale: CGFloat, part: CGRect? = nil) -> CGImage? {
         switch asset.kind {
         case .jpeg:
             guard let source = CGImageSourceCreateWithData(asset.bytes as CFData, nil) else { return nil }
@@ -1593,7 +1690,8 @@ struct PresentPaperImages {
         case .pdf:
             // The document must outlive the drawing: PDFKit does not support drawing a page whose document is gone.
             guard let document = PDFDocument(data: asset.bytes), let page = document.page(at: 0) else { return nil }
-            let width = Int((pageSize.width * scale).rounded()), height = Int((pageSize.height * scale).rounded())
+            let part = part ?? CGRect(origin: .zero, size: pageSize)
+            let width = Int((part.width * scale).rounded()), height = Int((part.height * scale).rounded())
             guard width > 0, height > 0,
                   let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                           space: CGColorSpace(name: CGColorSpace.sRGB)!,
@@ -1601,6 +1699,7 @@ struct PresentPaperImages {
             context.setFillColor(NSColor.white.cgColor)
             context.fill(CGRect(x: 0, y: 0, width: width, height: height))
             context.scaleBy(x: scale, y: scale)
+            context.translateBy(x: -part.minX, y: part.maxY - pageSize.height)
             // PDFKit applies the page's rotation, as it does on the iPad.
             withExtendedLifetime(document) { page.draw(with: .cropBox, to: context) }
             return context.makeImage()
@@ -1660,6 +1759,25 @@ enum PresentGeometry {
         let longest = max(pageSize.width, pageSize.height)
         guard pageSize.width > 0, longest > 0 else { return 1 }
         return min(bucket, maxRasterSide / longest)
+    }
+
+    /// The most pixels one picture of sharp paper has: 10 million, 40 MB; a 4K screen has 8.3 million.
+    static let mostSharpPixels: CGFloat = 10_000_000
+
+    /// EP254: what to draw of a page of `pageSize` points of which `seen` is on screen at `scale` pixels a point: that and an
+    /// eighth more on each side, so that a small scroll stays sharp, on whole pixels. Past `mostSharpPixels`, only what is
+    /// seen, on a screen larger than 4K a little softer.
+    static func sharpPart(seen: CGRect, pageSize: CGSize, scale: CGFloat) -> (rect: CGRect, scale: CGFloat) {
+        let page = CGRect(origin: .zero, size: pageSize)
+        func onPixels(_ rect: CGRect) -> CGRect {
+            let left = (rect.minX * scale + 0.01).rounded(.down), top = (rect.minY * scale + 0.01).rounded(.down)
+            let right = (rect.maxX * scale - 0.01).rounded(.up), bottom = (rect.maxY * scale - 0.01).rounded(.up)
+            return CGRect(x: left / scale, y: top / scale, width: (right - left) / scale, height: (bottom - top) / scale)
+        }
+        let wide = onPixels(seen.insetBy(dx: -seen.width / 8, dy: -seen.height / 8).intersection(page))
+        if wide.width * wide.height * scale * scale <= mostSharpPixels { return (wide, scale) }
+        let rect = onPixels(seen)
+        return (rect, min(scale, (mostSharpPixels / (rect.width * rect.height)).squareRoot()))
     }
 
     /// Pixels per page point for one bitmap of committed ink covering `bounds` (page points), on a page shown at

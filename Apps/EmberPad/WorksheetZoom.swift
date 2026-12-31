@@ -40,6 +40,17 @@ enum WorksheetZoom {
                         margins: view.pageBreakMargins.left + view.pageBreakMargins.right)
     }
 
+    /// EP254: how far a worksheet zooms in, as a multiple of its notes fit, so that every sheet goes equally far whatever
+    /// its paper, the iPad's width or a split view. PDFKit's own limit is one scale for all of them, so a sheet the view
+    /// already shows large (any sheet in landscape) had the least left to zoom.
+    static let furthestZoom: CGFloat = 8
+
+    /// The largest scale a worksheet zooms to: `furthestZoom` times its notes fit, and never less than `standard`,
+    /// PDFKit's own limit, which is further on a sheet shown very small.
+    static func furthestScale(fit: CGFloat, standard: CGFloat) -> CGFloat {
+        max(fit * furthestZoom, standard)
+    }
+
     /// A scale this close to the notes fit, relative to it, is the notes fit: the teacher has not zoomed.
     static let tolerance: CGFloat = 0.001
 

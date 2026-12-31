@@ -47,6 +47,90 @@ final class PresentInkSharpnessTests: XCTestCase {
         try checkSharpness(k: 6.5)
     }
 
+    /// EP254: 9.3 pixels per point, an A4 page at the iPad's furthest zoom, upright, filling the height of a 1080p picture.
+    func testCommittedInkStaysAsSharpAsTheLiveStrokeAtTheIPadsFurthestZoom() throws {
+        try checkSharpness(k: 9.3)
+    }
+
+    /// EP254: the printed page at the iPad's furthest zoom, upright and in landscape, once it is at rest: as sharp as the
+    /// same print drawn straight onto the canvas's pixels, and in the same place. While it moves, the paper of the whole
+    /// page shows, never a gap; and a page zoomed out again has no sharp paper.
+    func testPrintIsSharpAtTheIPadsFurthestZoomOnceAtRest() throws {
+        for k in [9.3, 24] as [CGFloat] {
+            let canvas = PresentCanvasView(frame: CGRect(origin: .zero, size: canvasSize))
+            canvas.scaleOverride = 1
+            canvas.showsStatusDot = false
+            var scene = PresentScene()
+            scene.linkOpened()
+            // On the title.
+            let seen = CGRect(x: 56, y: 50, width: canvasSize.width / k, height: canvasSize.height / k)
+            _ = scene.apply(printUpdate(1, seen: seen), arrival: 0)
+            canvas.render(scene, status: .connected)
+            let sharp = try XCTUnwrap(canvas.pages[0]).sharpPaper
+            XCTAssertNil(sharp.shown, "not drawn while the page may be moving")
+            let direct = try gray(XCTUnwrap(PresentPaperImages.rasterise(paper, pageSize: a4, scale: k, part: seen)))
+            XCTAssertGreaterThan(direct.filter { $0 < 60 }.count, 10_000, "black print is in view")
+            let before = try difference(gray(XCTUnwrap(canvas.snapshotImage())), direct)
+            wait(for: sharp)
+            let part = try XCTUnwrap(sharp.shown)
+            XCTAssertTrue(part.rect.contains(seen))
+            let image = sharp.layer.contents as! CGImage
+            XCTAssertLessThanOrEqual(CGFloat(image.width * image.height), PresentGeometry.mostSharpPixels * 1.01)
+            let after = try difference(gray(XCTUnwrap(canvas.snapshotImage())), direct)
+            print("EP254 Mac print at \(k) px/pt: off by \(before) before, \(after) once sharp; \(image.width)x\(image.height)")
+            XCTAssertLessThan(after, before / 4, "as the print itself, at \(k)")
+
+            // Scrolled within its margin: the same picture, moved with the page.
+            let step = seen.offsetBy(dx: seen.width / 16, dy: 0)
+            _ = scene.apply(printUpdate(2, seen: step), arrival: 0.1)
+            canvas.render(scene, status: .connected)
+            XCTAssertEqual(sharp.shown, part)
+            let moved = try gray(XCTUnwrap(PresentPaperImages.rasterise(paper, pageSize: a4, scale: k, part: step)))
+            XCTAssertLessThan(try difference(gray(XCTUnwrap(canvas.snapshotImage())), moved), before, "it moved with the page")
+
+            _ = scene.apply(printUpdate(3, seen: CGRect(origin: .zero, size: a4)), arrival: 0.2)
+            canvas.render(scene, status: .connected)
+            XCTAssertNil(sharp.shown, "the whole page's paper is sharp here")
+            XCTAssertTrue(sharp.layer.isHidden)
+        }
+    }
+
+    private func wait(for sharp: PresentSharpPaper) {
+        let deadline = Date().addingTimeInterval(5)
+        while sharp.shown == nil, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    }
+
+    private func printUpdate(_ seq: UInt64, seen: CGRect) -> PresentUpdate {
+        var update = PresentUpdate(seq: seq)
+        update.reset = seq == 1
+        update.time = Double(seq) / 10
+        update.frame = PresentFrame(view: PresentedView(screen: .page(.init(
+            documentID: documentID, framing: "presenterPage", focusedPageIndex: 0, visibleRect: seen, margin: 0,
+            pages: [.init(pageIndex: 0, frame: CGRect(origin: .zero, size: a4), inkRevision: 0)],
+            liveStrokes: [], laser: nil, laserTrail: []))), session: session,
+            pages: [.init(pageIndex: 0, asset: paper.hash, size: a4)])
+        if seq == 1 { update.assets = [paper] }
+        return update
+    }
+
+    /// `image` as rows of grey, 1,920 by 1,080.
+    private func gray(_ image: CGImage) throws -> [UInt8] {
+        let width = Int(canvasSize.width), height = Int(canvasSize.height)
+        var bytes = [UInt8](repeating: 0, count: width * height)
+        try bytes.withUnsafeMutableBytes { raw in
+            let context = try XCTUnwrap(CGContext(data: raw.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue))
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        return bytes
+    }
+
+    /// The mean difference between two pictures, in grey levels.
+    private func difference(_ a: [UInt8], _ b: [UInt8]) throws -> Double {
+        XCTAssertEqual(a.count, b.count)
+        return zip(a, b).reduce(0.0) { $0 + abs(Double($1.0) - Double($1.1)) } / Double(a.count)
+    }
+
     /// A bitmap of committed ink is drawn at twice the page's shown scale (rounded up to a power of two), even past the
     /// paper's cap, but never beyond `maxRasterSide` on its longest side or `maxInkPixels` in area; when that cap binds
     /// it falls back towards the paper's scale, never below it.
