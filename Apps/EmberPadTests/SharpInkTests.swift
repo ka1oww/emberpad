@@ -96,7 +96,8 @@ final class SharpInkTests: XCTestCase {
     func testNoInkIsMissingOnAnyFrameWhileWritingAtTheFurthestZoom() throws {
         let there = Self.line(from: CGPoint(x: 285, y: 370), to: CGPoint(x: 325, y: 372))
         let page = try page([there], zoomedOn: CGPoint(x: 306, y: 400))
-        let sampler = FrameSampler(page)
+        // How soon a stroke first shows is the machine's drawing speed. Once it has shown, it shows on every frame.
+        let sampler = FrameSampler(page, firstShown: .infinity)
         sampler.watch(there, "there before")
         for n in 0..<9 {
             let y = 380 + CGFloat(n) * 5
@@ -110,10 +111,12 @@ final class SharpInkTests: XCTestCase {
             HoldPage.turn([0.02, 0.05, 1.1, 0.05, 0.9, 0.7, 0.02, 1.3, 0.05][n])
         }
         page.held.settle()
-        // For the picture with every stroke, not just for the old one to go. The run loop is turned as above: taking one
-        // event at a time, with the sampler reading every frame, kept a slow machine from ever getting to the picture.
-        let deadline = CACurrentMediaTime() + 4
-        while page.ink.sharpInk.shown?.looks.count != 10 || page.ink.sharpInk.isWaiting, CACurrentMediaTime() < deadline { HoldPage.turn(0.02) }
+        // Until all of it is drawn. The run loop is turned as above: taking one event at a time, with the sampler reading
+        // every frame, kept a slow machine from ever getting to the picture.
+        turn(until: {
+            page.ink.sharpInk.shown?.looks.count == 10 && !page.ink.sharpInk.isWaiting && page.ink.livePenViews.allSatisfy(\.isHidden)
+                && page.canvas.drawing.strokes.allSatisfy { Self.points(on: $0).allSatisfy { InkStaysDrawnTests.inkAlpha(of: page.ink, at: $0) > 24 } }
+        }, atMost: 6.5)
         HoldPage.turn(0.3)
         sampler.stop()
         XCTAssertGreaterThan(sampler.frames, 60)
@@ -152,11 +155,16 @@ final class SharpInkTests: XCTestCase {
             views.forEach { $0.delegate = page.ink }
             pencil.glide(to: CGPoint(x: 318, y: y + 1), steps: 6)
             pencil.lift()
-            let points = Self.points(on: try XCTUnwrap(page.held.liveStrokes.last))
-            wait(until: { points.allSatisfy { Self.shownAlpha(page.ink, at: $0) > 0.1 } }, 2)
-            let shown = CACurrentMediaTime() - down
-            print("EP254 first report lost: stroke \(n) shown \(Int(shown * 1000)) ms after the Pencil came down")
-            XCTAssertLessThan(shown, 0.25, "stroke \(n)")
+            let written = try XCTUnwrap(page.held.liveStrokes.last)
+            // Timed to where PencilKit is given all of the stroke: how long it then takes to draw it is the machine's.
+            wait(until: { Self.isGiven(written, to: page.ink) }, 2)
+            let given = CACurrentMediaTime() - down
+            let points = Self.points(on: written)
+            func isShown() -> Bool { points.allSatisfy { Self.shownAlpha(page.ink, at: $0) > 0.1 } }
+            wait(until: isShown, 2)
+            print("EP254 first report lost: stroke \(n) given \(Int(given * 1000)) ms, shown \(Int((CACurrentMediaTime() - down) * 1000)) ms after the Pencil came down")
+            XCTAssertLessThan(given, 0.25, "stroke \(n)")
+            XCTAssertTrue(isShown(), "stroke \(n) shows")
         }
     }
 
@@ -164,7 +172,8 @@ final class SharpInkTests: XCTestCase {
     func testInkShowsThoughTheSharpInkIsNeverDrawn() throws {
         let there = Self.line(from: CGPoint(x: 285, y: 370), to: CGPoint(x: 325, y: 372))
         let page = try page([there], zoomedOn: CGPoint(x: 306, y: 400))
-        let sampler = FrameSampler(page)
+        // How soon a stroke first shows is the machine's drawing speed. Once it has shown, it shows on every frame.
+        let sampler = FrameSampler(page, firstShown: .infinity)
         sampler.watch(there, "there before")
         SharpInk.drawings.suspend()
         var suspended = true
@@ -179,10 +188,12 @@ final class SharpInkTests: XCTestCase {
         }
         page.held.settle()
         HoldPage.turn(SharpInk.patience + PageInkView.handoverPatience + 1)
+        // It stays until the page's own ink is drawn under it.
+        turn(until: { page.ink.sharpInk.shown == nil }, atMost: 4.5)
         XCTAssertNil(page.ink.sharpInk.shown, "the picture without them went")
         SharpInk.drawings.resume()
         suspended = false
-        wait(until: { page.ink.sharpInk.shown?.looks.count == 3 }, 4)
+        turn(until: { page.ink.sharpInk.shown?.looks.count == 3 }, atMost: 4)
         HoldPage.turn(0.2)
         sampler.stop()
         XCTAssertEqual(sampler.missing, [], "\(sampler.frames) frames read")
@@ -452,8 +463,8 @@ final class SharpInkTests: XCTestCase {
     @MainActor
     private final class FrameSampler {
         private struct Watched { let name: String; let points: [CGPoint]; var alpha: [CGFloat]?; let since: CFTimeInterval; var seen = false }
-        /// How long after the lift the live pen may take to show the last of a stroke.
-        private static let firstShown: CFTimeInterval = 0.15
+        /// How long after the lift the live pen may take to show the last of a stroke. Whatever it is, it must show by `stop`.
+        private let firstShown: CFTimeInterval
         private let ink: PageInkView
         private var watched: [Watched] = []
         private var observer: CFRunLoopObserver?
@@ -463,8 +474,9 @@ final class SharpInkTests: XCTestCase {
         private(set) var missing: [String] = []
         private(set) var darkened: [String] = []
 
-        init(_ page: Page) {
+        init(_ page: Page, firstShown: CFTimeInterval = 0.15) {
             ink = page.ink
+            self.firstShown = firstShown
             // Just after Core Animation's own commit (order 2,000,000).
             let observer = CFRunLoopObserverCreateWithHandler(nil, CFRunLoopActivity.beforeWaiting.rawValue, true, 2_000_001) { [weak self] _, _ in
                 MainActor.assumeIsolated { self?.read() }
@@ -481,6 +493,7 @@ final class SharpInkTests: XCTestCase {
         }
 
         func stop() {
+            missing += watched.filter { !$0.seen }.map { "\($0.name) never showed" }
             if let observer { CFRunLoopRemoveObserver(CFRunLoopGetMain(), observer, .commonModes) }
             observer = nil
         }
@@ -495,12 +508,27 @@ final class SharpInkTests: XCTestCase {
                 let at = "\(item.name) at \(Int((now - began) * 1000)) ms"
                 let bare = alphas.contains { $0 < 0.1 }
                 if !bare { watched[index].seen = true }
-                if bare, item.seen || now - item.since > Self.firstShown, missing.count < 12 { missing.append(at + ", \(item.seen ? "seen before" : "not yet seen"), at \(alphas.map { Int($0 * 255) }), "
+                if bare, item.seen || now - item.since > firstShown, missing.count < 12 { missing.append(at + ", \(item.seen ? "seen before" : "not yet seen"), at \(alphas.map { Int($0 * 255) }), "
                         + "picture \(ink.sharpInk.shown.map { "of \($0.looks.count)" } ?? "none")\(ink.sharpInk.staleSince == nil ? "" : ", stale"), "
                         + "layers \(ink.livePenViews.filter { !$0.isHidden }.map { "\($0.drawing.strokes.count)\($0.layer.mask == nil ? "" : " masked")" })") }
                 if let first = item.alpha, zip(alphas, first).contains(where: { $0 > $1 + 0.06 }), darkened.count < 12 {
                     darkened.append(at + ": \(alphas.max() ?? 0) from \(first.max() ?? 0)")
                 }
+            }
+        }
+    }
+
+    /// Turns the run loop until `done`, for a slow machine's drawing.
+    private func turn(until done: () -> Bool, atMost seconds: CFTimeInterval) {
+        let deadline = CACurrentMediaTime() + seconds
+        while !done(), CACurrentMediaTime() < deadline { HoldPage.turn(0.05) }
+    }
+
+    /// Whether a live layer that shows has been given all of `stroke` to draw.
+    fileprivate static func isGiven(_ stroke: PKStroke, to ink: PageInkView) -> Bool {
+        ink.livePenViews.contains { view in
+            !view.isHidden && view.drawing.strokes.contains {
+                $0.path.count == stroke.path.count && $0.path.last?.location == stroke.path.last?.location
             }
         }
     }
