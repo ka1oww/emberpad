@@ -247,13 +247,22 @@ final class InkEngineEraserCanvas {
         return Array(canvas.drawing.strokes)
     }
 
+    /// What writing or erasing changes. Two drawings read from a canvas are not equal even when nothing has.
+    private static func shape(of drawing: PKDrawing) -> [[CGRect]] {
+        drawing.strokes.map { [$0.renderBounds, $0.mask?.bounds ?? .null] }
+    }
+
     private func sweep(_ paths: [[CGPoint]]) {
         for path in paths {
+            let before = Self.shape(of: canvas.drawing)
             var pencil = PencilStroke(window: window, view: canvas, recognizers: [canvas.drawingGestureRecognizer], asksDelegates: true)
             pencil.down(at: canvas.convert(path[0], to: nil))
             for point in path.dropFirst() { pencil.move(to: canvas.convert(point, to: nil), steps: 12) }
             pencil.lift()
             RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+            // On a slow machine PencilKit changes the strokes later than that.
+            let deadline = Date().addingTimeInterval(5)
+            while Self.shape(of: canvas.drawing) == before, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.02)) }
         }
     }
 }
